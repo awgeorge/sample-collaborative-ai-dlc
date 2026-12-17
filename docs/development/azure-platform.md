@@ -43,7 +43,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration, hosted publication and new-intent auto-pinning remain unimplemented                    |
 | Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion uploads/downloads, message claims and abandoned-file cleanup                                            | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
-| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Not registered as a production agent; hosted runner integration and real OAuth/entitlement validation are unfinished  |
+| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | General agent execution, live OAuth and entitlement validation remain unfinished                                      |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
 | Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only. The hosted workflow listener is still missing                                 |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
@@ -328,6 +328,16 @@ PKCE verifiers and access tokens live behind versioned secret-store
 references, not in PostgreSQL or browser responses. A connection revision
 captured by a run cannot silently change accounts. Revoked, missing, expired
 or mismatched bindings require reconnecting that user's account.
+
+The hosted Quorum configuration sets `AZURE_COPILOT_TOKEN_VAULT_URL`
+on both consent and model services. The broker writes user tokens there
+and keeps the OAuth application secret and PKCE verifiers in its original
+`AZURE_KEY_VAULT_URL`. The model identity can read only the user-token
+vault. A failed read never falls back to the consent vault. Existing
+single-vault consent installations retain their behavior when the new
+setting is absent. Drain existing edits and obtain fresh consent before
+using the new vault. Old token references contain a name and version
+and cannot locate the previous vault after a switch.
 
 An explicitly reauthorized token for the same GitHub user and OAuth client
 can rotate without changing the captured binding. The binding generation is
@@ -1146,16 +1156,20 @@ for the same dedicated hub and account.
 | `QUORUM_MODEL_ORIGIN`, `QUORUM_MODEL_AUDIENCE`                                                      | Private HTTPS origin and distinct Entra application ID for the model service |
 | `COPILOT_OAUTH_CLIENT_ID`                                                                           | The consent broker’s application-owned OAuth client ID                       |
 
-**Private host.** The separate `build:quorum` output under
-`lambda/azure-broker/.build-quorum` exports `registerQuorumModelHost`.
-Registration requires either an injected `invokeIsolated` function or the
-explicit session-pool option below.
-Importing the package registers no routes. The browser consent package has
-no model route. The private app uses the same platform and model settings
-and a distinct `AZURE_QUORUM_CLIENT_ID` for PostgreSQL, Blob and versioned
-Key Vault reads through `AZURE_KEY_VAULT_URL`. Set `QUORUM_HUB_NAME` and
-`QUORUM_STORAGE_ACCOUNT` to the matching names for route verification.
-The private app does not need the controller’s task hub storage credential.
+**Private host.** The separate `build:quorum` package under
+`lambda/azure-broker/.build-quorum` uses `host.js` as the Functions entry.
+It registers nothing when `AZURE_QUORUM_ENABLED` is absent or `false`.
+The enabled path requires the session pool, separate control, broker and
+model identities, and a dedicated token vault. The host derives its origin
+from the [platform default hostname](https://learn.microsoft.com/en-us/azure/app-service/reference-app-settings)
+and rejects a conflicting configured origin. The library in `index.js`
+continues to export `registerQuorumModelHost` for previously injected
+runners. The browser consent package has no model route.
+
+The private app uses `AZURE_QUORUM_CLIENT_ID` to access PostgreSQL,
+artifacts, the user-token vault, its own signing key and the pool.
+`QUORUM_HUB_NAME` and `QUORUM_STORAGE_ACCOUNT` identify the controller's
+route without granting access to its task hub.
 
 Only `POST /api/quorum/invoke` accepts the control identity’s app-only
 Entra v2 token for the private audience. Require the
@@ -1230,8 +1244,58 @@ upgrades.
 but cannot establish that pool credentials are inaccessible. Keep hosted
 execution disabled until a separately authorized test verifies header
 stripping, metadata isolation, restricted Copilot egress, log redaction,
-session termination, the Linux image and per-user entitlement. Pool
-provisioning and deployed bootstrap wiring remain open.
+session termination, the Linux image and per-user entitlement.
+
+### Quorum pool and hosted bootstrap
+
+The optional Terraform in `infra/azure/quorum.tf` and
+`infra/azure/quorum-host.tf` describes a private qualification environment.
+Both inputs default to null. The base foundation creates no Quorum resources.
+Even with both inputs set, the Function App is stopped, dispatch settings
+are false and workers have no outbound access. The plan cannot run
+Copilot inference.
+
+**Pool.** The `quorum` input takes an immutable `worker_digest` in
+`sha256:<64 lowercase hex digits>` form and a positive integer
+`max_sessions`. The private registry repository is `quorum-worker`.
+A digest change selects a new pool name and dispatch origin. The pinned
+AzureRM provider uses an incremental ARM deployment for
+[`Microsoft.App/sessionPools`](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps-session-pools/create-or-update?view=rest-resource-manager-containerapps-2026-01-01).
+The endpoint must match the pool name and the internal environment's DNS
+domain. The pool has zero prewarmed instances, a ten-minute idle timeout,
+one CPU and 2 GiB per worker. Its registry identity has only pull access
+and lifecycle `None`. The worker receives only the signing public key as
+application configuration. The model identity holds the pool executor role
+and signing rights on `quorum-sessions`.
+
+**Host.** The additional `quorum_host` input requires a pool, `hub_name`,
+`model_audience`, `api_audience`, `api_scope`, `admin_role`,
+`oauth_client_id`, `workflow_version`, `runtime_profile` and
+`max_instances`. The model service uses a private Linux Node 22
+[Flex Consumption Function App](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan),
+a dedicated integration subnet, private endpoints and
+[identity-based host storage](https://learn.microsoft.com/en-us/azure/azure-functions/manage-connections).
+The controller uses separate Blob, Queue and Table storage. The model
+identity has read access to the artifact container and user tokens. Only
+the broker writes user tokens.
+
+| Terraform output             | Intended consumer                                                           |
+| ---------------------------- | --------------------------------------------------------------------------- |
+| `quorum_controller_settings` | API host settings for the same runtime binding, model route and Durable hub |
+| `quorum_consent_settings`    | Consent broker settings for the dedicated token vault and OAuth client      |
+| `quorum_database_principal`  | Name and object ID for explicit Entra database bootstrap                    |
+
+Use `npm run test:azure-infra` for a temporary local backend and mocked
+plans. The check parses the planned SPKI key and compares both JavaScript
+route configurations using copies of the settings. It makes no deployment.
+
+**Outstanding work.** Image publication, application deployment, tenant
+app roles, database grants, restricted outbound routing and live pool
+qualification remain separate. The exported settings do not deploy the
+API or consent app. Drain active edits under their original route before
+changing the worker digest, key version, hub or token vault. Preserve the
+old services until recovery is complete. No new schema migration is needed
+beyond 020.
 
 ### Offline index backfill
 
@@ -1298,11 +1362,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling and signed one-turn workers, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum pool isolation and the separate Terraform foundation                                                                                                                                                                                                                                                                            |
-| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, Quorum pool provisioning and hosted bootstrap, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                         |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers and mocked private host plans, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum pool isolation and the separate Terraform foundation                                                                                                                                                                                                                                                                                                       |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, controlled Quorum egress and application deployment, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                              |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

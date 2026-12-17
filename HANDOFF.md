@@ -93,7 +93,9 @@ revision. The published checkout contains migrations through
   private model endpoint checks per-user Copilot consent and stores temporary
   dispatch receipts. The opt-in Copilot runner signs one turn for a
   disposable worker and attempts session cleanup on every exit. Local
-  tests simulate the pool and model.
+  tests simulate the pool and model. Optional Terraform defines the pool,
+  a stopped private Function App, token-only vault, identities and task hub.
+  The packaged bootstrap and controller agree on the mocked deployment route.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -129,7 +131,7 @@ not delete an Entra identity; stored PR history is not live delivery integration
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
   capture, autonomous stage approvals, durable gate answer delivery and
-  Quorum pool provisioning and hosted bootstrap wiring.
+  restricted Quorum egress and application deployment.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -187,7 +189,13 @@ covers migration 020, managed identity settings, consent, recovery and the
 separate private host package. Dispatch defaults off. The
 [isolated Copilot runner guide](docs/development/azure-platform.md#isolated-copilot-runner-for-quorum)
 covers the signed session protocol, pinned pool and key, worker packaging
-and offline CLI regression check. Preserve v1 activity order and keep the
+and offline CLI regression check. The
+[Quorum pool and bootstrap guide](docs/development/azure-platform.md#quorum-pool-and-hosted-bootstrap)
+covers the optional Terraform inputs and separate controller, consent and
+database outputs. Worker egress and hosted dispatch stay disabled. Drain
+active edits before changing pools or vaults. Existing connections require
+fresh consent when switching to the token-only vault.
+Preserve v1 activity order and keep the
 original hub and route available until active edits drain. Worker grants are
 unchanged. Hosted deployment, inference and recovery checks remain deferred.
 
@@ -211,6 +219,19 @@ unchanged. Hosted deployment, inference and recovery checks remain deferred.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum pool and private bootstrap changes through `42aad3ba` passed 367
+focused tests across 24 files on 2026-12-17 with Node 22, a temporary
+Vitest configuration and disposable loopback PostgreSQL 17.7. Seven
+Terraform mock plans, validation, formatting, the public-key check and
+the JavaScript route comparison passed. The API, consent, private host,
+worker context and Azure Yjs builds passed, along with 14 packaging tests.
+A clean offline install checked entry points. The private package registered
+only the model route against the disposable database and denied an
+unauthenticated call. Lint and dependency checks had 93 and 37 warnings
+respectively, with zero errors. No cloud resources, images or apps were
+deployed. The ARM payload, private networking and managed service behavior
+still require live qualification.
 
 The Quorum runner through `6e834ab5` passed 364 focused tests across 24
 files on 2026-12-17 with Node 22, a temporary Vitest configuration and
