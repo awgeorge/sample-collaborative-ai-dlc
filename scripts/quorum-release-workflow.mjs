@@ -65,8 +65,15 @@ export async function publishFromActions(
       .write();
   } catch {
     // SDK failures can include request bodies or headers.
+    const stage = context.payload.inputs?.stage;
+    if (stage === 'recover' || stage === 'rollback') {
+      core.setFailed(
+        'Quorum ZIP deployment halted. Check the approved release, journal, destination routes and drain evidence before retrying.',
+      );
+      return;
+    }
     core.setFailed(
-      context.payload.inputs?.stage === 'readiness'
+      stage === 'readiness'
         ? 'Quorum rollback readiness could not be verified. Check the approved releases, stopped routes, drain evidence and Terraform plan.'
         : 'Quorum publication halted. Check the approved source, candidate, binding and release journal before recovery.',
     );

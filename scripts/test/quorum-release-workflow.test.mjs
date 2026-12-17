@@ -78,13 +78,30 @@ test('pool restoration requires the separate protected environment and a second 
   assert.equal(setup.if, "inputs.stage == 'restore' || inputs.stage == 'readiness'");
   assert.equal(setup.with.terraform_wrapper, false);
   const { env } = publish.steps.at(-1);
-  for (const name of [
-    'QUORUM_POOL_RESTORE_ENABLED',
-    'QUORUM_DRAIN_BINDING',
-    'QUORUM_RESTORE_BACKEND',
-    'QUORUM_RESTORE_TFVARS',
-  ])
-    assert.equal(env[name], '${{ vars.' + name + ' }}');
+  assert.equal(
+    env.QUORUM_POOL_RESTORE_ENABLED,
+    "${{ inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED || '' }}",
+  );
+  for (const name of ['QUORUM_RESTORE_BACKEND', 'QUORUM_RESTORE_TFVARS'])
+    assert.equal(
+      env[name],
+      "${{ (inputs.stage == 'restore' || inputs.stage == 'readiness') && vars." +
+        name +
+        " || '' }}",
+    );
+});
+
+test('only ZIP recovery and rollback select the protected ZIP environment without Terraform', () => {
+  const { publish } = workflow.jobs;
+  assert.match(
+    publish.environment,
+    /\(inputs.stage == 'recover' \|\| inputs.stage == 'rollback'\) && 'quorum-zip-recovery'/,
+  );
+  assert.equal(
+    publish.steps.at(-1).env.QUORUM_DRAIN_BINDING,
+    "${{ inputs.stage != 'worker' && inputs.stage != 'applications' && vars.QUORUM_DRAIN_BINDING || '' }}",
+  );
+  assert.equal(workflow.on.workflow_dispatch.inputs.drain_binding, undefined);
 });
 
 test('download is pinned to the successful prepare attempt on the same repository, branch and revision', async () => {
@@ -219,9 +236,18 @@ test('requests the Entra assertion lazily and reports only the verified release 
     restore,
     fail,
   );
-  assert.equal(attempts, 2);
-  assert.equal(failures.length, 5);
   assert.match(failures.at(-1), /rollback readiness/);
+  for (const stage of ['recover', 'rollback']) {
+    await publishFromActions(
+      core,
+      { ...context, payload: { ...context.payload, inputs: { stage } } },
+      restore,
+      fail,
+    );
+    assert.match(failures.at(-1), /ZIP.*drain/);
+  }
+  assert.equal(attempts, 4);
+  assert.equal(failures.length, 7);
   assert.doesNotMatch(failures.join(' '), /private provider message|fixture-assertion/);
   assert.deepEqual(summaries, expected);
 });
