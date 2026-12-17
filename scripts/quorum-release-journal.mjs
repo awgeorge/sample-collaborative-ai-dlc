@@ -24,7 +24,8 @@ export function validatePoolSettings(settings) {
       settings.copilot_egress,
     ) ||
     !isHash(settings.route_sha256) ||
-    Object.keys(settings).length !== 3
+    !isHash(settings.public_key_sha256) ||
+    Object.keys(settings).length !== 4
   )
     throw new Error('Invalid Quorum pool settings');
 }
@@ -150,6 +151,7 @@ function restorationTarget({ current, previous, pending }, binding, candidate, f
         settings.max_sessions,
         settings.copilot_egress,
         settings.route_sha256,
+        settings.public_key_sha256,
       ]),
     )
     .digest('hex');
@@ -168,6 +170,7 @@ function restorationTarget({ current, previous, pending }, binding, candidate, f
     candidate.worker_digest !== destination.worker_digest ||
     binding.worker_digest === destination.worker_digest ||
     destination.pool_settings.route_sha256 !== settings.route_sha256 ||
+    destination.pool_settings.public_key_sha256 !== settings.public_key_sha256 ||
     destination.pool_settings.copilot_egress !== settings.copilot_egress ||
     new URL(destination.pool_origin).hostname.split('.').slice(1).join('.') !==
       new URL(binding.pool_origin).hostname.split('.').slice(1).join('.')

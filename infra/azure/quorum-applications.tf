@@ -101,8 +101,9 @@ output "quorum_deployment" {
     journal_url   = "${azurerm_storage_account.artifacts.primary_blob_endpoint}${azurerm_storage_container.quorum_releases[0].name}/applications.json"
     worker_digest = local.quorum_pools[local.quorum_active_key].worker_digest
     pool_settings = {
-      max_sessions   = local.quorum_pools[local.quorum_active_key].max_sessions
-      copilot_egress = var.quorum.copilot_egress
+      max_sessions      = local.quorum_pools[local.quorum_active_key].max_sessions
+      copilot_egress    = var.quorum.copilot_egress
+      public_key_sha256 = sha256(local.quorum_public_key)
       # Do not allow a rollback across a hub, key or runtime change.
       route_sha256 = sha256(jsonencode({ for key, value in local.quorum_controller_settings : key => value if key != "QUORUM_SESSION_POOL_ORIGIN" }))
     }

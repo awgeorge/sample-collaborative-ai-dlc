@@ -84,7 +84,11 @@ async function releaseFixture(
   const name = 'aidlctestquorum' + manifest.digest.slice(7, 47);
   const poolOrigin = 'https://' + name + '.fixture.region.azurecontainerapps.io';
   const image = login + '/quorum-worker@' + manifest.digest;
+  const pull =
+    group + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-quorum-pull';
+  const identity = { type: 'UserAssigned', userAssignedIdentities: { [pull]: {} } };
   const pool = {
+    managedIdentitySettings: [{ identity: pull, lifecycle: 'None' }],
     provisioningState: 'Succeeded',
     poolManagementEndpoint: poolOrigin + '/',
     containerType: 'CustomContainer',
@@ -92,7 +96,16 @@ async function releaseFixture(
     scaleConfiguration: { maxConcurrentSessions: 3, readySessionInstances: 0 },
     sessionNetworkConfiguration: { status: 'EgressDisabled' },
     environmentId: group + '/providers/Microsoft.App/managedEnvironments/aidlctest-quorum',
-    customContainerTemplate: { containers: [{ name: 'quorum', image }] },
+    customContainerTemplate: {
+      registryCredentials: { server: login, identity: pull },
+      containers: [
+        {
+          name: 'quorum',
+          image,
+          env: [{ name: 'QUORUM_SESSION_PUBLIC_KEY', value: 'fixture-public-key' }],
+        },
+      ],
+    },
   };
   const properties = {
     provisioningState: 'Succeeded',
@@ -172,7 +185,7 @@ async function releaseFixture(
         if (pathname === registry) return Response.json({ id: registry, properties });
         assert.equal(pathname, group + '/providers/Microsoft.App/sessionPools/' + name);
         remote.poolChecks++;
-        return Response.json({ id: pathname, properties: pool });
+        return Response.json({ id: pathname, identity, properties: pool });
       }
       return options.fetcher(url, request);
     },
@@ -185,7 +198,12 @@ async function releaseFixture(
       ...publisher,
       sites,
       pool_origin: poolOrigin,
-      pool_settings: { max_sessions: 3, copilot_egress: 'disabled', route_sha256: hash('runtime') },
+      pool_settings: {
+        max_sessions: 3,
+        copilot_egress: 'disabled',
+        route_sha256: hash('runtime'),
+        public_key_sha256: hash('fixture-public-key'),
+      },
       worker_digest: manifest.digest,
       journal_url: journalUrl,
     },
@@ -754,4 +772,34 @@ test('an unresolved POST or a concurrent release blocks Terraform before apply',
   const attempt = restoration(third, second);
   await assert.rejects(publishQuorumRelease(attempt.options), /Unresolved/);
   assert.deepEqual(attempt.state.commands, []);
+});
+
+test('a retained image cannot restore a pool exposing its pull identity or running a substituted worker', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, { baseline: first });
+  await publishQuorumRelease(second.apps);
+  const { options, state } = restoration(second, first);
+  const { pool } = first;
+  const original = structuredClone(pool);
+  for (const alter of [
+    () => {
+      pool.managedIdentitySettings[0].lifecycle = 'Main';
+    },
+    () => {
+      pool.customContainerTemplate.registryCredentials.identity = 'system';
+    },
+    () => {
+      pool.customContainerTemplate.containers[0].env[0].value = 'other';
+    },
+    () => {
+      pool.customContainerTemplate.containers[0].command = ['other'];
+    },
+  ]) {
+    alter();
+    await assert.rejects(publishQuorumRelease(options), /identity or worker configuration/);
+    Object.assign(pool, structuredClone(original));
+  }
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.uploads, []);
 });

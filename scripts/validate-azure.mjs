@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createPublicKey } from 'node:crypto';
+import { createHash, createPublicKey } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
@@ -49,6 +49,10 @@ function verifyQuorumPlan(plan) {
     pool.properties.customContainerTemplate.containers[0].image.includes(
       '/quorum-worker@' + binding.worker_digest,
     ),
+  );
+  assert.equal(
+    createHash('sha256').update(publicKey.value).digest('hex'),
+    binding.pool_settings.public_key_sha256,
   );
   const key = createPublicKey({
     key: Buffer.from(publicKey.value, 'base64'),

@@ -1,5 +1,6 @@
 import { ContainerRegistryContentClient } from '@azure/container-registry';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { federatedCredential, management, releaseGroup } from './azure-release-identity.mjs';
@@ -57,13 +58,49 @@ async function readResource(id, version, { credential, fetcher, signal }) {
     resource.properties?.provisioningState !== 'Succeeded'
   )
     throw new Error('Release resource is missing or not ready');
-  return resource.properties;
+  return resource;
+}
+
+// ARM template deployments do not refresh the individual pool properties.
+// Verify the live pull-only identity and worker key even on a no-op plan.
+function checkWorkerIdentity(binding, pool, identity) {
+  const expected = (
+    releaseGroup(binding) +
+    '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' +
+    binding.prefix +
+    '-quorum-pull'
+  ).toLowerCase();
+  const identities = Object.keys(identity?.userAssignedIdentities ?? {});
+  const registry = pool.customContainerTemplate?.registryCredentials;
+  const worker = pool.customContainerTemplate?.containers?.[0];
+  const key = worker?.env?.[0];
+  if (
+    identity?.type !== 'UserAssigned' ||
+    identities.length !== 1 ||
+    identities[0].toLowerCase() !== expected ||
+    pool.managedIdentitySettings?.length !== 1 ||
+    pool.managedIdentitySettings[0].identity?.toLowerCase() !== expected ||
+    pool.managedIdentitySettings[0].lifecycle !== 'None' ||
+    registry?.server !== binding.login_server ||
+    registry.identity?.toLowerCase() !== expected ||
+    registry.username ||
+    registry.passwordSecretRef ||
+    worker?.command?.length ||
+    worker?.args?.length ||
+    worker?.env?.length !== 1 ||
+    key?.name !== 'QUORUM_SESSION_PUBLIC_KEY' ||
+    typeof key.value !== 'string' ||
+    key.secretRef ||
+    createHash('sha256').update(key.value).digest('hex') !== binding.pool_settings.public_key_sha256
+  )
+    throw new Error('Live session pool identity or worker configuration changed');
 }
 
 async function checkPool(binding, id, image, request) {
-  const pool = await readResource(id, '2026-01-01', request);
+  const { properties: pool, identity } = await readResource(id, '2026-01-01', request);
   const containers = pool.customContainerTemplate?.containers;
   const settings = binding.pool_settings;
+  if (settings) checkWorkerIdentity(binding, pool, identity);
   if (
     settings &&
     (pool.poolManagementType !== 'Dynamic' ||
@@ -160,7 +197,7 @@ export async function publishQuorumRelease({
     fetcher,
     signal: AbortSignal.timeout(15 * 60 * 1000),
   };
-  const registry = await readResource(id, '2025-11-01', request);
+  const { properties: registry } = await readResource(id, '2025-11-01', request);
   if (
     registry.loginServer !== hostname ||
     registry.adminUserEnabled !== false ||

@@ -27,7 +27,8 @@ variable "quorum" {
 }
 
 locals {
-  quorum = var.quorum == null ? {} : { private = var.quorum }
+  quorum            = var.quorum == null ? {} : { private = var.quorum }
+  quorum_public_key = var.quorum == null ? null : replace(azurerm_key_vault_key.quorum["private"].public_key_pem, "/-----[A-Z ]+-----|\\s/", "")
   # Keep the original deployment and role addresses stable. Additional
   # workers share the private environment, signing key and egress policy.
   quorum_pools = var.quorum == null ? {} : merge(
@@ -148,7 +149,7 @@ resource "azurerm_resource_group_template_deployment" "quorum" {
     environment  = { value = azurerm_container_app_environment.quorum["private"].id }
     registry     = { value = azurerm_container_registry.runtime.login_server }
     pullIdentity = { value = azurerm_user_assigned_identity.quorum_pull["private"].id }
-    publicKey    = { value = replace(azurerm_key_vault_key.quorum["private"].public_key_pem, "/-----[A-Z ]+-----|\\s/", "") }
+    publicKey    = { value = local.quorum_public_key }
   })
   template_content = jsonencode({
     "$schema"      = "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#"
