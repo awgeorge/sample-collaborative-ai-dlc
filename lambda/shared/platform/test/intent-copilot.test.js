@@ -4,6 +4,7 @@ import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { issueGatewayGrant, gatewayPolicyDigest } from '../../gateway-grant.js';
 import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
+import { createIntentGatewayHandlers } from '../../../azure-api/intent-gateway-host.js';
 import { createIntentMcpHttp } from '../intent-mcp-http.js';
 import { GRANT_HEADER, SESSION_HEADER, encodeGatewaySession } from '../../mcp/gateway-session.js';
 import { copilotFixture } from './intent-copilot-fixture.js';
@@ -280,4 +281,50 @@ it('requires a live redeemed turn, pinned scope and allowed role on every govern
   await platform.grants.retireGrant({ grantId: f.job.grantId });
   expect((await call()).status).toBe(403);
   expect(await f.execution.getOutputs(f.executionId)).toHaveLength(1);
+});
+
+it('limits bootstrap reads to the current job and checks lease and membership for engine access', async () => {
+  const f = await sent();
+  const { engine } = createIntentGatewayHandlers({
+    platform,
+    pool,
+    oauthClientId: f.oauthClientId,
+    publicKeyFor: async (id) => (id === 'test' ? publicKey : null),
+  });
+  const read = async (op, grant = f.grant) => {
+    const response = await engine(
+      new Request('https://gateway.invalid/api/intent/engine', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op, grant, args: [f.executionId] }),
+      }),
+    );
+    return JSON.parse(response.body);
+  };
+  expect(await read('store.getExecution')).toMatchObject({
+    ok: true,
+    result: { executionId: f.executionId },
+  });
+  const denied = { error: { code: 'grant_invalid' } };
+  expect(await read('store.getExecutionRecords')).toMatchObject(denied);
+  expect(
+    await read('store.getExecution', await f.issue({ stageCallbackId: randomUUID() })),
+  ).toMatchObject(denied);
+  expect(await read('store.getExecution', await f.issue({ unitSlug: 'lane' }))).toMatchObject(
+    denied,
+  );
+  expect((await f.request()).status).toBe(200);
+  expect(await read('store.getExecutionRecords')).toMatchObject({ ok: true });
+  await pool.query('UPDATE process_records SET data=data || $2::jsonb WHERE record_key=$1', [
+    f.job.sk,
+    { leaseUntil: 1 },
+  ]);
+  expect(await read('store.getExecution')).toMatchObject(denied);
+  await pool.query('UPDATE process_records SET data=data || $2::jsonb WHERE record_key=$1', [
+    f.job.sk,
+    { leaseUntil: Date.now() + 30000 },
+  ]);
+  expect(await read('store.getExecution')).toMatchObject({ ok: true });
+  await f.role('viewer');
+  expect(await read('store.getExecution')).toMatchObject(denied);
 });

@@ -4,29 +4,20 @@ import { createDatabase, verifyDatabase } from '../shared/platform/postgres/data
 import { azureDatabaseConfiguration } from '../shared/platform/azure/configuration.js';
 import { createAzureSecretStore } from '../shared/platform/azure/secrets.js';
 import { createAzureGrantKeys, keyReference } from '../shared/platform/azure/grants.js';
-import { isApplicationId } from '../shared/platform/azure/quorum-configuration.js';
+import { intentHostConfiguration } from '../shared/platform/azure/intent-configuration.js';
+import { intentRoutes } from '../shared/platform/azure/intent-routes.js';
 import { createIntentCopilotApi } from './intent-copilot.js';
 
 // This package has no consent routes. Give its identity only public key
 // reads, user token reads and the required PostgreSQL access.
 export async function startIntentBroker(env) {
-  if (env.AZURE_INTENT_BROKER_ENABLED === undefined || env.AZURE_INTENT_BROKER_ENABLED === 'false')
-    return;
-  const clientId = env.AZURE_INTENT_BROKER_CLIENT_ID?.toLowerCase();
-  const keyId = env.INTENT_SESSION_SIGNING_KEY_ID;
+  const config = intentHostConfiguration(env, 'BROKER');
+  if (!config) return;
+  const { clientId, keyId } = config;
   const vaultUrl = env.AZURE_COPILOT_TOKEN_VAULT_URL;
   const oauthClientId = env.COPILOT_OAUTH_CLIENT_ID;
   if (
-    env.AZURE_INTENT_BROKER_ENABLED !== 'true' ||
-    !isApplicationId(clientId) ||
-    !isApplicationId(env.AZURE_CONTROL_CLIENT_ID) ||
-    !isApplicationId(env.AZURE_BROKER_CLIENT_ID) ||
-    [env.AZURE_CONTROL_CLIENT_ID, env.AZURE_BROKER_CLIENT_ID, env.AZURE_QUORUM_CLIENT_ID].some(
-      (id) => clientId === id?.toLowerCase(),
-    ) ||
-    !keyId ||
     !vaultUrl ||
-    !oauthClientId ||
     !env.AZURE_KEY_VAULT_URL ||
     new URL(vaultUrl).origin === new URL(env.AZURE_KEY_VAULT_URL).origin ||
     new URL(vaultUrl).origin === keyReference(keyId).origin
@@ -47,7 +38,7 @@ export async function startIntentBroker(env) {
   try {
     await verifyDatabase(pool);
     app.http('intent-copilot-redemption', {
-      route: 'intent/copilot',
+      route: intentRoutes.copilot,
       methods: ['POST'],
       authLevel: 'anonymous',
       handler: createIntentCopilotApi({ pool, binding, publicKeyFor, oauthClientId, secrets }),

@@ -16,6 +16,17 @@ import { grantRetired } from './grant-retirement.js';
 
 const denied = () => conditionalFailure('Copilot invocation is unavailable');
 
+// ask_question parks the execution before run-stage records usage and saves
+// its conversation. Only the same worker may finish that handoff.
+const finishPark = new Set([
+  'store.getExecution',
+  'store.getStage',
+  'store.getHumanTask',
+  'store.recordMetric',
+  'store.updateStageState',
+  'store.appendEvent',
+]);
+
 // The execution starter owns the credential. Neither an answering reviewer
 // nor a worker can select a different connection or project membership.
 export async function captureIntentCopilot(db, meta, now, revision) {
@@ -48,9 +59,10 @@ export async function captureIntentCopilot(db, meta, now, revision) {
 // The job record is the single-use receipt. Never store a grant or token.
 export function createIntentCopilotAuthorization({ pool, binding, oauthClientId, now = Date.now }) {
   requireIdentifier(oauthClientId, 'oauthClientId');
-  function check({ scope, claim }, { revision, leaseUntil, session } = {}) {
+  function check({ scope, claim }, { revision, leaseUntil, session, operation } = {}) {
     return transaction(pool, async (db) => {
       const { executionId, stageCallbackId, orchestratorRunId } = scope;
+      const engine = operation !== undefined;
       const meta = (
         await db.query('SELECT data FROM executions WHERE execution_id=$1 FOR UPDATE', [
           executionId,
@@ -58,8 +70,15 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
       ).rows[0]?.data;
       if (
         !meta ||
-        meta.status !== 'RUNNING' ||
-        meta.pendingHumanTaskId ||
+        !(
+          (meta.status === 'RUNNING' && !meta.pendingHumanTaskId) ||
+          (finishPark.has(operation) && meta.status === 'WAITING' && meta.pendingHumanTaskId)
+        ) ||
+        scope.mode !== 'stage' ||
+        scope.unitSlug ||
+        scope.sectionIndex !== null ||
+        !stageCallbackId ||
+        !orchestratorRunId ||
         meta.projectId !== scope.projectId ||
         meta.intentId !== scope.intentId ||
         executionId !== meta.intentId ||
@@ -106,7 +125,20 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         Math.floor(Date.parse(job.issuedAt) / 1000) !== scope.issuedAt
       )
         throw denied();
-      if (session) {
+      if (engine) {
+        if (
+          meta.status === 'WAITING' &&
+          (!job.redeemedAt || row.pendingHumanTaskId !== meta.pendingHumanTaskId)
+        )
+          throw denied();
+        // Only these bootstrap reads precede the one-shot redemption.
+        if (
+          job.redeemedAt
+            ? !(job.leaseUntil > now())
+            : !['store.getStage', 'store.getExecution'].includes(operation)
+        )
+          throw denied();
+      } else if (session) {
         // A tool must belong to the already redeemed, still active CLI turn.
         if (
           !job.redeemedAt ||
@@ -148,6 +180,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
   return {
     authorizeInvocation: (request) => check(request),
     consumeInvocation: (request, revision, leaseUntil) => check(request, { revision, leaseUntil }),
+    authorizeEngine: (scope, operation) => check({ scope }, { operation }),
     authorizeTool: (scope, session) => check({ scope }, { session }),
   };
 }

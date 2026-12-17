@@ -1,3 +1,4 @@
+import { intentRoutes } from '../shared/platform/azure/intent-routes.js';
 import { verifyGatewayGrant } from '../shared/gateway-grant.js';
 import { createCopilotLeaseIssuer } from '../shared/platform/copilot-authorization.js';
 import { createCopilotAuthorizationRepository } from '../shared/platform/postgres/copilot-authorizations.js';
@@ -26,7 +27,7 @@ export function createIntentCopilotApi({
   });
   return async (request) => {
     const url = new URL(request.url);
-    if (request.method !== 'POST' || url.pathname !== '/api/intent/copilot' || url.search)
+    if (request.method !== 'POST' || url.pathname !== '/api/' + intentRoutes.copilot || url.search)
       return deny(404);
     if (['authorization', 'origin', 'cookie'].some((header) => request.headers.has(header)))
       return deny();

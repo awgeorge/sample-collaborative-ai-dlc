@@ -6,6 +6,16 @@ import { createPostgresCatalogGateway } from './postgres/engine-catalog.js';
 import { readHttpJson } from './http.js';
 import { PlatformError, requireFields } from './contracts.js';
 
+const response = (status, body) => ({
+  status,
+  headers: {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  },
+  body: JSON.stringify(body),
+});
+
 /**
  * Worker endpoint, authenticated by the existing scoped capability grant.
  * It neither accepts an Entra user token as a grant nor issues new grants.
@@ -17,6 +27,7 @@ export function createEngineDataHttp({
   discussions,
   publicKeyFor,
   isRetired,
+  authorizeGrant,
   audit = () => {},
 }) {
   if (typeof publicKeyFor !== 'function' || typeof isRetired !== 'function' || !execution)
@@ -25,43 +36,43 @@ export function createEngineDataHttp({
       'Trusted verification keys and live retirement checks are required',
       503,
     );
-  const verifyGrant = (token) => verifyGatewayGrant(token, { publicKeyFor, isRetired });
-  const gateway = createNamespaceDispatch(
-    {
-      'store.': createStoreGateway({
-        verifyGrant,
-        createStore: () => execution,
-        atomicStageWrites: true,
-        audit,
-        env: { RUNTIME_MCP_CREDENTIALS: 'gateway_only' },
-      }),
-      ...(knowledge
-        ? {
-            'graph.': createPostgresGraphGateway({
-              execution,
-              knowledge,
-              discussions,
-              verifyGrant,
-              audit,
-            }),
-          }
-        : {}),
-      ...(library
-        ? { 'catalog.': createPostgresCatalogGateway({ verifyGrant, library, audit }) }
-        : {}),
-    },
-    { audit },
-  );
-  return async (request) => {
-    const response = (status, body) => ({
-      status,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
+  const verify = (token) => verifyGatewayGrant(token, { publicKeyFor, isRetired });
+  const createGateway = (verifyGrant) =>
+    createNamespaceDispatch(
+      {
+        'store.': createStoreGateway({
+          verifyGrant,
+          createStore: () => execution,
+          atomicStageWrites: true,
+          audit,
+          env: { RUNTIME_MCP_CREDENTIALS: 'gateway_only' },
+        }),
+        ...(knowledge
+          ? {
+              'graph.': createPostgresGraphGateway({
+                execution,
+                knowledge,
+                discussions,
+                verifyGrant,
+                audit,
+              }),
+            }
+          : {}),
+        ...(library
+          ? { 'catalog.': createPostgresCatalogGateway({ verifyGrant, library, audit }) }
+          : {}),
       },
-      body: JSON.stringify(body),
-    });
+      { audit },
+    );
+  const gateway = authorizeGrant
+    ? (event) =>
+        createGateway(async (token) => {
+          const scope = await verify(token);
+          await authorizeGrant(scope, event.op);
+          return scope;
+        })(event)
+    : createGateway(verify);
+  return async (request) => {
     if (request.method !== 'POST') return response(405, { error: { code: 'METHOD_NOT_ALLOWED' } });
     try {
       const event = await readHttpJson(request, 5 * 1024 * 1024);

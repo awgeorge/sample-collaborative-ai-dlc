@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { createAzureBlobStore } from '../azure/blob.js';
-import { createIntentMcpHttp } from '../intent-mcp-http.js';
+import { createIntentGatewayHandlers } from '../../../azure-api/intent-gateway-host.js';
 import { createServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { createEngineDataHttp } from '../engine-store-http.js';
@@ -74,7 +74,7 @@ async function setup(copilotCommand, tlsRoot) {
         agentCli: 'codex',
         cliModels: { codex: 'pinned' },
       });
-  const engineEndpoint = 'https://engine.invalid/engine-data';
+  const engineEndpoint = 'https://engine.invalid/api/intent/engine';
   const poolOrigin = 'https://intent.region.sessions.azurecontainerapps.io';
   const management = randomUUID();
   const runtimeVersion = randomUUID();
@@ -83,11 +83,16 @@ async function setup(copilotCommand, tlsRoot) {
     observations = [],
     errors = [];
   const thread = randomUUID();
-  const engine = createEngineDataHttp({
-    ...platform,
-    publicKeyFor,
-    isRetired: platform.grants.isRetired,
-  });
+  const handlers =
+    copilotCommand &&
+    createIntentGatewayHandlers({ platform, pool, publicKeyFor, oauthClientId: f.oauthClientId });
+  const engine = copilotCommand
+    ? handlers.engine
+    : createEngineDataHttp({
+        ...platform,
+        publicKeyFor,
+        isRetired: platform.grants.isRetired,
+      });
   const broker =
     copilotCommand &&
     createIntentCopilotApi({
@@ -97,7 +102,9 @@ async function setup(copilotCommand, tlsRoot) {
       secrets: f.secrets,
       oauthClientId: f.oauthClientId,
     });
-  const mcpEndpoint = tlsRoot ? await startTools(f, errors, tlsRoot) : 'https://mcp.invalid/api';
+  const mcpEndpoint = tlsRoot
+    ? await startTools(handlers.mcp, errors, tlsRoot)
+    : 'https://mcp.invalid/api';
   const gateway = async (url, options) => {
     if (url === copilotEndpoint) {
       const { grant, claim } = JSON.parse(options.body);
@@ -437,7 +444,7 @@ it('does not publish an upload reservation when cancellation wins during collect
 });
 
 // Trust an ephemeral loopback certificate only in the test's bridge process.
-async function startTools(f, errors, root) {
+async function startTools(tools, errors, root) {
   const ca = join(root, 'loopback.crt');
   const key = join(root, 'loopback.key');
   execFileSync(
@@ -464,17 +471,11 @@ async function startTools(f, errors, root) {
     { stdio: 'ignore' },
   );
   vi.stubEnv('NODE_EXTRA_CA_CERTS', ca);
-  const tools = createIntentMcpHttp({
-    ...platform,
-    pool,
-    publicKeyFor,
-    oauthClientId: f.oauthClientId,
-  });
   const server = createServer(
     { key: await readFile(key), cert: await readFile(ca) },
     async (req, res) => {
       const reply = await tools(
-        new Request('https://127.0.0.1/api/tools', {
+        new Request('https://127.0.0.1' + req.url, {
           method: req.method,
           headers: req.headers,
           body: req,
@@ -488,7 +489,7 @@ async function startTools(f, errors, root) {
   );
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   servers.set('tools', server);
-  return 'https://127.0.0.1:' + server.address().port + '/api/tools';
+  return 'https://127.0.0.1:' + server.address().port + '/api/intent/mcp';
 }
 
 it('redeems only in the isolated Copilot process and resumes the parked session with rotated user material', async () => {
@@ -567,7 +568,8 @@ it.each(['lost reply', 'revoked'])(
     await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'));
     expect(await f.step()).toEqual({ state: 'FAILED' });
     expect(await f.tick()).toBe('idle');
-    expect(f.claims).toHaveLength(1);
+    // Revocation now stops the bootstrap reads before a redemption is attempted.
+    expect(f.claims).toHaveLength(mode === 'lost reply' ? 1 : 0);
     expect(f.secrets.get).toHaveBeenCalledTimes(mode === 'lost reply' ? 1 : 0);
     expect(f.execute).not.toHaveBeenCalled();
     expect(servers.size).toBe(0);

@@ -30,13 +30,10 @@ export function azureDatabaseConfiguration(env) {
   };
 }
 
-export function azurePlatformConfiguration(env = process.env) {
-  const database = azureDatabaseConfiguration(env);
-  const required = requireSetting(env);
-  let businessRoleMappings;
+export function azureBusinessRoleMappings(env) {
   if (env.ENTRA_BUSINESS_ROLE_MAPPINGS !== undefined) {
     try {
-      businessRoleMappings = JSON.parse(env.ENTRA_BUSINESS_ROLE_MAPPINGS);
+      return JSON.parse(env.ENTRA_BUSINESS_ROLE_MAPPINGS);
     } catch {
       throw new PlatformError(
         'AZURE_CONFIGURATION_REQUIRED',
@@ -45,6 +42,12 @@ export function azurePlatformConfiguration(env = process.env) {
       );
     }
   }
+}
+
+export function azurePlatformConfiguration(env = process.env) {
+  const database = azureDatabaseConfiguration(env);
+  const required = requireSetting(env);
+  const businessRoleMappings = azureBusinessRoleMappings(env);
   return {
     ...database,
     managedIdentityClientId: required('AZURE_CONTROL_CLIENT_ID'),
