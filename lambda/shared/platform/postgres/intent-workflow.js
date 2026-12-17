@@ -311,14 +311,21 @@ export function createIntentWorkflowRepository({
         stageId: stage.stageId,
       };
     if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId) throw conditionalFailure();
+    return checkCompletion(context, { ...task, attempt: row.attempt, validation });
+  }
+
+  async function checkCompletion(context, input, gateError) {
+    const { db, row } = context;
     let evidence;
     try {
-      evidence = await prepareValidation(db, { ...task, attempt: row.attempt, validation }, row);
+      evidence = await prepareValidation(db, input, row);
     } catch (error) {
       // Closed callbacks cannot supply missing evidence on a later retry.
       if (error.code !== 'CONDITION_FAILED') throw error;
       return finish(context, 'FAILED', 'Stage evidence did not satisfy the pinned checks');
     }
+    // An unrelated gate conflict must never turn into automatic approval.
+    if (gateError) throw gateError;
     if (evidence.findings.some((f) => f.severity === 'blocking'))
       return finish(context, 'FAILED', 'Stage preconditions blocked completion');
     return advance(context);
@@ -349,14 +356,33 @@ export function createIntentWorkflowRepository({
       });
     }
     const { gate, question, validation, nextStageId, stageId } = action;
-    if (gate)
-      await activities.openEngineGate({
-        ...gate,
-        kind: 'validation',
-        prompt: 'Review ' + stageId,
-        validation,
-        nextStageId,
-      });
+    if (gate) {
+      try {
+        await activities.openEngineGate({
+          ...gate,
+          kind: 'validation',
+          prompt: 'Review ' + stageId,
+          validation,
+          nextStageId,
+        });
+      } catch (error) {
+        if (error.code !== 'CONDITION_FAILED') throw error;
+        // Only fail on reproducibly invalid evidence for this closed leg.
+        // A concurrent gate, resume or cancellation takes precedence.
+        return current(scope, async (context) => {
+          const { run, db, meta, row } = context;
+          if (run.callback !== validation.stageCallbackId) return running;
+          if (
+            meta.status !== 'RUNNING' ||
+            meta.pendingHumanTaskId ||
+            !row.callbackClosed ||
+            (await read(scope.intentId, 'HUMAN#' + gate.humanTaskId, db))
+          )
+            throw error;
+          return checkCompletion(context, { ...gate, validation }, error);
+        });
+      }
+    }
     const { attempt: _attempt, ...task } = gate ?? question;
     const answer = await activities.resumeHumanTask(task);
     if (answer.pending) return waiting;

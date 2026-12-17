@@ -5,6 +5,7 @@ import { intentRoute, intentInstanceId } from '../../../azure-api/intent-client.
 import { beforeAll, afterAll, afterEach, expect, it, vi } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
+import { conditionalFailure } from '../contracts.js';
 import { artifactScope } from './artifact-fixture.js';
 
 let pool, platform;
@@ -94,7 +95,7 @@ async function fixture(stages = [{ humanValidation: 'required' }, {}], meta = {}
     workflowVersion: 1,
     scope: 'feature',
     methodologyPins: pins,
-    ...meta,
+    ...(typeof meta === 'function' ? meta(placements) : meta),
   });
   const dispatch = vi.fn(async () => ({ accepted: true }));
   const step = () => intent.step(scope, { activities, dispatch });
@@ -320,7 +321,8 @@ it('cannot advance or issue a validation gate without the pinned sensor evidence
   const f = await fixture([{ sensor: true, humanValidation: 'required' }]);
   await f.start();
   await f.complete();
-  await expect(f.step()).rejects.toThrow('Missing sensor evidence');
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  expect((await f.read()).failureReason).toMatch(/pinned checks/);
   expect((await f.read()).pendingHumanTaskId).toBeNull();
   expect(f.dispatch).toHaveBeenCalledOnce();
 });
@@ -570,4 +572,45 @@ it('cannot cancel the execution that replaced an earlier controller', async () =
   await f.execution.updateExecution({ executionId: f.executionId, orchestratorRunId: 'other' });
   expect(await f.intent.cancel(f.scope)).toEqual({ state: 'SUPERSEDED' });
   expect(await f.read()).toMatchObject({ status: 'RUNNING', orchestratorRunId: 'other' });
+});
+
+it('distinguishes missing evidence from gate conflicts and lost gate responses', async () => {
+  const f = await fixture([{ humanValidation: 'required' }]);
+  await f.start();
+  await f.complete();
+  const activities = {
+    ...f.activities,
+    openEngineGate: vi
+      .fn()
+      .mockRejectedValueOnce(conditionalFailure('conflict'))
+      .mockImplementationOnce(async (input) => {
+        await f.activities.openEngineGate(input);
+        throw conditionalFailure('raced');
+      }),
+  };
+  const race = () => f.intent.step(f.scope, { activities, dispatch: f.dispatch });
+  await expect(race()).rejects.toThrow('conflict');
+  expect((await f.read()).status).toBe('RUNNING');
+  await expect(race()).rejects.toThrow('raced');
+  expect((await f.read()).status).toBe('WAITING');
+  expect(await f.step()).toEqual({ state: 'WAITING' });
+  await f.answer('approve');
+  expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+});
+
+it('records the pinned skip overlay without dispatching a skipped stage', async () => {
+  const f = await fixture(
+    [{}, { execution: 'CONDITIONAL', humanValidation: 'required' }, {}],
+    (placements) => ({ skipStageIds: [placements[1].stageId] }),
+  );
+  await f.start();
+  await f.complete();
+  await f.step();
+  await f.step();
+  expect(f.call().stage.stageId).toBe(f.placements[2].stageId);
+  const { stages } = await f.execution.getExecutionRecords(f.executionId);
+  expect(stages.filter((s) => s.state === 'SKIPPED')).toMatchObject([
+    { stageId: f.placements[1].stageId },
+  ]);
+  expect(f.dispatch).toHaveBeenCalledTimes(2);
 });
