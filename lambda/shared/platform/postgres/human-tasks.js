@@ -9,6 +9,7 @@ import { offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
+import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
 import { recordStageApproval } from './stage-approval-activity.js';
 import {
   prepareValidation,
@@ -79,6 +80,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         'attempt',
         'kind',
         'validation',
+        'batch',
         'prompt',
         'options',
         'questions',
@@ -97,6 +99,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
       if (
         !HUMAN_TASK_KINDS.includes(input.kind) ||
+        (input.batch !== undefined && input.validation !== undefined) ||
         (input.validation !== undefined &&
           (input.kind !== 'validation' ||
             Boolean(input.laneGate) !== (input.unitSlug != null) ||
@@ -130,6 +133,10 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           item.validationRequestHash = validationRequestHash(definition(item), input.validation);
           if (!saved) Object.assign(item, await prepareValidation(db, input, stage));
         }
+        if (input.batch !== undefined) {
+          item.batchRequestHash = validationRequestHash(definition(item), input.batch);
+          if (!saved) Object.assign(item, await prepareBatch(db, meta, input));
+        }
         if (!saved) await insertGate(db, meta, item, !item.laneGate);
         else if (
           saved.orchestratorRunId !== orchestratorRunId ||
@@ -141,7 +148,10 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
             meta.pendingHumanTaskId !== humanTaskId) ||
           saved.validationRequestHash !== item.validationRequestHash ||
           (saved.validationOwnerHash && !matchesAttempt(stage, saved)) ||
-          (!saved.validationRequestHash && definition(saved) !== definition(item))
+          saved.batchRequestHash !== item.batchRequestHash ||
+          (!saved.batchRequestHash &&
+            !saved.validationRequestHash &&
+            definition(saved) !== definition(item))
         )
           throw conditionalFailure('Gate identity already belongs to a different request');
         return { humanTaskId };
@@ -207,7 +217,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           (input.ifOrchestratorRunId != null && input.ifOrchestratorRunId !== runId) ||
           (input.ifStageCallbackId != null && input.ifStageCallbackId !== callback) ||
           (input.stageInstanceId != null && input.stageInstanceId !== gate.stageInstanceId) ||
-          (gate.stageAttempt != null &&
+          ((gate.batchEvidenceHash || gate.stageAttempt != null) &&
             !gate.laneGate &&
             meta.pendingHumanTaskId !== gate.humanTaskId) ||
           (runId && (meta.orchestratorRunId !== runId || !active(meta)))
@@ -241,6 +251,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
             }
           }
         }
+        if (gate.batchEvidenceHash && !(await batchDecision(db, meta, gate, input))) return null;
         const updated = {
           ...gate,
           status: input.status,
@@ -320,6 +331,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           gate?.orchestratorRunId !== orchestratorRunId ||
           gate.humanTaskId !== humanTaskId ||
           (gate.laneGate && !gate.unitSlug) ||
+          (gate.batchEvidenceHash && !sameLane(gate, input)) ||
           (gate.validationOwnerHash && gate.laneGate && !sameLane(gate, input)) ||
           (gate.stageCallbackId ?? null) !== (input.stageCallbackId ?? null) ||
           !humanTaskMatchesOwner({ ...input, task: gate })
@@ -345,6 +357,11 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         if (gate.status === 'pending') return { pending: true };
         if (!isHumanTaskAnswerStatus(gate.status) || !gate.answeredAt) throw conditionalFailure();
         if (gate.callbackConsumedAt) return { gate };
+        if (gate.batchEvidenceHash) {
+          const decision = await batchDecision(db, meta, gate);
+          if (!decision) throw conditionalFailure('Reviewed batch evidence changed');
+          await put(db, batchEvent(gate, decision, ids(), clock()), true);
+        }
         if (!lane)
           await saveMeta(db, {
             ...meta,

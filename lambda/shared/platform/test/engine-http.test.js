@@ -1271,7 +1271,13 @@ it('keeps controller writes out of the worker store without blocking stage evide
   expect(await call(token, 'recordStageApproval', { executionId, ...ownership })).toMatchObject({
     error: { code: 'op_not_allowed' },
   });
-  for (const type of ['v2.gate.override', 'v2.stage.validated', 'v2.learning.recorded']) {
+  for (const type of [
+    'v2.gate.override',
+    'v2.stage.validated',
+    'v2.learning.recorded',
+    'v2.units.batch_approved',
+    'v2.units.batch_revision_requested',
+  ]) {
     expect(
       await call(token, 'appendEvent', { executionId, type, actor: 'orchestrator' }),
     ).toMatchObject({

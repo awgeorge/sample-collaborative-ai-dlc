@@ -210,7 +210,13 @@ export const createStoreGateway = ({
     if (
       atomicStageWrites &&
       method === 'appendEvent' &&
-      ['v2.gate.override', 'v2.stage.validated', 'v2.learning.recorded'].includes(args[0].type)
+      [
+        'v2.gate.override',
+        'v2.stage.validated',
+        'v2.learning.recorded',
+        'v2.units.batch_approved',
+        'v2.units.batch_revision_requested',
+      ].includes(args[0].type)
     )
       deny('op_not_allowed');
 

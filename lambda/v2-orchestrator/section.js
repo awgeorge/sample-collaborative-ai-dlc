@@ -72,6 +72,7 @@ import { mergedUnitPrDelivered } from '../shared/unit-pr-delivery.js';
 import { bindGateCallback, releaseUnusedGateCallback, unparkGate } from './gate-callback.js';
 import { assertPrStrategySupported } from '../shared/pr-strategy.js';
 import { repoProvider as sharedRepoProvider } from '../shared/repo-provider.js';
+import { batchGateOptions } from '../shared/workflow-decisions.js';
 import { parseChoice } from '../shared/gate-answer.js';
 import { laneSessionIdFor } from '../shared/runtime-session-ids.js';
 import { notifyGatePending } from '../shared/notification-events.js';
@@ -2989,10 +2990,7 @@ export const runParallelSection = async (segment, toolkit) => {
       if (out) return out;
       for (let revision = 0; ;) {
         const mergedInWave = waveSlugs.filter((s) => laneState.get(s) === 'MERGED');
-        const options =
-          revision >= 3
-            ? ['approve', 'request-changes', 'accept-as-is']
-            : ['approve', 'request-changes'];
+        const options = batchGateOptions(revision);
         const batchGate = await awaitEngineGate(ctx, toolkit, {
           name: revision ? `batch-${sk}-w${w}-v${revision}` : `batch-${sk}-w${w}`,
           sectionIndex: segment.index,

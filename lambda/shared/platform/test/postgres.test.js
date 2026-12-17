@@ -804,3 +804,115 @@ it('keeps catalog publication immutable', async () => {
   ).rejects.toThrow(/immutable/);
   expect(await platform.catalog.getVersion(key)).toEqual({ body: 'original' });
 });
+
+describe('parallel batch review', () => {
+  async function prepare() {
+    const id = randomUUID();
+    const scope = {
+      projectId: 'project-' + id,
+      executionId: id,
+      intentId: id,
+      orchestratorRunId: 'run-1',
+    };
+    const repos = ['first', 'second'];
+    const units = [{ slug: 'api' }, { slug: 'ui' }, { slug: 'delivery', dependsOn: ['ui'] }];
+    const batches = [['api', 'ui'], ['delivery']];
+    await platform.execution.createExecution({
+      ...scope,
+      status: 'RUNNING',
+      repos,
+      constructionAutonomyMode: 'gated',
+    });
+    const unitPlan = await platform.execution.putUnitPlan({ executionId: id, units, batches });
+    await platform.execution.syncUnitRows({
+      executionId: id,
+      units,
+      batches,
+      sectionIndexes: [0, 1],
+    });
+    const merge = (slug, repositories = repos) =>
+      platform.execution.updateUnitState({
+        executionId: id,
+        sectionIndex: 0,
+        slug,
+        state: 'MERGED',
+        fields: { integrationResults: repositories.map((repo) => ({ repo, merged: true })) },
+      });
+    await merge('api');
+    const gate = { ...scope, humanTaskId: randomUUID(), sectionIndex: 0 };
+    const open = (batch = {}) =>
+      platform.controllerActivities.openEngineGate({
+        ...gate,
+        kind: 'approval',
+        batch: { unitPlan, batchIndex: 0, ...batch },
+      });
+    const answer = (choice) =>
+      platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId: gate.humanTaskId,
+        answeredBy: 'reviewer',
+        status: 'answered',
+        answer: choice,
+      });
+    const resume = (fields = {}) =>
+      platform.controllerActivities.resumeHumanTask({ ...gate, ...fields });
+    return { gate, id, merge, unitPlan, open, answer, resume };
+  }
+
+  it('checks both repositories for every lane in the current wave and consumes one decision', async () => {
+    const f = await prepare();
+    await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('ui', ['first']);
+    await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('ui');
+    await Promise.all([f.open(), f.open()]);
+    expect(await f.answer('accept-as-is')).toBeNull();
+    const results = await Promise.all([f.answer('approve'), f.answer('approve')]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    await expect(f.resume({ sectionIndex: 1 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await Promise.all([f.resume(), f.resume()]);
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      {
+        eventType: 'v2.units.batch_approved',
+        sectionIndex: 0,
+        detail: { choice: 'approve', unitSlugs: ['api', 'ui'], decidedBy: 'reviewer' },
+      },
+    ]);
+    expect(await platform.execution.getExecution(f.id)).toMatchObject({
+      status: 'RUNNING',
+      pendingHumanTaskId: null,
+    });
+    expect((await platform.execution.getUnit(f.id, 0, 'delivery')).state).toBe('PENDING');
+    expect(await platform.outbox.claim({ executionId: f.id })).toHaveLength(1);
+    expect(await f.open()).toEqual({ humanTaskId: f.gate.humanTaskId });
+    await expect(f.open({ revision: 3 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  });
+
+  it('refuses stale approval while permitting a revision after a plan change', async () => {
+    const f = await prepare();
+    await f.merge('ui');
+    await f.open();
+    await platform.execution.putUnitPlan({
+      executionId: f.id,
+      units: f.unitPlan.units,
+      batches: [['api'], ['ui', 'delivery']],
+    });
+    expect(await f.answer('approve')).toBeNull();
+    await f.answer('request-changes');
+    await f.resume();
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      { eventType: 'v2.units.batch_revision_requested' },
+    ]);
+  });
+
+  it('rechecks integration after a late accept-as-is decision before resuming', async () => {
+    const f = await prepare();
+    await f.merge('ui');
+    await f.open({ revision: 3 });
+    expect(await f.answer('accept-as-is')).toBeTruthy();
+    await f.merge('api', ['first']);
+    await expect(f.resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect((await platform.execution.getExecution(f.id)).status).toBe('WAITING');
+    expect(await platform.execution.listEvents(f.id)).toEqual([]);
+  });
+});
