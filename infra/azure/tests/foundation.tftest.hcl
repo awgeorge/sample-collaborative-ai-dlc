@@ -173,6 +173,7 @@ run "quorum_model_only" {
     condition = (
       length(azurerm_function_app_flex_consumption.quorum) == 1 &&
       length(azurerm_storage_account.quorum) == 2 &&
+      length(azurerm_subnet_route_table_association.quorum_host) == 0 &&
       length(azurerm_private_endpoint.quorum_host) == 6 &&
       length(azurerm_private_endpoint.quorum_model) == 1 &&
       length(azurerm_function_app_flex_consumption.applications) == 0 &&
@@ -508,5 +509,53 @@ run "quorum_business_egress" {
       )])
     )
     error_message = "Block metadata and private service bypasses while retaining same-subnet traffic and private ACR pulls."
+  }
+}
+
+run "quorum_enterprise_host_egress" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3, copilot_egress = "enterprise" }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_subnet_route_table_association.quorum_host) == 3 &&
+      !azurerm_function_app_flex_consumption.quorum["private"].enabled &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings["AZURE_QUORUM_ENABLED"] == "false" &&
+      alltrue([for collection in azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection :
+        collection.action != "Allow" || (
+          length(collection.rule) == 5 &&
+          alltrue([for rule in collection.rule : (
+            one(rule.protocols).type == "Https" && one(rule.protocols).port == 443 &&
+            one(rule.source_addresses) == lookup({
+              copilot = "10.240.4.0/23", infrastructure = "10.240.4.0/23",
+              quorum  = "10.240.6.0/23", api = "10.240.10.0/23", broker = "10.240.12.0/23"
+              }, rule.name, "") && (
+              rule.name == "infrastructure" ? !contains(rule.destination_fqdns, "github.com") :
+              rule.name == "copilot" ? toset(rule.destination_fqdns) == toset(["api.github.com", "api.enterprise.githubcopilot.com"]) :
+              toset(rule.destination_fqdns) == toset(concat(["login.microsoftonline.com", "cdn.functions.azure.com"],
+              rule.name == "broker" ? ["github.com", "api.github.com"] : []))
+            )
+          )])
+        )
+      ])
+    )
+    error_message = "Route each host independently. Only the broker may exchange OAuth codes and only sessions may call Copilot."
   }
 }

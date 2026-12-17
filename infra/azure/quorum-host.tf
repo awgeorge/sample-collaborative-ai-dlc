@@ -250,6 +250,7 @@ resource "azurerm_function_app_flex_consumption" "quorum" {
   })
   tags = var.tags
   depends_on = [
+    azurerm_subnet_route_table_association.quorum_host,
     azurerm_role_assignment.quorum_storage,
     azurerm_role_assignment.quorum_executor,
     azurerm_role_assignment.quorum_sign,

@@ -1,7 +1,8 @@
 # A pool can opt into one Copilot plan. Never accept URLs or free-form
 # firewall rules from a workflow, model request or Terraform caller.
 locals {
-  quorum_egress = { for key, pool in local.quorum : key => pool if pool.copilot_egress != "disabled" }
+  quorum_egress       = { for key, pool in local.quorum : key => pool if pool.copilot_egress != "disabled" }
+  quorum_routed_sites = { for key, site in local.quorum_sites : key => site if length(local.quorum_egress) > 0 }
   quorum_copilot_hosts = length(local.quorum_egress) == 0 ? [] : [
     "api.github.com",
     var.quorum.copilot_egress == "standard" ? "api.githubcopilot.com" : "api.${var.quorum.copilot_egress}.githubcopilot.com",
@@ -55,11 +56,24 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
     priority = 100
     action   = "Allow"
     dynamic "rule" {
-      for_each = { copilot = local.quorum_copilot_hosts, infrastructure = local.quorum_platform_hosts }
+      for_each = merge(
+        { for name, hosts in { copilot = local.quorum_copilot_hosts, infrastructure = local.quorum_platform_hosts } :
+          name => { sources = azurerm_subnet.quorum_pool[each.key].address_prefixes, hosts = hosts }
+        },
+        # Entra discovery and extension bundles are common to the hosts.
+        # Only the consent app exchanges a code at github.com.
+        { for key, site in local.quorum_routed_sites : site.name => {
+          sources = azurerm_subnet.quorum_host[key].address_prefixes
+          hosts = concat(
+            ["login.microsoftonline.com", "cdn.functions.azure.com"],
+            key == "broker" ? ["github.com", "api.github.com"] : []
+          )
+        } }
+      )
       content {
         name              = rule.key
-        source_addresses  = azurerm_subnet.quorum_pool[each.key].address_prefixes
-        destination_fqdns = rule.value
+        source_addresses  = rule.value.sources
+        destination_fqdns = rule.value.hosts
         protocols {
           type = "Https"
           port = 443
@@ -67,15 +81,19 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
       }
     }
   }
-  # Explicitly reject other HTTPS before Azure Firewall's built-in rules.
+  # Explicitly reject other web traffic before Azure Firewall's built-in rules.
   application_rule_collection {
     name     = "deny-other"
     priority = 200
     action   = "Deny"
     rule {
       name              = "deny-other"
-      source_addresses  = azurerm_subnet.quorum_pool[each.key].address_prefixes
+      source_addresses  = [var.address_space]
       destination_fqdns = ["*"]
+      protocols {
+        type = "Http"
+        port = 80
+      }
       protocols {
         type = "Https"
         port = 443
@@ -119,6 +137,13 @@ resource "azurerm_subnet_route_table_association" "quorum" {
   for_each       = local.quorum_egress
   subnet_id      = azurerm_subnet.quorum_pool[each.key].id
   route_table_id = azurerm_route_table.quorum[each.key].id
+  depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
+}
+
+resource "azurerm_subnet_route_table_association" "quorum_host" {
+  for_each       = local.quorum_routed_sites
+  subnet_id      = azurerm_subnet.quorum_host[each.key].id
+  route_table_id = azurerm_route_table.quorum["private"].id
   depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
 }
 
