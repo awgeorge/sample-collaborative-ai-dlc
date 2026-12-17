@@ -335,6 +335,23 @@ async function reconcileRollback(journal, target, from, pins) {
   )
     throw new Error('Inconsistent displaced Quorum release');
 
+  // A successful ID for an older ZIP at the same site cannot attest to
+  // either of the two later submissions, even if its status still resolves.
+  for (const [index, baseline] of before.current.operations.entries()) {
+    const seen = new Set([
+      baseline.operation.toLowerCase(),
+      before.previous?.operations[index].operation.toLowerCase(),
+    ]);
+    for (const attempt of [source, record]) {
+      const entry = attempt.operations[index];
+      if (!entry) continue;
+      if (!entry.operation) throw new Error('Unresolved OneDeploy submission');
+      const id = entry.operation.toLowerCase();
+      if (seen.has(id)) throw new Error('Reused OneDeploy operation for ' + entry.target);
+      seen.add(id);
+    }
+  }
+
   const repaired = { ...record, zip_source: workerSnapshot(source) };
   const next = { ...legacy, [field]: repaired };
   validateState(next, legacy.scope);

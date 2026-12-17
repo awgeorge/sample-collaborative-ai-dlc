@@ -960,6 +960,99 @@ test('reconciliation of a completed legacy rollback survives a lost write respon
   assert.deepEqual(state.commands, []);
 });
 
+test('reconciliation requires protected, ordered Blob versions and exact original bytes', async (t) => {
+  const { journal, pins, options, state } = await legacyRollback(t);
+  const { version } = journal;
+  const check = (approval) =>
+    publishQuorumRelease({
+      ...options,
+      env: { ...options.env, QUORUM_JOURNAL_RECONCILIATION: JSON.stringify(approval) },
+    });
+  for (const change of [
+    { source_version: undefined },
+    { source_version: pins.journal_version },
+    { source_version: pins.source_version + '&snapshot=other' },
+    { journal_version: '2026-02-31T00:00:00.0000000Z' },
+    { pool_origin: options.binding.pool_origin },
+    { operation: rollbackId },
+    { journal_sha256: 'bad' },
+  ])
+    await assert.rejects(check({ ...pins, ...change }), /protected Quorum journal/);
+  await assert.rejects(check(undefined), /protected Quorum journal/);
+  await assert.rejects(
+    check({ ...pins, journal_sha256: hash('wrong') }),
+    /Unapproved Quorum journal/,
+  );
+  assert.deepEqual(journal.versionReads, []);
+  const bytes = journal.versions.get(pins.source_version);
+  journal.versions.set(pins.source_version, Buffer.concat([bytes, Buffer.from('\n')]));
+  await assert.rejects(check(pins), /Unapproved Quorum journal/);
+  journal.versions.delete(pins.source_version);
+  await assert.rejects(check(pins), { statusCode: 404 });
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('approved hashes cannot authorize unrelated, ambiguous or already retained history', async (t) => {
+  const { journal, pins, options, state, worker } = await legacyRollback(t);
+  const { version } = journal;
+  const prior = JSON.parse(journal.versions.get(pins.source_version));
+  const legacy = journal.state;
+  async function reject(before, live, error) {
+    journal.state = live;
+    const bytes = Buffer.from(JSON.stringify(before));
+    journal.versions.set(pins.source_version, bytes);
+    options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify({
+      ...pins,
+      source_sha256: hash(bytes),
+      journal_sha256: hash(JSON.stringify(journal.state)),
+    });
+    await assert.rejects(publishQuorumRelease(options), error);
+  }
+  const source = (change) => ({ ...prior, pending: { ...prior.pending, ...change } });
+  const attempt = (change) => ({ ...legacy, pending: { ...legacy.pending, ...change } });
+  const operations = (id) => [{ target: targets[0], operation: id }];
+  await reject({ ...prior, scope: 'other' }, legacy, /Invalid Quorum release journal/);
+  await reject(source({ sha256: hash('other') }), legacy, /Inconsistent displaced/);
+  const changed = structuredClone(prior);
+  changed.current.operations[0].operation = displacedId;
+  await reject(changed, legacy, /Inconsistent displaced/);
+  const pool_settings = { ...worker.pool_settings, route_sha256: hash('other') };
+  await reject(source({ pool_settings }), legacy, /ZIP drain source/);
+  await reject(source({ operations: operations(null) }), legacy, /Unresolved/);
+  await reject(prior, attempt({ operations: operations(null) }), /Unresolved/);
+  await reject(prior, attempt({ operations: operations(displacedId) }), /Reused OneDeploy/);
+  await reject(source({ operations: operations(operation) }), legacy, /Reused OneDeploy/);
+  await reject(prior, attempt({ zip_source: worker }), /legacy ZIP rollback/);
+  await reject(prior, attempt({ restore_source: hash('terraform') }), /legacy ZIP rollback/);
+  await reject(prior, { ...legacy, pending: null }, /legacy ZIP rollback/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('reconciliation checks terminal status on both sides and never resubmits failed tails', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  const { version } = journal;
+  for (const operationId of [displacedId, rollbackId]) {
+    state.status = (_, id) => id === operationId && { status: 'BuildSuccessful' };
+    await assert.rejects(publishQuorumRelease(options), /Outstanding OneDeploy/);
+    state.status = (_, id) => id === operationId && { deploymentId: operation };
+    await assert.rejects(publishQuorumRelease(options), /Mismatched deployment ID/);
+  }
+  assert.equal(journal.version, version);
+  state.status = () => ({ status: 'RuntimeFailed' });
+  await publishQuorumRelease(options);
+  assert.equal(journal.state.pending.operations[0].operation, rollbackId);
+  assert.deepEqual(state.uploads, []);
+  const complete = await legacyRollback(t, { complete: true });
+  complete.state.status = (site) => site === 'azure-api' && { status: 'BuildFailed' };
+  await assert.rejects(publishQuorumRelease(complete.options), /Inconsistent deployment history/);
+  assert.equal(complete.journal.state.current.zip_source, undefined);
+  assert.deepEqual(complete.state.uploads, []);
+});
+
 async function pairedReleases(t) {
   const first = await candidate(t);
   await publishQuorumRelease(first.apps);
