@@ -91,7 +91,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   retirement and workspace recovery from immutable Blob checkpoints.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
-  into a fresh CLI home. Hosted execution stays disabled.
+  into a fresh CLI home. The isolated worker build, dedicated controller and
+  gateway packages and optional private DNS endpoints are available locally.
+  Hosted execution stays disabled.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -148,8 +150,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Hosted intent startup, dedicated pool and worker image bootstrap, private
-  engine and tool endpoint hosting, Codex gateway token integration and
+- Dedicated intent session pool and app provisioning, image publication,
+  restricted egress and release wiring, hosted Codex token integration and
   end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
@@ -193,6 +195,12 @@ Keep the same route and run across retries. The
 covers the job lease, signed pool protocol and recovery after worker loss.
 Keep the original profile available until every running and parked intent
 has finished and session cleanup has succeeded.
+
+The [hosted packaging guide](docs/development/azure-platform.md#hosted-intent-packages-and-private-endpoints)
+covers the image build context, three separate ZIPs and opt-in private
+endpoints. Use the runtime version from the generated context and pin the
+published image independently. The infrastructure expects existing private
+sites. The controller has no HTTP start route.
 
 The [governed Copilot guide](docs/development/azure-platform.md#governed-copilot-intent-stages)
 covers the starter's pinned account, the separate redemption ZIP and the
@@ -289,6 +297,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted intent wiring through `d493f16e` passed 407 focused platform and
+agent tests, 11 worker and Functions tooling tests, one native offline CLI
+test and 26 Terraform mock plans on 2026-12-17. Disposable PostgreSQL,
+Azurite and loopback HTTPS covered grant checks, redemption, park and
+resume. A signed stage ran from the generated bundle with a substitute
+executable. Docker was unavailable. The Linux image build, private network,
+managed identities, hosted pool and live provider calls remain unverified.
 
 Governed Copilot integration through `9f77ef53` passed 352 focused platform
 tests, 229 agent tests, 84 gateway tests, eight Azure packaging tests and

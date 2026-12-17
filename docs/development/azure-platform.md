@@ -35,7 +35,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Composition and binding | Lazy provider loading, capability checks, immutable creation-time bindings, legacy AWS interpretation                                                                                       | Capabilities describe implemented contracts, not full feature parity                                                  |
 | Execution persistence   | PostgreSQL execution/stage rows, ownership fences, human answers with outbox signals, outputs, metrics, receipts, conversation-state resume and unit scheduling records                     | Not every existing process-store operation has been ported                                                            |
 | Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool and private hosts. Hosted execution remains disabled                                   |
-| Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces, worker bootstrap and deployment routing remain to be integrated |
+| Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces and live worker routing need integration                         |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
 | Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Hosted Quorum planning and rewriting, remaining graph mutations and runtime enrichment remain unported                |
@@ -623,8 +623,8 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection, hosted intent startup, parallel
-scheduling, rewind and hosted worker image and credential integration,
+execution-integrated release selection, dedicated intent pool provisioning, parallel
+scheduling, rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -944,12 +944,13 @@ advances the stage.
 ### Durable Functions intent orchestration
 
 The opt-in `intent-run-v1` host in `lambda/azure-api` runs sequential
-platform intents. The shipped entry point supplies no intent dispatcher.
+platform intents. The public API entry point supplies no intent dispatcher.
 There is no public start or cancellation endpoint. The existing dashboard
 continues to report `executionEnabled: false`.
 
 **Schedule a pinned run.** Trusted code passes either `intentWorker` or
-a custom `dispatchIntent` and a dedicated `taskHub` with `name` and storage `account` to `registerPlatformApi`.
+a custom `dispatchIntent` and a dedicated `taskHub` with `name` and storage
+`account` to `registerIntentController`.
 Keep it separate from the Quorum host and its drain checks. The controller
 uses `intentRoute(taskHub)` from `intent-client.js` for the route. The
 private `controllerActivities.intentWorkflow` operations take the same
@@ -1019,7 +1020,7 @@ coordination with all PostgreSQL hosts. Startup checks the exact schema
 history. Keep earlier in-flight executions with their original dispatcher.
 There is no conversion from an existing callback to a managed job.
 
-For a dedicated intent host, pass `intentWorker` to `registerPlatformApi`.
+For a dedicated intent host, pass `intentWorker` to `registerIntentController`.
 Supply a dedicated HTTPS `poolOrigin`, an explicit controller `credential`,
 a versioned Key Vault P-256 `keyId`, the fixed HTTPS `engineEndpoint`,
 `mcpEndpoint`, one of `modelEndpoint` (Codex) or `copilotEndpoint` (Copilot),
@@ -1073,8 +1074,80 @@ before upload can leave no recoverable result. Never manually reset a sent
 job to queued.
 
 The local tests use PostgreSQL, Azurite, a loopback worker and a simulated
-pool. The shipped API keeps this host disabled. The worker image, pool and
-private endpoint routing still require dedicated hosted integration.
+pool. The shipped API keeps this host disabled. The hosted profile below
+requires a separately provisioned pool and private Functions sites.
+
+### Hosted intent packages and private endpoints
+
+The hosted profile runs governed Copilot stages. It defaults off. Build its
+artifacts separately from the public API and Quorum release.
+
+1. Run `node scripts/package-intent-worker.mjs` to generate
+   `lambda/agentcore/.build/intent-worker`. Use only that context for the
+   Linux AMD64 image. The generated `runtime-version` hashes the Dockerfile,
+   bundles, prompts and CLI manifests. Set `INTENT_RUNTIME_VERSION` on the
+   controller to that lowercase SHA-256 value. Pin the finished image separately
+   by its OCI digest. The runtime version checks compatibility and cannot
+   attest to the running image.
+2. Run `node scripts/package-azure-functions.mjs --intent` for three independent
+   Functions ZIPs and `sha256.json` under `lambda/dist/intent`. Each ZIP loads
+   its own entry point. Give each site its own managed identity and host storage.
+   Keep public access disabled, HTTPS required and request bodies and authorization
+   headers out of telemetry. The controller registers only Durable functions
+   and timers. The gateway and broker authenticate each POST inside the handler.
+3. With private Function Apps named `<name>-intent-gateway` and
+   `<name>-intent-broker` already provisioned in the platform resource group,
+   the optional Azure Terraform input `intent_private_endpoints` takes their
+   generated default hostnames as `gateway` and `broker`. The plan adds two
+   site endpoints and shares the Functions private DNS zone with Quorum.
+   The endpoint checks require approval and matching private A records.
+   Use `intent_endpoint_settings` for `INTENT_GATEWAY_ORIGIN` and
+   `INTENT_BROKER_ORIGIN` on the hosts and worker. Use the HTTPS site origins
+   for TLS. The worker accepts only RFC 1918 IPv4 destinations on these
+   connections. Verify private DNS from the session network and restrict
+   egress independently. Terraform leaves app creation, public-access controls,
+   dedicated pool provisioning, publication and activation to separate steps.
+
+**Worker.** Configure the two origins and `INTENT_SESSION_PUBLIC_KEY`
+(base64 DER SubjectPublicKeyInfo for the pinned P-256 key). The image sets
+`RUNTIME_MCP_CREDENTIALS=gateway_only`. Keep identity endpoints, management
+credentials, signing keys, user tokens and provider overrides out of the
+container. It runs as the Node user on port 8080 with `GET /health`.
+Use a writable private `/tmp` for each single-use session.
+
+**Host settings.** Enable just the matching flag on each dedicated site.
+Use the same platform binding and versioned `INTENT_SESSION_SIGNING_KEY_ID`.
+Set `PLATFORM_PROVIDER=azure`, `AZURE_WORKFLOW_VERSION`, `AZURE_RUNTIME_PROFILE`
+and each site's passwordless `AZURE_POSTGRES_URL`. Provide all three distinct
+`AZURE_INTENT_CONTROLLER_CLIENT_ID`, `AZURE_INTENT_GATEWAY_CLIENT_ID` and
+`AZURE_INTENT_BROKER_CLIENT_ID` values along with `AZURE_CONTROL_CLIENT_ID`
+and `AZURE_BROKER_CLIENT_ID` for separation checks. Each app uses only its
+own identity. The gateway and broker check `WEBSITE_DEFAULT_HOSTNAME` against
+their respective origins. The controller and gateway use `AZURE_BLOB_ENDPOINT`
+for the artifacts container and the platform's `ENTRA_TENANT_ID` and
+`ENTRA_BUSINESS_ROLE_MAPPINGS` when inherited business roles are configured.
+
+- `azure-intent-controller` uses `AZURE_INTENT_CONTROLLER_ENABLED=true`,
+  `INTENT_SESSION_POOL_ORIGIN` and the runtime version. Assign session execution,
+  signing, checkpoint and task hub access to this identity. Configure
+  `AzureFunctionsJobHost__extensions__durableTask__hubName` and
+  `AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName=IntentStorage`.
+  Set `IntentStorage__credential=managedidentity` and `IntentStorage__clientId`
+  to the controller client ID. Use `IntentStorage__blobServiceUri`,
+  `IntentStorage__queueServiceUri` and `IntentStorage__tableServiceUri` from
+  one dedicated storage account. Hub or profile changes require draining
+  the prior route first.
+- `azure-intent-gateway` uses `AZURE_INTENT_GATEWAY_ENABLED=true` and
+  `COPILOT_OAUTH_CLIENT_ID`. Give it public key read access, scoped SQL access
+  and access to the pinned library. It serves `POST /api/intent/engine`
+  and `POST /api/intent/mcp`. Engine requests check the current sent job,
+  callback, policy, starter authority and retirement. Before redemption only
+  stage and execution reads are available. A parked job can finish recording
+  the same turn while its lease is live.
+- `azure-intent-broker` uses `AZURE_INTENT_BROKER_ENABLED=true` and the
+  separate token vault settings below. Keep its token access off both
+  other identities. Existing standalone broker installations can continue
+  using their original settings until the two origins are configured.
 
 ### Governed Copilot intent stages
 
@@ -2156,8 +2229,8 @@ session-scoped query cache.
 | Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                               |
-| Missing implementation, not merely an unrun cloud check          | Hosted intent startup, parallel scheduling and hosted worker bootstrap, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                               |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image and private endpoints, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                           |
+| Missing implementation, not merely an unrun cloud check          | Dedicated intent pool and app provisioning, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                             |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
