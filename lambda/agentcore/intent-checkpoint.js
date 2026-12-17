@@ -1,3 +1,4 @@
+import { readCheckpointFile } from './checkpoint-file.js';
 import { constants } from 'node:fs';
 import { lstat, open, opendir, mkdir, writeFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -60,36 +61,9 @@ export async function captureIntentCheckpoint({
           await visit({ full, relative });
           continue;
         }
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size > remaining * 0.75)
-          throw new Error('Unsupported workspace entry');
-        const handle = await open(
-          full,
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-        );
-        try {
-          const opened = await handle.stat();
-          if (
-            !opened.isFile() ||
-            opened.nlink !== 1 ||
-            stat.ino !== opened.ino ||
-            stat.dev !== opened.dev ||
-            stat.size !== opened.size
-          )
-            throw new Error('Workspace entry changed');
-          const bytes = Buffer.alloc(stat.size + 1);
-          let size = 0;
-          while (size < bytes.length) {
-            const { bytesRead } = await handle.read(bytes, size, bytes.length - size);
-            if (!bytesRead) break;
-            size += bytesRead;
-          }
-          if (size !== stat.size) throw new Error('Workspace entry changed');
-          const data = bytes.subarray(0, size).toString('base64');
-          remaining -= data.length;
-          entries.push([relative, kind, data]);
-        } finally {
-          await handle.close();
-        }
+        const data = (await readCheckpointFile(full, remaining * 0.75, stat)).toString('base64');
+        remaining -= data.length;
+        entries.push([relative, kind, data]);
       }
     } finally {
       await directory.close();
