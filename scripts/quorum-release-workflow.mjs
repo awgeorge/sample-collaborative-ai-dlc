@@ -66,6 +66,12 @@ export async function publishFromActions(
   } catch {
     // SDK failures can include request bodies or headers.
     const stage = context.payload.inputs?.stage;
+    if (stage === 'reconcile') {
+      core.setFailed(
+        'Quorum journal reconciliation halted. Check both approved Blob versions and hashes, operation IDs, stopped routes and drain evidence.',
+      );
+      return;
+    }
     if (stage === 'recover' || stage === 'rollback') {
       core.setFailed(
         'Quorum ZIP deployment halted. Check the approved release, journal, destination routes and drain evidence before retrying.',
