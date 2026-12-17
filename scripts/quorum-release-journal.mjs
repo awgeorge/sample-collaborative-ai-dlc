@@ -30,19 +30,42 @@ export function validatePoolSettings(settings) {
     throw new Error('Invalid Quorum pool settings');
 }
 
-function validateRecord(record, complete) {
+function validateWorker(record) {
   // Receipts written before pool retention remain usable for ZIP-only recovery.
   if (record?.pool_settings !== undefined) validatePoolSettings(record.pool_settings);
-  const restore = record?.restore_source !== undefined;
   if (
     !isHash(record?.sha256) ||
-    (restore && (!record.rollback || !record.pool_settings || !isHash(record.restore_source))) ||
-    Object.keys(record).length !== 7 + Number(!!record.pool_settings) + Number(restore) ||
-    typeof record.revision !== 'string' ||
     typeof record.worker_digest !== 'string' ||
-    !/^[a-f0-9]{40}$/.test(record.revision) ||
     !/^sha256:[a-f0-9]{64}$/.test(record.worker_digest) ||
-    !isQuorumPoolOrigin(record.pool_origin) ||
+    !isQuorumPoolOrigin(record.pool_origin)
+  )
+    throw new Error('Invalid Quorum release worker');
+}
+
+function workerSnapshot({ sha256, worker_digest, pool_origin, pool_settings }) {
+  return { sha256, worker_digest, pool_origin, ...(pool_settings && { pool_settings }) };
+}
+
+function validateRecord(record, complete) {
+  validateWorker(record);
+  const restore = record.restore_source !== undefined;
+  const zip = record.zip_source !== undefined;
+  if (zip) {
+    validateWorker(record.zip_source);
+    if (
+      !record.rollback ||
+      restore ||
+      record.zip_source.sha256 !== record.from ||
+      !isDeepStrictEqual(record.zip_source, workerSnapshot(record.zip_source))
+    )
+      throw new Error('Invalid Quorum ZIP source');
+  }
+  if (
+    (restore && (!record.rollback || !record.pool_settings || !isHash(record.restore_source))) ||
+    Object.keys(record).length !==
+      7 + Number(!!record.pool_settings) + Number(restore) + Number(zip) ||
+    typeof record.revision !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(record.revision) ||
     typeof record.rollback !== 'boolean' ||
     (record.from === 'initial' ? record.rollback : !isHash(record.from)) ||
     record.from === record.sha256 ||
@@ -188,6 +211,28 @@ function restorationTarget({ current, previous, pending }, binding, candidate, f
   };
 }
 
+// A ZIP-only deployment already points at the destination. Resolve the
+// outgoing worker from verified history, never from a caller-supplied URL.
+// The initial deployment has only one pool.
+function zipDrainSource({ current, previous }, record) {
+  if (record.restore_source) throw new Error('Verify a pool restoration with the restore stage');
+  if (record.from === 'initial') return workerSnapshot(record);
+  const retained = [current, previous].find((entry) => entry?.sha256 === record.from);
+  const source = record.zip_source ?? retained;
+  if (
+    !source ||
+    (retained &&
+      record.zip_source &&
+      !isDeepStrictEqual(workerSnapshot(retained), record.zip_source)) ||
+    (source.pool_origin === record.pool_origin && source.worker_digest !== record.worker_digest) ||
+    (source.pool_settings &&
+      record.pool_settings &&
+      source.pool_settings.route_sha256 !== record.pool_settings.route_sha256)
+  )
+    throw new Error('Missing or inconsistent Quorum ZIP drain source');
+  return workerSnapshot(source);
+}
+
 export async function planApplicationRelease({
   binding,
   credential,
@@ -211,6 +256,7 @@ export async function planApplicationRelease({
   } else if (pending?.restore_source) {
     throw new Error('Resume the pending Quorum pool restoration');
   }
+  const zip = !restoration && (stage === 'recover' || stage === 'rollback');
   const replay =
     !pending &&
     matches(current, target) &&
@@ -222,6 +268,7 @@ export async function planApplicationRelease({
       restoration,
       verifyVersion,
       completed: true,
+      drainSource: zip ? zipDrainSource(state, current) : undefined,
       resume: current.operations,
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
@@ -257,7 +304,14 @@ export async function planApplicationRelease({
   }
 
   const attempt = { ...target, from, rollback };
+  // Replacing a partially deployed release removes its only journal entry.
+  // Preserve the worker, without copying operations or nesting history.
+  if (zip && rollback && pending) {
+    if (stage === 'rollback') attempt.zip_source = workerSnapshot(pending);
+    else if (pending.zip_source) attempt.zip_source = pending.zip_source;
+  }
   return {
+    drainSource: zip ? zipDrainSource(state, attempt) : undefined,
     restoration,
     verifyVersion,
     resume,

@@ -432,16 +432,58 @@ test('a partial update rolls back to the last complete release and the rollback 
   await assert.rejects(publishQuorumRelease(restore), /rollback interrupted/);
   assert.equal(journal.state.pending.rollback, true);
   assert.equal(journal.state.pending.from, second.apps.approvedHash);
+  const source = {
+    sha256: second.apps.approvedHash,
+    worker_digest: second.apps.binding.worker_digest,
+    pool_origin: second.apps.binding.pool_origin,
+    pool_settings: second.apps.binding.pool_settings,
+  };
+  assert.deepEqual(journal.state.pending.zip_source, source);
   await assert.rejects(publishQuorumRelease(restore), /Rollback requires/);
   await assert.rejects(publishQuorumRelease({ ...first.apps, stage: 'recover' }), /exact pending/);
   interruptRestore = false;
   const result = await publishQuorumRelease({ ...restore, stage: 'recover' });
   assert.equal(result.rollback, true);
+  assert.deepEqual(journal.state.current.zip_source, source);
   assert.equal(journal.state.pending, null);
   assert.equal(journal.state.previous, null);
   assert.equal(journal.state.current.sha256, first.apps.approvedHash);
   assert.deepEqual(first.sent, [...targets, ...targets]);
   assert.deepEqual(second.sent, ['azure-quorum']);
+});
+
+test('a displaced partial release cannot be recovered with a missing or corrupt source snapshot', async (t) => {
+  const first = await candidate(t, {
+    status(_, uploads) {
+      if (uploads.length > targets.length) throw new Error('interrupted');
+    },
+  });
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, {
+    baseline: first,
+    status() {
+      throw new Error('interrupted');
+    },
+  });
+  await assert.rejects(publishQuorumRelease(second.apps), /interrupted/);
+  const options = rollback(second, first);
+  await assert.rejects(publishQuorumRelease(options), /interrupted/);
+  const { journal } = first;
+  const { version } = journal;
+  const pending = journal.state.pending;
+  const snapshot = pending.zip_source;
+  for (const change of [
+    { sha256: first.apps.approvedHash },
+    { operations: [] },
+    { worker_digest: 'invalid' },
+  ]) {
+    pending.zip_source = { ...snapshot, ...change };
+    await assert.rejects(publishQuorumRelease({ ...options, stage: 'recover' }), /Invalid Quorum/);
+  }
+  delete pending.zip_source;
+  await assert.rejects(publishQuorumRelease({ ...options, stage: 'recover' }), /ZIP drain source/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(first.sent, [...targets, targets[0]]);
 });
 
 test('a lost upload response blocks fresh releases, recovery and rollback even on another runner', async (t) => {
