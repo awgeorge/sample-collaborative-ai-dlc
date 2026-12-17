@@ -40,6 +40,7 @@ test('Flex ZIPs load in isolation, with locked dependencies and separate registr
     assert.equal(code.includes('quorum-model"'), target === 'azure-quorum');
     assert.equal(code.includes('copilot-consent"'), target === 'azure-broker');
     await readFile(path.join(cwd, 'migrations/020-quorum-dispatch.sql'));
+    await readFile(path.join(cwd, 'migrations/021-intent-jobs.sql'));
     await readFile(path.join(cwd, 'policies/space.cedar'));
     // No checkout dependencies or ambient credentials in the child.
     execFileSync(

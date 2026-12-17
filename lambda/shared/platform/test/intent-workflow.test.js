@@ -618,3 +618,92 @@ it('records the pinned skip overlay without dispatching a skipped stage', async 
   ]);
   expect(f.dispatch).toHaveBeenCalledTimes(2);
 });
+
+async function managed() {
+  const f = await fixture([{}]);
+  const profile = randomUUID();
+  const { workers } = f.intent;
+  f.dispatch.mockImplementation((action) => workers.accept(action, profile));
+  await f.start();
+  return { ...f, workers, profile };
+}
+
+it('durably accepts one pinned job and closes the callback only with the matching worker checkpoint', async () => {
+  const f = await managed();
+  const { workers, profile } = f;
+  expect(await workers.accept(f.call(), profile)).toEqual({ accepted: true });
+  await expect(workers.accept({ ...f.call(), validationRound: 1 }, profile)).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await expect(workers.accept(f.call(), randomUUID())).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  expect(await workers.claim(randomUUID())).toBeNull();
+  const claims = (await Promise.all([workers.claim(profile), workers.claim(profile)])).filter(
+    Boolean,
+  );
+  expect(claims).toHaveLength(1);
+  const [ticket] = claims;
+  await workers.prepare(ticket, { challenge: 'a'.repeat(64) });
+  await expect(workers.prepare(ticket, { challenge: 'b'.repeat(64) })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await f.execution.updateStageState({
+    ...f.worker(),
+    state: 'SUCCEEDED',
+    cli: 'copilot',
+    cliSessionId: 'saved',
+  });
+  await expect(f.intent.completeStage(f.scope, f.result())).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  const checkpoint = {
+    ref: 'opaque',
+    sha256: 'f'.repeat(64),
+    bytes: 100,
+    dispatchId: f.call().idempotencyKey,
+    stageInstanceId: f.worker().stageInstanceId,
+    cli: 'copilot',
+    cliSessionId: 'saved',
+  };
+  await expect(
+    workers.complete(ticket, f.result(), { ...checkpoint, cliSessionId: 'other' }),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await f.step()).toEqual({ state: 'WAITING' });
+  await workers.complete(ticket, f.result(), checkpoint);
+  expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+  expect((await workers.prepare(ticket)).job.state).toBe('stopping');
+  await workers.release(ticket, true);
+  expect(await workers.claim(profile)).toBeNull();
+});
+
+it.each(['cancel', 'timeout'])(
+  'fences an expired lease, reconciles the same session and stops on %s',
+  async (reason) => {
+    const f = await managed();
+    const { workers, profile } = f;
+    const ticket = await workers.claim(profile);
+    const challenge = 'e'.repeat(64);
+    await workers.prepare(ticket, { challenge });
+    await pool.query(
+      'UPDATE process_records SET data=data || $3::jsonb WHERE execution_id=$1 AND record_key=$2',
+      [
+        f.executionId,
+        ticket.sk,
+        { availableAt: '2000-01-01', ...(reason === 'timeout' ? { deadline: '2000-01-01' } : {}) },
+      ],
+    );
+    if (reason === 'cancel') await f.intent.cancel(f.scope);
+    const retry = await workers.claim(profile);
+    expect(retry).toMatchObject({
+      sessionId: ticket.sessionId,
+      grantId: ticket.grantId,
+      state: 'sent',
+      challenge,
+    });
+    await expect(workers.release(ticket)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect((await workers.prepare(retry)).job.state).toBe('stopping');
+    expect(await f.step()).toEqual({ state: reason === 'cancel' ? 'CANCELLED' : 'FAILED' });
+    await workers.release(retry, true);
+  },
+);

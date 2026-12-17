@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
 import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../intent-workflow.js';
+import { createIntentJobs, dispatchFor } from './intent-jobs.js';
 import { transaction } from './database.js';
 import { checkEditWindow } from './quorum-state.js';
 import { prepareValidation } from './validation-evidence.js';
@@ -145,7 +146,7 @@ export function createIntentWorkflowRepository({
 
   // The private dispatcher submits only verified final outcomes. Close the
   // callback in the same transaction as its wake, before gate evaluation.
-  async function completeStage(input, result) {
+  async function completeStage(input, result, receipt) {
     const scope = intentScope(input);
     requireFields(result, [
       'stageInstanceId',
@@ -160,9 +161,10 @@ export function createIntentWorkflowRepository({
       const { meta, run } = await load(db, scope);
       const sk = 'INTENT_RESULT#' + intentKey(scope, callback);
       const saved = await read(scope.intentId, sk, db);
-      if (saved && isDeepStrictEqual(saved.result, result)) return { accepted: true };
+      if (!receipt && saved && isDeepStrictEqual(saved.result, result)) return { accepted: true };
       if (
         saved ||
+        Boolean(run?.workerProfile) !== Boolean(receipt) ||
         !run ||
         meta.orchestratorRunId !== scope.orchestratorRunId ||
         !['RUNNING', 'WAITING'].includes(meta.status) ||
@@ -185,6 +187,7 @@ export function createIntentWorkflowRepository({
           : meta.status !== 'RUNNING' || row.pendingHumanTaskId || meta.pendingHumanTaskId)
       )
         throw conditionalFailure();
+      if (receipt) await seal(db, run, row, receipt);
       await put(db, { ...row, callbackClosed: true });
       await put(db, { executionId: scope.intentId, sk, result }, true);
       await signal(db, scope, 'intent-stage-completed', callback);
@@ -215,30 +218,37 @@ export function createIntentWorkflowRepository({
   // history, but it can no longer approve work or replace the callback.
   function cancel(input) {
     const scope = intentScope(input);
-    return current(scope, async (context) => {
-      const { db, meta, stage, run } = context;
-      if (!['CREATED', 'RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
-      const { executionId, pendingHumanTaskId: id } = meta;
-      if (id) {
-        const gate = await read(executionId, 'HUMAN#' + id, db);
-        if (
-          gate?.orchestratorRunId !== scope.orchestratorRunId ||
-          gate.stageInstanceId !== stage.stageInstanceId ||
-          (gate.stageCallbackId && gate.stageCallbackId !== run.callback)
-        )
-          throw conditionalFailure();
-        if (gate.status === 'pending')
-          await put(db, {
-            ...gate,
-            status: 'superseded',
-            supersededAt: clock(),
-            supersededBy: 'cancel',
-            ...executionTypeStateIndex({ executionId, type: 'HUMAN', state: 'superseded', id }),
-          });
-      }
-      await signal(db, scope, 'intent-cancelled');
-      return finish({ ...context, meta: { ...meta, pendingHumanTaskId: null } }, 'CANCELLED');
-    });
+    return current(scope, (context) => abort(context, 'CANCELLED'));
+  }
+  async function abort(context, status) {
+    const { db, meta, stage, run } = context;
+    const { scope } = run;
+    if (!['CREATED', 'RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
+    const { executionId, pendingHumanTaskId: id } = meta;
+    if (id) {
+      const gate = await read(executionId, 'HUMAN#' + id, db);
+      if (
+        gate?.orchestratorRunId !== scope.orchestratorRunId ||
+        gate.stageInstanceId !== stage.stageInstanceId ||
+        (gate.stageCallbackId && gate.stageCallbackId !== run.callback)
+      )
+        throw conditionalFailure();
+      if (gate.status === 'pending')
+        await put(db, {
+          ...gate,
+          status: 'superseded',
+          supersededAt: clock(),
+          supersededBy: status === 'CANCELLED' ? 'cancel' : 'worker-failure',
+          ...executionTypeStateIndex({ executionId, type: 'HUMAN', state: 'superseded', id }),
+        });
+    }
+    if (status === 'CANCELLED') await signal(db, scope, 'intent-cancelled');
+    else await signal(db, scope, 'intent-stage-completed', run.callback);
+    return finish(
+      { ...context, meta: { ...meta, pendingHumanTaskId: null } },
+      status,
+      status === 'FAILED' ? 'Isolated worker failed or timed out' : undefined,
+    );
   }
 
   async function inspect(context) {
@@ -257,20 +267,8 @@ export function createIntentWorkflowRepository({
     }
     if (!['RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
     const { stageInstanceId } = stage;
-    const ownership = { orchestratorRunId, stageInstanceId, stageCallbackId: run.callback };
-    if (!row.callbackClosed) {
-      if (run.dispatched) return waiting;
-      return {
-        dispatch: {
-          scope: run.scope,
-          stage,
-          ownership,
-          validationRound: run.round,
-          resumeHumanTaskId: run.resumeHumanTaskId ?? null,
-          idempotencyKey: intentKey(run.scope, run.callback),
-        },
-      };
-    }
+    if (!row.callbackClosed)
+      return run.dispatched ? waiting : { dispatch: dispatchFor(run, stage) };
     if (row.state === 'FAILED') return finish(context, 'FAILED', 'Stage failed');
     const task = {
       executionId,
@@ -334,6 +332,7 @@ export function createIntentWorkflowRepository({
   function advance(context) {
     context.run.index++;
     context.run.round = 0;
+    delete context.run.validationGateId;
     return context.run.index === context.run.plan.stages.length
       ? finish(context, 'SUCCEEDED')
       : claim(context);
@@ -401,15 +400,30 @@ export function createIntentWorkflowRepository({
         throw conditionalFailure();
       await checkEditWindow(db, meta);
       if (gate && !revise) return advance(context);
-      if (revise) run.round++;
+      if (revise) {
+        run.round++;
+        run.validationGateId = task.humanTaskId;
+      }
       return claim(context, row, task.humanTaskId);
     });
   }
 
+  const { seal, workers } = createIntentJobs({
+    pool,
+    clock,
+    ids,
+    put,
+    read,
+    current,
+    load,
+    abort,
+    complete: completeStage,
+  });
   return Object.freeze({
+    workers,
     schedule,
     cancel,
-    completeStage,
+    completeStage: (input, result) => completeStage(input, result),
     step,
     status: (input) => current(intentScope(input), ({ meta }) => ({ state: meta.status })),
   });
