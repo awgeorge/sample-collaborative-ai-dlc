@@ -13,7 +13,14 @@ import { transaction } from './database.js';
  */
 export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
   return {
-    async claim({ leaseSeconds = 30, limit = 20, executionId, quorumOnly = false } = {}) {
+    async claim({
+      leaseSeconds = 30,
+      limit = 20,
+      executionId,
+      quorumOnly = false,
+      intentRoute = null,
+    } = {}) {
+      if (intentRoute !== null) requireIdentifier(intentRoute, 'intentRoute');
       if (executionId !== undefined) requireIdentifier(executionId, 'executionId');
       if (
         !Number.isInteger(leaseSeconds) ||
@@ -29,11 +36,18 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
         (
           await db.query(
             `WITH pending AS (
-           SELECT id FROM workflow_outbox w WHERE delivered_at IS NULL
-           AND CASE WHEN w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
+           SELECT w.id, e.project_id FROM workflow_outbox w JOIN executions e USING(execution_id)
+           LEFT JOIN process_records r ON r.execution_id=w.execution_id AND r.record_key='INTENT#'||w.run_id
+           WHERE w.delivered_at IS NULL
+           AND CASE WHEN $8::text IS NOT NULL THEN
+             NOT $7::boolean AND w.signal_name IN ('intent-start','intent-stage-completed','human-task-answered')
+             AND e.data->'platform'=$5::jsonb AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
+             AND r.data#>>'{scope,route}'=$8 AND r.data#>>'{scope,projectId}'=e.project_id
+             AND r.data#>>'{scope,intentId}'=e.execution_id AND r.data#>>'{scope,orchestratorRunId}'=w.run_id
+           WHEN w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
              THEN EXISTS (
-               SELECT 1 FROM executions e JOIN process_records q USING (execution_id)
-               WHERE e.execution_id=w.execution_id AND e.data->'platform'=$5::jsonb
+               SELECT 1 FROM process_records q
+               WHERE q.execution_id=w.execution_id AND e.data->'platform'=$5::jsonb
                  AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
                  AND e.project_id=w.payload->>'projectId'
                  AND e.execution_id=w.payload->>'intentId'
@@ -41,12 +55,12 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
                  AND q.data->>'workflowRunId'=w.run_id
                  AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $6::text
              )
-             ELSE NOT $7::boolean END
-           AND ($4::text IS NULL OR execution_id=$4)
-           AND (lease_until IS NULL OR lease_until<=now()) ORDER BY created_at,id
-           LIMIT $1 FOR UPDATE SKIP LOCKED
+             ELSE NOT $7::boolean AND r.record_key IS NULL AND w.signal_name NOT IN ('intent-start','intent-stage-completed') END
+           AND ($4::text IS NULL OR w.execution_id=$4)
+           AND (lease_until IS NULL OR lease_until<=now()) ORDER BY w.created_at,w.id
+           LIMIT $1 FOR UPDATE OF w SKIP LOCKED
          ) UPDATE workflow_outbox o SET lease_id=$2,lease_until=now()+$3*interval '1 second',attempts=attempts+1
-         FROM pending WHERE o.id=pending.id RETURNING o.*`,
+         FROM pending WHERE o.id=pending.id RETURNING o.*,pending.project_id`,
             [
               limit,
               leaseId,
@@ -55,6 +69,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
               validatePlatformBinding(binding),
               quorumRoute,
               quorumOnly,
+              intentRoute,
             ],
           )
         ).rows.map((row) => ({
@@ -62,7 +77,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
           executionId: row.execution_id,
           runId: row.run_id,
           name: row.signal_name,
-          payload: row.payload,
+          payload: intentRoute ? { ...row.payload, projectId: row.project_id } : row.payload,
           leaseId: row.lease_id,
         })),
       );

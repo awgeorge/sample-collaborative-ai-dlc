@@ -8,6 +8,7 @@ export async function deliverWorkflowSignals({ outbox, workflow, executionId: ta
 
   const batch = await outbox.claim({
     executionId: target,
+    ...(workflow.intentRoute ? { intentRoute: workflow.intentRoute } : {}),
     ...(workflow.quorumOnly ? { quorumOnly: true } : {}),
   });
   const results = await Promise.allSettled(

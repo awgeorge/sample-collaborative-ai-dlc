@@ -260,7 +260,11 @@ export function createApplicationHttp({
         part,
       );
     if (workflowAction) {
-      if (!workflowActions || (workflow.quorumOnly && workflowAction.groups.humanTaskId))
+      if (
+        !workflowActions ||
+        (workflow.quorumOnly && workflowAction.groups.humanTaskId) ||
+        (workflow.intentRoute && !workflowAction.groups.humanTaskId)
+      )
         return unavailable();
       await readIntent(projectId, intentId, user);
       return workflowActions(

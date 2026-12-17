@@ -6,6 +6,7 @@ import {
   HUMAN_TASK_KINDS,
   isHumanTaskAnswerStatus,
 } from '../../v2-process-keys.js';
+import { gateAnswerBytes, GATE_ANSWER_MAX_BYTES, parseChoice } from '../../gate-answer.js';
 import { offeredSectionMode, offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
@@ -244,15 +245,50 @@ export function createHumanTaskRepository({
         if (reviewer) {
           if (meta.projectId !== review.projectId || meta.intentId !== input.executionId)
             throw forbidden();
-          if (!gate.validationEvidenceHash && !sectionReview)
+          let question = false;
+          if (review.intentRoute) {
+            const run = await read(input.executionId, 'INTENT#' + gate.orchestratorRunId, db);
+            if (
+              run?.scope?.route !== review.intentRoute ||
+              run.scope.projectId !== meta.projectId ||
+              run.scope.intentId !== meta.intentId ||
+              run.scope.orchestratorRunId !== meta.orchestratorRunId ||
+              run.plan.stages[run.index].stageInstanceId !== gate.stageInstanceId ||
+              meta.status !== 'WAITING' ||
+              meta.pendingHumanTaskId !== input.humanTaskId
+            )
+              throw forbidden();
+            question =
+              gate.kind === 'question' &&
+              !!gate.stageCallbackId &&
+              gate.stageCallbackId === run.callback;
+            if (
+              gateAnswerBytes(input.answer) > GATE_ANSWER_MAX_BYTES ||
+              (question &&
+                (input.status !== 'answered' ||
+                  input.answer == null ||
+                  parseChoice(input.answer, [
+                    'loop-back',
+                    'override-and-approve',
+                    'grant-autonomy',
+                  ])))
+            )
+              throw new PlatformError(
+                'INVALID_GATE_ANSWER',
+                'Expected a bounded answer for this task',
+              );
+          }
+          if (!question && !gate.validationEvidenceHash && !sectionReview)
             throw new PlatformError(
               'UNSUPPORTED_GATE',
               'This gate requires another answer handler',
               501,
             );
-          const choice = gate.ladderPlanHash
-            ? offeredSectionMode(gate, input)
-            : offeredValidationChoice(gate, input);
+          const choice = question
+            ? 'answered'
+            : gate.ladderPlanHash
+              ? offeredSectionMode(gate, input)
+              : offeredValidationChoice(gate, input);
           if (!choice)
             throw new PlatformError(
               'INVALID_GATE_ANSWER',

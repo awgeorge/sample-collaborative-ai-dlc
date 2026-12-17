@@ -2,6 +2,8 @@ import { app } from '@azure/functions';
 import * as durable from 'durable-functions';
 import { deliverWorkflowSignals } from '../shared/platform/workflow-signals.js';
 import { createAzureApi } from './http.js';
+import { createIntentClient, intentRoute } from './intent-client.js';
+import { registerIntentOrchestration } from './intent-orchestrator.js';
 import { createQuorumWorkflow } from './quorum-client.js';
 import { registerQuorumOrchestration } from './quorum-orchestrator.js';
 
@@ -11,6 +13,7 @@ export function registerPlatformApi({
   platform,
   origin,
   oneShot,
+  dispatchIntent,
   taskHub,
   getClient = durable.getClient,
 }) {
@@ -19,17 +22,30 @@ export function registerPlatformApi({
     authLevel: 'anonymous',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   };
-  if (oneShot === undefined) {
+  const intents = dispatchIntent !== undefined;
+  if (!intents && oneShot === undefined) {
     app.http('platform-api', { ...http, handler: createAzureApi({ platform, origin }) });
     return;
   }
 
-  if (platform.provider === 'azure' && !taskHub?.name)
-    throw new TypeError('A Quorum task hub is required');
   const activities = platform.controllerActivities;
-  registerQuorumOrchestration({ activities, oneShot });
+  if (intents) {
+    // Quorum rollout and drain assume a dedicated hub. Never put intent
+    // history or its timers in the Quorum host.
+    if (oneShot !== undefined) throw new TypeError('Intent and Quorum require separate hosts');
+    registerIntentOrchestration({
+      activities,
+      dispatch: dispatchIntent,
+      route: intentRoute(taskHub),
+    });
+  } else {
+    if (platform.provider === 'azure' && !taskHub?.name)
+      throw new TypeError('A Quorum task hub is required');
+    registerQuorumOrchestration({ activities, oneShot });
+  }
   const workflow = (context) => {
     const client = getClient(context);
+    if (intents) return createIntentClient({ client, taskHub, intent: activities.intentWorkflow });
     if (taskHub && client.taskHubName !== taskHub.name) return undefined;
     return createQuorumWorkflow({ activities, client });
   };
@@ -39,7 +55,7 @@ export function registerPlatformApi({
     handler: (request, context) =>
       createAzureApi({ platform, origin, workflow: workflow(context) })(request),
   });
-  app.timer('quorum-signals', {
+  app.timer(intents ? 'intent-signals' : 'quorum-signals', {
     schedule: '*/15 * * * * *',
     runOnStartup: false,
     useMonitor: true,
@@ -47,6 +63,7 @@ export function registerPlatformApi({
     handler: (_timer, context) =>
       deliverWorkflowSignals({ outbox: platform.outbox, workflow: workflow(context) }),
   });
+  if (intents) return;
   // Run separately so a failing task hub cannot keep expired edits locked.
   app.timer('quorum-deadlines', {
     schedule: '0 * * * * *',

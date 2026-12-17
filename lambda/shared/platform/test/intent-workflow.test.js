@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { beforeAll, afterAll, expect, it, vi } from 'vitest';
+import { app } from '@azure/functions';
+import { registerPlatformApi } from '../../../azure-api/functions.js';
+import { intentRoute, intentInstanceId } from '../../../azure-api/intent-client.js';
+import { beforeAll, afterAll, afterEach, expect, it, vi } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { artifactScope } from './artifact-fixture.js';
@@ -24,6 +27,7 @@ beforeAll(async () => {
     },
   });
 });
+afterEach(() => vi.restoreAllMocks());
 afterAll(async () => pool?.end());
 
 async function fixture(stages = [{ humanValidation: 'required' }, {}], meta = {}) {
@@ -177,7 +181,10 @@ it('schedules a pinned plan once, waits for confirmed work and advances only aft
     'v2.execution.succeeded',
     'v2.stage.validated',
   ]);
-  const messages = await platform.outbox.claim({ executionId: f.executionId });
+  const messages = await platform.outbox.claim({
+    executionId: f.executionId,
+    intentRoute: f.scope.route,
+  });
   expect(messages.map((m) => m.name).toSorted()).toEqual([
     'human-task-answered',
     'intent-stage-completed',
@@ -344,4 +351,159 @@ it('does not repeat a consumed approval after a lost receipt acknowledgement', a
   );
   expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
   expect(await f.execution.listReceipts(f.executionId)).toHaveLength(1);
+});
+
+async function host(f) {
+  const taskHub = { name: 'IntentHub', account: 'intenttest' };
+  f.scope.route = intentRoute(taskHub);
+  const { projectId, intentId } = f.scope;
+  const origin = 'https://test.example.invalid';
+  const actors = {};
+  for (const role of ['owner', 'viewer']) {
+    const userId = await platform.identities.resolve({ issuer: origin, subject: randomUUID() });
+    actors[role] = { userId, displayName: role };
+    await platform.membership.change({
+      spaceId: projectId,
+      userId,
+      role,
+      actorId: actors.owner.userId,
+      action: role === 'owner' ? 'space-created' : 'member-added',
+    });
+  }
+  await platform.membership.setStageRoleOverride({
+    spaceId: projectId,
+    actorId: actors.owner.userId,
+    override: false,
+  });
+  const functions = {};
+  for (const kind of ['generic', 'http', 'timer'])
+    vi.spyOn(app, kind).mockImplementation((name, options) => {
+      functions[name] = options;
+    });
+  const client = {
+    taskHubName: taskHub.name,
+    getStatus: vi.fn().mockResolvedValue(null),
+    startNew: vi.fn(async (name, { instanceId, input }) => {
+      client.getStatus.mockResolvedValue({ name, instanceId, input, runtimeStatus: 'Running' });
+      return instanceId;
+    }),
+    raiseEvent: vi.fn(),
+  };
+  const identity = { validateAccessToken: async (token) => actors[token] };
+  const register = (overrides) =>
+    registerPlatformApi({
+      platform: { ...platform, identity },
+      origin,
+      taskHub,
+      getClient: () => client,
+      dispatchIntent: f.dispatch,
+      ...overrides,
+    });
+  register();
+  const post = async (path, input, user = 'owner') =>
+    functions['platform-api'].handler(
+      new Request(origin + '/api/projects/' + projectId + '/intents/' + intentId + '/' + path, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + user, 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      }),
+      {},
+    );
+  return {
+    register,
+    client,
+    post,
+    functions,
+    taskHub,
+    actors,
+    step: () => functions['intent-step-v1'].handler(f.scope),
+    relay: () => functions['intent-signals'].handler({}, {}),
+  };
+}
+
+it('routes a trusted start, question, completion and approval through the registered host', async () => {
+  const f = await fixture([{ humanValidation: 'required' }]);
+  const h = await host(f);
+  expect(h.functions).not.toHaveProperty('quorum-signals');
+  await f.intent.schedule(f.scope);
+  expect(await platform.outbox.claim({ executionId: f.executionId })).toEqual([]);
+  expect(await platform.outbox.claim({ executionId: f.executionId, quorumOnly: true })).toEqual([]);
+  expect(await platform.outbox.claim({ executionId: f.executionId, intentRoute: 'other' })).toEqual(
+    [],
+  );
+  const other = await createPostgresPlatform({
+    provider: 'local',
+    pool,
+    binding: { ...platform.binding, workflowVersion: 'other' },
+  });
+  expect(
+    await other.outbox.claim({ executionId: f.executionId, intentRoute: f.scope.route }),
+  ).toEqual([]);
+  h.client.taskHubName = 'WrongHub';
+  await expect(h.relay()).rejects.toMatchObject({ code: 'WORKFLOW_UNAVAILABLE' });
+  expect(h.client.startNew).not.toHaveBeenCalled();
+  h.client.taskHubName = h.taskHub.name;
+  expect(await h.relay()).toEqual({ delivered: 1 });
+  expect(h.client.startNew).toHaveBeenCalledWith('intent-run-v1', {
+    instanceId: intentInstanceId(f.scope),
+    input: f.scope,
+  });
+  expect(await h.step()).toEqual({ state: 'RUNNING' });
+  expect(await h.step()).toEqual({ state: 'WAITING' });
+  const task = await f.execution.createHumanTask({
+    ...f.worker(),
+    kind: 'question',
+    prompt: 'Which environment?',
+  });
+  const path = 'gates/' + task.humanTaskId + '/answer';
+  const input = { answer: { freeText: 'private answer' } };
+  expect((await h.post(path, input, 'viewer')).status).toBe(403);
+  expect((await h.post(path, { answer: { decision: 'override-and-approve' } })).status).toBe(400);
+  expect((await h.post(path, { answer: 'a'.repeat(66000) })).status).toBe(400);
+  expect((await h.post('artifacts/source/quorum-edit', {})).status).toBe(501);
+  const response = await h.post(path, input);
+  expect(response.status).toBe(200);
+  expect(JSON.parse(response.body).answeredBy).toBe(h.actors.owner.userId);
+  expect(response.body).not.toContain(f.worker().ownership.stageCallbackId);
+  expect((await h.post(path, input)).status).toBe(409);
+  expect(await h.step()).toEqual({ state: 'WAITING' });
+  await f.intent.completeStage(f.scope, f.result('WAITING_FOR_HUMAN'));
+  expect(await h.relay()).toEqual({ delivered: 1 });
+  expect(await h.step()).toEqual({ state: 'RUNNING' });
+  expect(await h.step()).toEqual({ state: 'WAITING' });
+  await f.execution.resumeStageRow(f.worker());
+  await f.complete();
+  expect(await h.relay()).toEqual({ delivered: 1 });
+  expect(await h.step()).toEqual({ state: 'WAITING' });
+  const reviewPath = 'gates/' + (await f.read()).pendingHumanTaskId + '/answer';
+  const approve = { answer: { decision: 'approve' } };
+  expect((await h.post(reviewPath, approve, 'viewer')).status).toBe(403);
+  expect((await h.post(reviewPath, approve)).status).toBe(200);
+  expect(await h.step()).toEqual({ state: 'SUCCEEDED' });
+  expect(await h.relay()).toEqual({ delivered: 0 });
+  expect(h.client.raiseEvent).toHaveBeenCalledTimes(4);
+  for (const args of h.client.raiseEvent.mock.calls)
+    expect(args).toEqual([
+      intentInstanceId(f.scope),
+      'intent-changed-v1',
+      { id: expect.stringMatching(/^[a-f0-9]{64}$/) },
+    ]);
+});
+
+it('refuses another route’s gate and cannot mix the dedicated Quorum and intent hosts', async () => {
+  const f = await fixture();
+  const h = await host(f);
+  expect(() => h.register({ oneShot: vi.fn() })).toThrow('separate hosts');
+  expect(() => h.register({ taskHub: null })).toThrow('task hub');
+  expect(() => h.register({ dispatchIntent: null })).toThrow('dispatcher');
+  f.scope.route = 'another';
+  await f.start();
+  await f.complete();
+  await f.step();
+  const task = (await f.read()).pendingHumanTaskId;
+  expect(
+    (await h.post('gates/' + task + '/answer', { answer: { decision: 'approve' } })).status,
+  ).toBe(403);
+  expect((await f.execution.getHumanTask(f.executionId, task)).status).toBe('pending');
+  expect(h.client.raiseEvent).not.toHaveBeenCalled();
 });

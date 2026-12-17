@@ -33,7 +33,11 @@ export function createWorkflowHttp({ platform, workflow, log }) {
           answeredBy: actor.userId,
           answeredByName: actor.displayName,
         },
-        { projectId: scope.projectId, steering: input.steering?.trim() },
+        {
+          projectId: scope.projectId,
+          steering: input.steering?.trim(),
+          intentRoute: workflow.intentRoute,
+        },
       );
       if (!answered) throw conditionalFailure('Gate or reviewed evidence changed');
       result = {
