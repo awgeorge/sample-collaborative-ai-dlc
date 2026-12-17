@@ -653,6 +653,11 @@ function restoration(source, destination) {
                   AzureFunctionsJobHost__extensions__durableTask__hubName: verifier.hub_name,
                   AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName:
                     'QuorumStorage',
+                  QuorumStorage__credential: 'managedidentity',
+                  AZURE_CONTROL_CLIENT_ID: 'fixture-control',
+                  QuorumStorage__clientId: 'fixture-control',
+                  AzureFunctionsJobHost__extensions__durableTask__storageProvider__type:
+                    state.provider,
                   QuorumStorage__blobServiceUri:
                     'https://' + verifier.storage_account + '.blob.core.windows.net/',
                   QuorumStorage__queueServiceUri:
@@ -742,6 +747,10 @@ test('the stopped hosts and both sides of the plan must agree with the drain ver
   await assert.rejects(publishQuorumRelease(options), /Unverified restored route/);
   assert.deepEqual(state.commands, []);
   state.hub = undefined;
+  state.provider = 'otherProvider';
+  await assert.rejects(publishQuorumRelease(options), { code: 'QUORUM_HUB_REQUIRED' });
+  assert.deepEqual(state.commands, []);
+  state.provider = undefined;
   for (const change of [
     { before: null },
     { after: { hub_name: 'OtherHub' } },

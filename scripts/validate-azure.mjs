@@ -13,7 +13,7 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 
 import { drainTarget } from './azure-release-identity.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
-import { deploymentSites } from './deploy-azure-functions.mjs';
+import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
 
@@ -98,6 +98,8 @@ function verifyQuorumPlan(plan) {
   ).change.after;
   assert.deepEqual(azureApiConfiguration(host.app_settings).binding, configuration.binding);
   assert.equal(azureQuorumConfiguration(controller), undefined);
+  verifyDrainRoute('azure-api', controller, verifier, [binding.pool_origin]);
+  verifyDrainRoute('azure-quorum', host.app_settings, verifier, [binding.pool_origin]);
   assert.equal(host.app_settings.AZURE_QUORUM_ENABLED, 'false');
   // Exercise both parsers on copies of the mocked settings. There is no
   // Functions registration, network client or enabled deployment here.

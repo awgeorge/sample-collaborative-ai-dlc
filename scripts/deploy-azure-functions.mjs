@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { quorumTaskHub } from '../lambda/azure-api/config.js';
 import { functionTargets, releaseDirectory } from './package-azure-functions.mjs';
 import { federatedCredential, management, releaseGroup, uuid } from './azure-release-identity.mjs';
 
@@ -73,6 +74,26 @@ export function validateOperations(operations, complete = false) {
     )
   )
     throw new Error('Invalid OneDeploy checkpoints');
+}
+
+// Use the controller's Durable binding parser even while dispatch is disabled.
+// An alternate provider or connection could otherwise hide active instances.
+export function verifyDrainRoute(target, settings, verifier, origins) {
+  const api = target === 'azure-api';
+  const username = verifier.prefix + (api ? '-control' : '-quorum');
+  const database =
+    'postgres://' + username + '@' + verifier.database_host + '/' + verifier.database_name;
+  const hub = api
+    ? quorumTaskHub(settings ?? {})
+    : { name: settings?.QUORUM_HUB_NAME, account: settings?.QUORUM_STORAGE_ACCOUNT };
+  if (
+    settings?.AZURE_QUORUM_ENABLED !== 'false' ||
+    !origins.includes(settings.QUORUM_SESSION_POOL_ORIGIN) ||
+    settings.AZURE_POSTGRES_URL !== database ||
+    hub.name !== verifier.hub_name ||
+    hub.account !== verifier.storage_account
+  )
+    throw new Error('Unverified restored route for ' + target);
 }
 
 export async function deployAzureFunctions({
@@ -165,31 +186,7 @@ export async function deployAzureFunctions({
         { method: 'POST' },
       );
       const settings = result.ok && (await result.json()).properties;
-      const api = site.target === 'azure-api';
-      const username = binding.prefix + (api ? '-control' : '-quorum');
-      const database =
-        'postgres://' + username + '@' + verifier.database_host + '/' + verifier.database_name;
-      const hub = api
-        ? settings?.AzureFunctionsJobHost__extensions__durableTask__hubName
-        : settings?.QUORUM_HUB_NAME;
-      const storage = api
-        ? settings?.AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName ===
-            'QuorumStorage' &&
-          settings.QuorumStorage === undefined &&
-          ['blob', 'queue', 'table'].every(
-            (service) =>
-              settings['QuorumStorage__' + service + 'ServiceUri'] ===
-              'https://' + verifier.storage_account + '.' + service + '.core.windows.net/',
-          )
-        : settings?.QUORUM_STORAGE_ACCOUNT === verifier.storage_account;
-      if (
-        settings?.AZURE_QUORUM_ENABLED !== 'false' ||
-        !origins.includes(settings.QUORUM_SESSION_POOL_ORIGIN) ||
-        settings.AZURE_POSTGRES_URL !== database ||
-        hub !== verifier.hub_name ||
-        !storage
-      )
-        throw new Error('Unverified restored route for ' + site.target);
+      verifyDrainRoute(site.target, settings, verifier, origins);
     }
   }
   await stopped();
