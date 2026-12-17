@@ -87,6 +87,9 @@ async function releaseFixture(
     provisioningState: 'Succeeded',
     poolManagementEndpoint: poolOrigin + '/',
     containerType: 'CustomContainer',
+    poolManagementType: 'Dynamic',
+    scaleConfiguration: { maxConcurrentSessions: 3, readySessionInstances: 0 },
+    sessionNetworkConfiguration: { status: 'EgressDisabled' },
     environmentId: group + '/providers/Microsoft.App/managedEnvironments/aidlctest-quorum',
     customContainerTemplate: { containers: [{ name: 'quorum', image }] },
   };
@@ -181,6 +184,7 @@ async function releaseFixture(
       ...publisher,
       sites,
       pool_origin: poolOrigin,
+      pool_settings: { max_sessions: 3, copilot_egress: 'disabled', route_sha256: hash('runtime') },
       worker_digest: manifest.digest,
       journal_url: journalUrl,
     },
@@ -531,5 +535,32 @@ test('read-only receipt replay cannot report a release superseded during its che
   changed = true;
   await assert.rejects(publishQuorumRelease(apps), /changed during verification/);
   assert.equal(journal.writes.length, 7);
+  assert.deepEqual(sent, targets);
+});
+
+test('pinned pool settings reject live capacity, egress and dispatch changes', async (t) => {
+  const { apps, journal, pool, sent } = await candidate(t);
+  pool.scaleConfiguration.maxConcurrentSessions = 4;
+  await assert.rejects(publishQuorumRelease(apps), /capacity or egress/);
+  pool.scaleConfiguration.maxConcurrentSessions = 3;
+  pool.sessionNetworkConfiguration.status = 'EgressEnabled';
+  await assert.rejects(publishQuorumRelease(apps), /capacity or egress/);
+  assert.deepEqual(sent, []);
+  pool.sessionNetworkConfiguration.status = 'EgressDisabled';
+  await publishQuorumRelease(apps);
+  assert.deepEqual(journal.state.current.pool_settings, apps.binding.pool_settings);
+  apps.binding.pool_settings.route_sha256 = hash('different hub');
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /exact pending/);
+  delete apps.binding.pool_settings;
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /exact pending/);
+  assert.deepEqual(sent, targets);
+});
+
+test('old deployment bindings and journal entries still support ZIP recovery', async (t) => {
+  const { apps, journal, sent } = await candidate(t);
+  delete apps.binding.pool_settings;
+  const receipt = await publishQuorumRelease(apps);
+  assert.equal(journal.state.current.pool_settings, undefined);
+  assert.deepEqual(await publishQuorumRelease(apps), receipt);
   assert.deepEqual(sent, targets);
 });

@@ -13,13 +13,14 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 
 import { deploymentSites } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
-import { journalTarget } from './quorum-release-journal.mjs';
+import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
 
 function verifyQuorumPlan(plan) {
   const binding = plan.output_changes.quorum_deployment.after;
   const publisher = plan.output_changes.quorum_worker_publication.after;
   assert.deepEqual(registryTarget(publisher), registryTarget(binding));
   journalTarget(binding);
+  validatePoolSettings(binding.pool_settings);
   const sites = deploymentSites(binding);
   for (const { id, identity } of sites) {
     const site = plan.resource_changes.find(
@@ -38,6 +39,10 @@ function verifyQuorumPlan(plan) {
   const { publicKey, registry } = JSON.parse(deployment.parameters_content);
   const pool = JSON.parse(deployment.template_content).resources[0];
   assert.equal(registry.value, publisher.login_server);
+  assert.equal(
+    pool.properties.scaleConfiguration.maxConcurrentSessions,
+    binding.pool_settings.max_sessions,
+  );
   assert.equal(poolTarget(binding, binding.worker_digest).split('/').at(-1), pool.name);
   assert.ok(
     pool.properties.customContainerTemplate.containers[0].image.includes(

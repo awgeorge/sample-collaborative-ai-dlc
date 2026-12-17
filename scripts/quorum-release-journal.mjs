@@ -1,5 +1,6 @@
 import { BlockBlobClient } from '@azure/storage-blob';
 import { buffer } from 'node:stream/consumers';
+import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { releaseGroup } from './azure-release-identity.mjs';
 import { validateOperations } from './deploy-azure-functions.mjs';
@@ -14,10 +15,25 @@ export function journalTarget(binding) {
   return url;
 }
 
+export function validatePoolSettings(settings) {
+  if (
+    !Number.isSafeInteger(settings?.max_sessions) ||
+    settings.max_sessions < 1 ||
+    !['disabled', 'standard', 'business', 'enterprise', 'individual'].includes(
+      settings.copilot_egress,
+    ) ||
+    !isHash(settings.route_sha256) ||
+    Object.keys(settings).length !== 3
+  )
+    throw new Error('Invalid Quorum pool settings');
+}
+
 function validateRecord(record, complete) {
+  // Receipts written before pool retention remain usable for ZIP-only recovery.
+  if (record?.pool_settings !== undefined) validatePoolSettings(record.pool_settings);
   if (
     !isHash(record?.sha256) ||
-    Object.keys(record).length !== 7 ||
+    Object.keys(record).length !== (record.pool_settings ? 8 : 7) ||
     typeof record.revision !== 'string' ||
     typeof record.worker_digest !== 'string' ||
     !/^[a-f0-9]{40}$/.test(record.revision) ||
@@ -67,7 +83,8 @@ function matches(record, target) {
     record?.sha256 === target.sha256 &&
     record.revision === target.revision &&
     record.worker_digest === target.worker_digest &&
-    record.pool_origin === target.pool_origin
+    record.pool_origin === target.pool_origin &&
+    (!record.pool_settings || isDeepStrictEqual(record.pool_settings, target.pool_settings))
   );
 }
 

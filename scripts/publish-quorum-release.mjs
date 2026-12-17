@@ -5,7 +5,11 @@ import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-confi
 import { federatedCredential, management, releaseGroup } from './azure-release-identity.mjs';
 import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
 import { verifyQuorumRelease } from './package-quorum-release.mjs';
-import { journalTarget, planApplicationRelease } from './quorum-release-journal.mjs';
+import {
+  journalTarget,
+  planApplicationRelease,
+  validatePoolSettings,
+} from './quorum-release-journal.mjs';
 
 export const publicationStages = ['worker', 'applications', 'recover', 'rollback'];
 export const historicalStage = (stage) => stage === 'recover' || stage === 'rollback';
@@ -57,6 +61,16 @@ async function readResource(id, version, { credential, fetcher, signal }) {
 async function checkPool(binding, id, image, request) {
   const pool = await readResource(id, '2026-01-01', request);
   const containers = pool.customContainerTemplate?.containers;
+  const settings = binding.pool_settings;
+  if (
+    settings &&
+    (pool.poolManagementType !== 'Dynamic' ||
+      pool.scaleConfiguration?.maxConcurrentSessions !== settings.max_sessions ||
+      pool.scaleConfiguration?.readySessionInstances !== 0 ||
+      pool.sessionNetworkConfiguration?.status !==
+        (settings.copilot_egress === 'disabled' ? 'EgressDisabled' : 'EgressEnabled'))
+  )
+    throw new Error('Live session pool capacity or egress does not match the release');
   const environment =
     releaseGroup(binding) +
     '/providers/Microsoft.App/managedEnvironments/' +
@@ -126,6 +140,7 @@ export async function publishQuorumRelease({
     deploymentSites(binding);
     pool = poolTarget(binding, release.worker_digest);
     journalTarget(binding);
+    if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
     if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
       throw new Error('Expected an approved release source');
   }
@@ -166,6 +181,7 @@ export async function publishQuorumRelease({
         revision,
         worker_digest: release.worker_digest,
         pool_origin: binding.pool_origin,
+        ...(binding.pool_settings && { pool_settings: binding.pool_settings }),
       },
     });
     const operations = await deployAzureFunctions({
