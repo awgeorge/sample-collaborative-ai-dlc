@@ -6,14 +6,14 @@ import {
   HUMAN_TASK_KINDS,
   isHumanTaskAnswerStatus,
 } from '../../v2-process-keys.js';
-import { offeredValidationChoice } from '../../validation-approval.js';
+import { offeredSectionMode, offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { forbidden, lockReviewer, requireStageDecision } from './stage-decisions.js';
 import { checkEditWindow } from './quorum-state.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
-import { offeredMode, prepareLadder, recordSectionMode, reviewedPlan } from './section-mode.js';
+import { prepareLadder, recordSectionMode, reviewedPlan } from './section-mode.js';
 import { recordStageApproval } from './stage-approval-activity.js';
 import {
   prepareValidation,
@@ -251,7 +251,7 @@ export function createHumanTaskRepository({
               501,
             );
           const choice = gate.ladderPlanHash
-            ? offeredMode(gate, input)
+            ? offeredSectionMode(gate, input)
             : offeredValidationChoice(gate, input);
           if (!choice)
             throw new PlatformError(
@@ -312,7 +312,7 @@ export function createHumanTaskRepository({
         if (gate.batchEvidenceHash && !(await batchDecision(db, meta, gate, input))) return null;
         if (
           gate.ladderPlanHash &&
-          (!offeredMode(gate, input) || !(await reviewedPlan(db, meta, gate, read)))
+          (!offeredSectionMode(gate, input) || !(await reviewedPlan(db, meta, gate, read)))
         )
           return null;
         const updated = {

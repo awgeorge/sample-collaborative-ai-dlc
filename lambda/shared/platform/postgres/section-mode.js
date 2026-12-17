@@ -1,20 +1,8 @@
-import { GATE_ANSWER_MAX_BYTES, gateAnswerBytes, parseChoice } from '../../gate-answer.js';
+import { offeredSectionMode } from '../../validation-approval.js';
 import { buildEventRow, CONSTRUCTION_AUTONOMY_MODES } from '../../v2-process-keys.js';
 import { conditionalFailure, requireFields } from '../contracts.js';
 import { batchDecision, sectionSkeletonEnabled } from './batch-approval.js';
 import { validationRequestHash } from './validation-evidence.js';
-
-export function offeredMode(gate, { answer, status, answeredBy }) {
-  if (
-    !['answered', 'approved'].includes(status) ||
-    typeof answeredBy !== 'string' ||
-    !answeredBy.trim() ||
-    gateAnswerBytes(answer) > GATE_ANSWER_MAX_BYTES
-  )
-    return null;
-  const choice = parseChoice(answer, CONSTRUCTION_AUTONOMY_MODES);
-  return gate.options.includes(choice) ? choice : null;
-}
 
 // A decision is for one promotion. Recheck the original solo review before
 // allowing a mode change, including after the answer signal was delayed.
@@ -71,7 +59,7 @@ export async function prepareLadder(db, meta, input, read) {
 }
 
 export async function recordSectionMode(db, meta, gate, { read, put, clock, ids }) {
-  const choice = offeredMode(gate, gate);
+  const choice = offeredSectionMode(gate);
   const plan = await reviewedPlan(db, meta, gate, read);
   if (!choice || !plan) throw conditionalFailure('Section decision changed');
   const now = clock();

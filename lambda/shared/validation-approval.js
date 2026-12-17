@@ -28,15 +28,33 @@ export function validationChoice(gate, gateOptions) {
   );
 }
 
+const validHumanAnswer = (answeredBy, answer) =>
+  typeof answeredBy === 'string' &&
+  answeredBy.trim().length > 0 &&
+  gateAnswerBytes(answer) <= GATE_ANSWER_MAX_BYTES;
+
+// Changing how many human reviews remain requires an explicit choice.
+// A feedback field cannot grant autonomy or contradict that choice.
+export function offeredSectionMode(gate, { status, answer, answeredBy } = gate) {
+  if (!['approved', 'answered'].includes(status) || !validHumanAnswer(answeredBy, answer))
+    return null;
+  const fields =
+    typeof answer === 'string'
+      ? [answer]
+      : [answer?.decision, answer?.mode, answer?.choice].filter((value) => value !== undefined);
+  const choices = new Set(
+    fields.map((value) => (typeof value === 'string' ? parseChoice(value, gate.options) : null)),
+  );
+  const feedback =
+    typeof answer?.freeText === 'string' ? parseChoice(answer.freeText, gate.options) : null;
+  if (feedback && !choices.has(feedback)) return null;
+  return choices.size === 1 ? [...choices][0] : null;
+}
+
 // New policy-evaluated gates require a recognized human decision. Keep the
 // legacy unparsed-answer fallback confined to existing workflow histories.
 export function offeredValidationChoice(gate, { status, answer, answeredBy } = gate) {
-  if (
-    typeof answeredBy !== 'string' ||
-    !answeredBy.trim() ||
-    gateAnswerBytes(answer) > GATE_ANSWER_MAX_BYTES
-  )
-    return null;
+  if (!validHumanAnswer(answeredBy, answer)) return null;
   const choice =
     parseChoice(answer, GATE_CHOICES) ??
     (answer == null && status === 'approved' ? 'approve' : null);

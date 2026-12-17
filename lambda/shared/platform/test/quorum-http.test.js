@@ -405,6 +405,25 @@ it('requires a consumed walking skeleton approval before choosing how to run rem
   expect(await f.openLadder()).toEqual({ humanTaskId: 'mode' });
 });
 
+it('never infers permission for autonomous lanes from contradictory fields or feedback', async () => {
+  const f = await parallelReview({ off: true });
+  await f.openLadder();
+  for (const answer of [
+    { decision: 'autonomous', mode: 'gated' },
+    { decision: 'approve', freeText: 'autonomous' },
+    { freeText: 'autonomous' },
+    { mode: 'autonomous', choice: 'gated' },
+    { decision: 'autonomous', freeText: 'gated' },
+  ])
+    expect((await f.answer(f.ladder, answer)).status).toBe(400);
+  expect((await platform.execution.getHumanTask(f.executionId, 'mode')).status).toBe('pending');
+  expect((await f.answer(f.ladder, { mode: 'gated', freeText: 'Review each batch.' })).status).toBe(
+    200,
+  );
+  await f.resume(f.ladder);
+  expect((await platform.execution.getUnitPlan(f.executionId)).autonomyMode).toBe('gated');
+});
+
 it('a revision request cannot authorize the remaining lanes', async () => {
   const f = await parallelReview();
   await f.openSolo();
