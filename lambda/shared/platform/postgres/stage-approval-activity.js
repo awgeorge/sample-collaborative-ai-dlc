@@ -20,8 +20,14 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
   if (!buildGateOptions({ findings: gate.findings }).includes(choice))
     throw conditionalFailure('Findings do not permit this approval');
 
-  const scope = { executionId, stageInstanceId, attempt };
-  const key = receiptKey(executionId, { kind: 'stage-approval', stageInstanceId, attempt });
+  const { unitSlug, sectionIndex } = gate;
+  const scope = { executionId, stageInstanceId, attempt, unitSlug, sectionIndex };
+  const key = receiptKey(executionId, {
+    kind: 'stage-approval',
+    stageInstanceId,
+    attempt,
+    unitSlug,
+  });
   const before = await read(executionId, key.sk, db);
   const result = { ok: true, choice };
   // All evidence and audit events commit with this receipt. On replay the
@@ -29,6 +35,7 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
   if (before) {
     if (
       before.humanTaskId !== humanTaskId ||
+      before.sectionIndex !== sectionIndex ||
       before.decidedBy !== gate.answeredBy ||
       before.choice !== choice ||
       before.boundDigest !== gate.validationEvidenceHash
@@ -58,6 +65,8 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
       buildEventRow({
         executionId,
         stageInstanceId,
+        unitSlug,
+        sectionIndex,
         ...fields,
         eventId: ids(),
         now,
@@ -84,6 +93,7 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
     decidedByName: gate.answeredByName,
     detail: stageApprovalDetail({
       stageInstanceId,
+      ...(unitSlug ? { unitSlug, sectionIndex } : {}),
       producedHeads: evidence.heads,
       learning: approvalLearning(gate),
       stageApprovalOverride: override?.stageApprovalOverride,

@@ -118,6 +118,8 @@ export function buildOverrideEvidence(gate, stageId, overridable) {
 
 export function stageApprovalDetail({
   stageInstanceId,
+  unitSlug,
+  sectionIndex,
   producedHeads,
   learning = null,
   autoApprove = false,
@@ -153,8 +155,8 @@ export function stageApprovalDetail({
     // decision covers, recorded once rather than per entry.
     approvedInputsScope: {
       stageInstanceId: stageInstanceId ?? null,
-      sectionIndex: stageHeads[0]?.sectionIndex ?? null,
-      unitSlug: stageHeads[0]?.unitSlug ?? null,
+      sectionIndex: sectionIndex ?? stageHeads[0]?.sectionIndex ?? null,
+      unitSlug: unitSlug ?? stageHeads[0]?.unitSlug ?? null,
     },
     ...(observedHeads.length > stageHeads.length
       ? { observedInputsOutOfScope: observedHeads.length - stageHeads.length }

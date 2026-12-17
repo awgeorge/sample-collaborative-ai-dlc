@@ -26,32 +26,37 @@ beforeAll(async () => {
 afterAll(async () => pool?.end());
 
 const check = { sensorId: 'lint', severity: 'blocking', fireOn: 'gate' };
-async function fixture({ executionId: suppliedId } = {}) {
-  const scope = { projectId: randomUUID(), intentId: randomUUID() };
+async function fixture({ executionId: suppliedId, sibling, unitSlug, sectionIndex } = {}) {
+  const scope = sibling?.scope ?? { projectId: randomUUID(), intentId: randomUUID() };
+  const lane = unitSlug ? { unitSlug, sectionIndex } : {};
   const executionId = suppliedId ?? scope.intentId;
   const ownership = {
     orchestratorRunId: 'run-1',
-    stageInstanceId: 'design-1',
+    stageInstanceId: unitSlug ? `design-${sectionIndex}-${unitSlug}` : 'design-1',
     stageCallbackId: randomUUID(),
   };
   const { stageInstanceId, orchestratorRunId, stageCallbackId } = ownership;
   const task = {
     ...scope,
+    ...lane,
     executionId,
     stageInstanceId,
     orchestratorRunId,
     humanTaskId: randomUUID(),
   };
   const input = { ...task, attempt: 1 };
-  await platform.knowledge.createProject({ projectId: scope.projectId, name: 'Review' });
-  await platform.knowledge.ensureIntent({ ...scope, title: 'Release gate' });
-  await platform.execution.createExecution({
-    ...scope,
-    executionId,
-    orchestratorRunId,
-    status: 'RUNNING',
-  });
+  if (!sibling) {
+    await platform.knowledge.createProject({ projectId: scope.projectId, name: 'Review' });
+    await platform.knowledge.ensureIntent({ ...scope, title: 'Release gate' });
+    await platform.execution.createExecution({
+      ...scope,
+      executionId,
+      orchestratorRunId,
+      status: 'RUNNING',
+    });
+  }
   await platform.execution.putStage({
+    ...lane,
     executionId,
     stageInstanceId,
     stageId: 'design',
@@ -67,6 +72,7 @@ async function fixture({ executionId: suppliedId } = {}) {
   });
   const sensor = (fields = {}) =>
     platform.execution.recordSensorRun({
+      ...lane,
       executionId,
       stageInstanceId,
       ownership,
@@ -82,6 +88,7 @@ async function fixture({ executionId: suppliedId } = {}) {
     platform.controllerActivities.openEngineGate({
       ...input,
       kind: 'validation',
+      ...(unitSlug ? { laneGate: true } : {}),
       validation: {
         stageCallbackId,
         policy: { learnings: 'on' },
@@ -102,7 +109,8 @@ async function fixture({ executionId: suppliedId } = {}) {
       answer: decision,
       ...fields,
     });
-  const resume = () => platform.controllerActivities.resumeHumanTask(task);
+  const resume = (fields = {}) =>
+    platform.controllerActivities.resumeHumanTask({ ...task, ...fields });
   return { scope, input, ownership, sensor, open, gate, answer, resume };
 }
 
@@ -252,8 +260,99 @@ const artifact = (f, id, stageInstanceId, content = 'First draft') =>
     id,
     artifactType: id,
     content,
-    provenance: { executionId: f.input.executionId, stageInstanceId },
+    provenance: {
+      executionId: f.input.executionId,
+      stageInstanceId,
+      unitSlug: f.input.unitSlug,
+      sectionIndex: f.input.sectionIndex,
+    },
   });
+
+it('keeps lane approvals, overrides and artifact snapshots independent across a shared wait', async () => {
+  const a = await fixture({ unitSlug: 'api', sectionIndex: 0 });
+  const b = await fixture({ sibling: a, unitSlug: 'ui', sectionIndex: 0 });
+  const { executionId, projectId, intentId, orchestratorRunId } = a.input;
+  await a.sensor({ result: 'PASS' });
+  await b.sensor();
+  await artifact(a, 'design', a.input.stageInstanceId);
+  await a.open();
+  await artifact(b, 'design', b.input.stageInstanceId);
+  await b.open();
+  expect((await platform.execution.getExecution(executionId)).status).toBe('RUNNING');
+  await platform.controllerActivities.openEngineGate({
+    projectId,
+    intentId,
+    executionId,
+    orchestratorRunId,
+    humanTaskId: 'global',
+    kind: 'approval',
+  });
+  expect(await b.answer('approve')).toBeNull();
+  await Promise.all([
+    a.answer('approve'),
+    b.answer({ decision: 'override-and-approve', reason: 'Reviewed UI' }),
+  ]);
+  await Promise.all([a.resume(), b.resume()]);
+  await Promise.all([approve(a), approve(b), approve(b)]);
+  expect(await platform.execution.getExecution(executionId)).toMatchObject({
+    status: 'WAITING',
+    pendingHumanTaskId: 'global',
+  });
+  const receipts = await platform.execution.listReceipts(executionId);
+  expect(receipts).toHaveLength(3);
+  const heads = await platform.knowledge.readCurrentArtifactHeadHashes(a.scope);
+  for (const f of [a, b]) {
+    const { unitSlug, sectionIndex, stageInstanceId } = f.input;
+    const { logicalKey, snapshotHash } = heads.find((head) => head.unitSlug === unitSlug);
+    const receipt = await platform.execution.getReceipt(executionId, {
+      kind: 'stage-approval',
+      stageInstanceId,
+      attempt: 1,
+      unitSlug,
+    });
+    expect(receipt).toMatchObject({
+      unitSlug,
+      sectionIndex,
+      detail: {
+        approvedInputsScope: { stageInstanceId, unitSlug, sectionIndex },
+        approvedInputs: [{ logicalKey, snapshotHash }],
+      },
+    });
+    expect(receipt.detail).not.toHaveProperty('learnings');
+  }
+  expect(receipts.find((row) => row.kind === 'sensor-override')).toMatchObject({
+    unitSlug: 'ui',
+    sectionIndex: 0,
+  });
+  expect(
+    (await platform.execution.listEvents(executionId)).map((row) => row.unitSlug).toSorted(),
+  ).toEqual(['api', 'ui', 'ui']);
+});
+
+it('requires the exact lane and section through consumption and replay, even with no output', async () => {
+  const f = await fixture({ unitSlug: 'core', sectionIndex: 1 });
+  const other = await fixture({ sibling: f, unitSlug: 'core', sectionIndex: 2 });
+  await f.sensor({ result: 'PASS' });
+  await artifact(other, 'design', other.input.stageInstanceId);
+  await expect(f.open({}, { laneGate: false })).rejects.toMatchObject({ code: 'INVALID_GATE' });
+  await expect(f.open({}, { sectionIndex: undefined })).rejects.toMatchObject({
+    code: 'INVALID_GATE',
+  });
+  await f.open({ outputArtifacts: [{ artifact: 'design' }] });
+  expect((await f.gate()).findings).toMatchObject([{ code: 'required_artifact_missing' }]);
+  await f.answer({ decision: 'override-and-approve', reason: 'No design required' });
+  for (const fields of [{ sectionIndex: undefined }, { sectionIndex: 2 }, { unitSlug: 'other' }])
+    await expect(f.resume(fields)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await f.resume();
+  await approve(f);
+  for (const fields of [{ sectionIndex: undefined }, { sectionIndex: 2 }, { unitSlug: 'other' }])
+    await expect(approve(f, fields)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  const [receipt] = await platform.execution.listReceipts(f.input.executionId);
+  expect(receipt.detail).toMatchObject({
+    approvedInputsScope: { unitSlug: 'core', sectionIndex: 1 },
+    approvedInputs: [],
+  });
+});
 
 it('freezes only reviewed stage inputs once, then records the learning from that receipt', async () => {
   const f = await fixture();

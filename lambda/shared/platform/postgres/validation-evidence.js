@@ -39,9 +39,22 @@ export async function readValidationEvidence(db, scope, stage) {
     ],
   );
   const records = rows.map((row) => row.data);
+  if (
+    stage.unitSlug &&
+    records.some(
+      (row) =>
+        (row.unitSlug != null && row.unitSlug !== stage.unitSlug) ||
+        (row.sectionIndex != null && row.sectionIndex !== stage.sectionIndex),
+    )
+  )
+    throw conditionalFailure('Stage evidence belongs to another lane');
   const heads = artifactHeadHashes(
     (await readArtifactEntries(db, scope, true)).map((row) => row.view),
     scope.intentId,
+  ).filter(
+    (head) =>
+      !stage.unitSlug ||
+      (head.unitSlug === stage.unitSlug && head.sectionIndex === stage.sectionIndex),
   );
   return {
     receipts: records.filter((row) => row.type === 'Receipt'),
@@ -144,7 +157,8 @@ export async function prepareValidation(db, input, stage) {
     (validation.validationRound ?? 0) < 0
   )
     throw conditionalFailure('Expected the successful dispatch and its pinned validation policy');
-  const learningsRitual = learningRitualEnabled(validation.policy);
+  // The learning prompt is once per workflow stage, never repeated per unit.
+  const learningsRitual = !stage.unitSlug && learningRitualEnabled(validation.policy);
   if (input.learningsRitual !== undefined && input.learningsRitual !== learningsRitual)
     throw conditionalFailure('Learning ritual differs from pinned policy');
   const evidence = await readValidationEvidence(db, input, stage);

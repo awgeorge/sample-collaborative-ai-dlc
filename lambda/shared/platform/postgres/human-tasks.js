@@ -30,6 +30,9 @@ const scopeFields = [...required, 'stageInstanceId', 'unitSlug', 'sectionIndex']
 const definition = (gate) =>
   canonicalJson(buildHumanTaskRow({ ...gate, status: 'pending', now: null }));
 
+const sameLane = (gate, owner) =>
+  (owner.unitSlug ?? null) === gate.unitSlug && (owner.sectionIndex ?? null) === gate.sectionIndex;
+
 const matchesAttempt = (stage, gate) =>
   stage != null &&
   (stage.attempt ?? 0) === gate.stageAttempt &&
@@ -37,6 +40,7 @@ const matchesAttempt = (stage, gate) =>
     (stage.state === 'SUCCEEDED' && stageOwnerHash(stage) === gate.validationOwnerHash)) &&
   (!stage.orchestratorRunId || stage.orchestratorRunId === gate.orchestratorRunId) &&
   (stage.unitSlug ?? null) === gate.unitSlug &&
+  (!gate.validationOwnerHash || !gate.laneGate || sameLane(gate, stage)) &&
   humanTaskMatchesOwner({
     task: gate,
     stageInstanceId: stage.stageInstanceId,
@@ -95,8 +99,11 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         !HUMAN_TASK_KINDS.includes(input.kind) ||
         (input.validation !== undefined &&
           (input.kind !== 'validation' ||
-            input.unitSlug != null ||
-            input.laneGate ||
+            Boolean(input.laneGate) !== (input.unitSlug != null) ||
+            (input.laneGate &&
+              (!Number.isSafeInteger(input.sectionIndex) ||
+                input.sectionIndex < 0 ||
+                input.loopBackTarget != null)) ||
             input.options != null)) ||
         (input.laneGate != null && typeof input.laneGate !== 'boolean') ||
         (input.kind === 'validation' && !stageInstanceId) ||
@@ -112,7 +119,11 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         if (stageInstanceId) {
           item.stageAttempt = attempt;
           stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
-          if (!matchesAttempt(stage, item)) throw conditionalFailure('Gate stage attempt changed');
+          if (
+            !matchesAttempt(stage, item) ||
+            (input.validation && item.laneGate && !sameLane(item, stage))
+          )
+            throw conditionalFailure('Gate stage attempt changed');
         }
         const saved = await read(executionId, item.sk, db);
         if (input.validation !== undefined) {
@@ -265,16 +276,15 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       });
     },
     async recordStageApproval(input) {
-      requireFields(input, [...required, 'stageInstanceId', 'attempt']);
+      requireFields(input, [...scopeFields, 'attempt']);
       const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
       requireIdentifier(stageInstanceId, 'stageInstanceId');
       return transaction(pool, async (db) => {
         const meta = await lockController(db, input);
         const gate = await read(executionId, `HUMAN#${humanTaskId}`, db);
         if (
-          meta.status !== 'RUNNING' ||
-          meta.pendingHumanTaskId ||
           gate?.kind !== 'validation' ||
+          (!gate.laneGate && (meta.status !== 'RUNNING' || meta.pendingHumanTaskId)) ||
           !gate.validationEvidenceHash ||
           !gate.validationOwnerHash ||
           !gate.callbackConsumedAt ||
@@ -284,13 +294,15 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           gate.orchestratorRunId !== orchestratorRunId ||
           gate.stageInstanceId !== stageInstanceId ||
           gate.stageCallbackId != null ||
-          gate.laneGate ||
-          gate.unitSlug != null ||
+          (gate.laneGate
+            ? !sameLane(gate, input)
+            : input.unitSlug != null ||
+              (input.sectionIndex != null && input.sectionIndex !== gate.sectionIndex)) ||
           !Number.isSafeInteger(attempt) ||
           attempt < 0 ||
           gate.stageAttempt !== attempt
         )
-          throw conditionalFailure('Expected a consumed sequential validation gate');
+          throw conditionalFailure('Expected a consumed validation gate for this stage');
         const stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
         if (!matchesAttempt(stage, gate)) throw conditionalFailure('Gate stage attempt changed');
         return recordStageApproval(db, input, gate, stage, { read, put, clock, ids });
@@ -308,6 +320,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           gate?.orchestratorRunId !== orchestratorRunId ||
           gate.humanTaskId !== humanTaskId ||
           (gate.laneGate && !gate.unitSlug) ||
+          (gate.validationOwnerHash && gate.laneGate && !sameLane(gate, input)) ||
           (gate.stageCallbackId ?? null) !== (input.stageCallbackId ?? null) ||
           !humanTaskMatchesOwner({ ...input, task: gate })
         )
