@@ -202,7 +202,10 @@ describe('atomic execution ownership', () => {
     const { rows } = await pool.query('SELECT * FROM workflow_outbox WHERE execution_id=$1', [id]);
     expect(rows).toHaveLength(1);
     expect(rows[0].payload.humanTaskId).toBe(gate.humanTaskId);
-    const batches = await Promise.all([platform.outbox.claim(), platform.outbox.claim()]);
+    const batches = await Promise.all([
+      platform.outbox.claim({ executionId: id }),
+      platform.outbox.claim({ executionId: id }),
+    ]);
     const signals = batches.flat().filter((signal) => signal.executionId === id);
     expect(signals).toHaveLength(1);
     await expect(platform.outbox.acknowledge({ ...signals[0], leaseId: 'old' })).rejects.toThrow(

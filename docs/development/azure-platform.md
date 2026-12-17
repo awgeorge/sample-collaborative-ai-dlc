@@ -845,6 +845,15 @@ Caller preconditions must agree with that task. A worker question must still
 be the pending question for the same stage callback. A stale answer changes
 neither the task nor the workflow outbox.
 
+`deliverWorkflowSignals` leases a bounded batch from that outbox and calls an
+injected `workflow.signal` with the stable message ID, execution ID, original
+run ID, signal name and payload. The transport must target that specific run
+and tolerate duplicate IDs. Only `{ accepted: true }` acknowledges a delivery.
+Failures and expired leases allow another attempt. A failed delivery leaves
+other acknowledged messages alone. This is a private workflow channel,
+separate from realtime refresh hints. Tests use an in-process transport.
+There is no deployed signal sender or Azure workflow listener.
+
 The host calls `controllerActivities.resumeHumanTask` before waiting and
 again when woken. It supplies the captured project, intent, execution, run
 and task IDs, plus the stage instance, callback, unit and section when

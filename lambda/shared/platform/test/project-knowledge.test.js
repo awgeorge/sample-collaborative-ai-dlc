@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -405,11 +406,16 @@ const approval = async ({ projectId, gate = {}, answer = {}, receipt = {} } = {}
     answeredByName: 'Ada',
     ...answer,
   });
-  // Model delivery of this gate's signal only. Other suites claim pending
-  // signals in shared, bounded batches.
-  await pool.query('UPDATE workflow_outbox SET delivered_at=now() WHERE execution_id=$1', [
+  const delivery = await deliverWorkflowSignals({
+    outbox: platform.outbox,
     executionId,
-  ]);
+    workflow: {
+      signal: async (signal) => ({
+        accepted: signal.runId === orchestratorRunId && signal.payload.humanTaskId === humanTaskId,
+      }),
+    },
+  });
+  expect(delivery.delivered).toBe(1);
   await platform.controllerActivities.resumeHumanTask({
     ...scope,
     executionId,

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { conditionalFailure, PlatformError } from '../contracts.js';
+import { conditionalFailure, PlatformError, requireIdentifier } from '../contracts.js';
 import { transaction } from './database.js';
 
 /**
@@ -8,7 +8,8 @@ import { transaction } from './database.js';
  */
 export function createWorkflowOutbox(pool) {
   return {
-    async claim({ leaseSeconds = 30, limit = 20 } = {}) {
+    async claim({ leaseSeconds = 30, limit = 20, executionId } = {}) {
+      if (executionId !== undefined) requireIdentifier(executionId, 'executionId');
       if (
         !Number.isInteger(leaseSeconds) ||
         leaseSeconds < 1 ||
@@ -24,11 +25,12 @@ export function createWorkflowOutbox(pool) {
           await db.query(
             `WITH pending AS (
            SELECT id FROM workflow_outbox WHERE delivered_at IS NULL
+           AND ($4::text IS NULL OR execution_id=$4)
            AND (lease_until IS NULL OR lease_until<=now()) ORDER BY created_at,id
            LIMIT $1 FOR UPDATE SKIP LOCKED
          ) UPDATE workflow_outbox o SET lease_id=$2,lease_until=now()+$3*interval '1 second',attempts=attempts+1
          FROM pending WHERE o.id=pending.id RETURNING o.*`,
-            [limit, leaseId, leaseSeconds],
+            [limit, leaseId, leaseSeconds, executionId],
           )
         ).rows.map((row) => ({
           id: row.id,
