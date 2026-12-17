@@ -39,6 +39,10 @@ export function createQuorumWorkflow({ client, activities }) {
       const { state } = await activities.readQuorumEdit(scope);
       const active = Object.hasOwn(QUORUM_PHASE_HOURS, state);
       const instanceId = quorumInstanceId(scope);
+      const matches = (status) =>
+        status?.name === quorumOrchestrator &&
+        status.instanceId === instanceId &&
+        isDeepStrictEqual(status.input, scope);
       const status = await lookup(client, instanceId);
       if (!status) {
         if (!active) return { accepted: true };
@@ -47,18 +51,23 @@ export function createQuorumWorkflow({ client, activities }) {
         const started = await client.startNew(quorumOrchestrator, { instanceId, input: scope });
         return { accepted: started === instanceId };
       }
-      if (
-        status.name !== quorumOrchestrator ||
-        status.instanceId !== instanceId ||
-        !isDeepStrictEqual(status.input, scope)
-      )
-        return { accepted: false };
+      if (!matches(status)) return { accepted: false };
       if (status.runtimeStatus === Status.Pending && phase === 'PLANNING')
         return { accepted: true };
       if (status.runtimeStatus !== Status.Running) return { accepted: !active };
       if (phase === 'APPLYING') {
         // A wake-up carries no authority. Replayed events never select documents.
         await client.raiseEvent(instanceId, message.name, { id: message.id });
+        // The SDK also resolves raiseEvent on HTTP 410. If the instance
+        // stopped during delivery, only a committed outcome settles the edit.
+        if (active) {
+          const after = await lookup(client, instanceId);
+          if (!matches(after)) return { accepted: false };
+          if (after.runtimeStatus !== Status.Running) {
+            const latest = await activities.readQuorumEdit(scope);
+            return { accepted: !Object.hasOwn(QUORUM_PHASE_HOURS, latest.state) };
+          }
+        }
       }
       return { accepted: true };
     },

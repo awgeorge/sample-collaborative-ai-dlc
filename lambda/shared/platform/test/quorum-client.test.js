@@ -29,11 +29,16 @@ it('reconciles a lost start acknowledgement and sends only a wake-up through the
       const now = new Date().toISOString();
       status = { ...running, createdTime: now, lastUpdatedTime: now, output: null };
       res.writeHead(503).end();
-    } else res.writeHead(202).end();
+    } else if (writes.length === 2) res.writeHead(202).end();
+    else {
+      status.runtimeStatus = 'Terminated';
+      res.writeHead(410).end();
+    }
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
+    vi.stubEnv('NO_PROXY', '127.0.0.1');
     const binding = durable.input.durableClient();
     const rpcBaseUrl = 'http://127.0.0.1:' + server.address().port + '/';
     const client = durable.getClient({
@@ -52,7 +57,11 @@ it('reconciles a lost start acknowledgement and sends only a wake-up through the
       ['/orchestrators/quorum-edit-v1/' + instanceId, scope],
       ['/instances/' + instanceId + '/raiseEvent/quorum-edit-decided', { id: decision.id }],
     ]);
+    // The SDK resolves both HTTP 202 and 410. In the second case an active
+    // edit has lost its listener and must keep its outbox record.
+    await expect(signal(decision)).resolves.toEqual({ accepted: false });
   } finally {
+    vi.unstubAllEnvs();
     server.close();
     await once(server, 'close');
   }
@@ -120,4 +129,17 @@ it('rejects unrelated envelopes and verifies ownership before accessing Durable 
   await expect(signal(request)).rejects.toThrow('Proxy');
   expect(client.startNew).not.toHaveBeenCalled();
   expect(quorumInstanceId({ ...scope, runId: 'different' })).not.toBe(instanceId);
+});
+
+it('settles a fast completion only after checking the persisted edit again', async () => {
+  const { signal, client, activities } = listener(running);
+  const completed = { ...running, runtimeStatus: 'Completed' };
+  client.getStatus.mockResolvedValueOnce(running).mockResolvedValueOnce(completed);
+  activities.readQuorumEdit
+    .mockResolvedValueOnce({ state: 'APPLYING' })
+    .mockResolvedValueOnce({ state: 'SUCCEEDED' });
+  expect(await signal(decision)).toEqual({ accepted: true });
+  expect(activities.readQuorumEdit).toHaveBeenCalledTimes(2);
+  client.getStatus.mockResolvedValueOnce(running).mockResolvedValueOnce(null);
+  expect(await signal(decision)).toEqual({ accepted: false });
 });
