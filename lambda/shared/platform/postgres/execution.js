@@ -277,6 +277,16 @@ export function createPostgresExecutionRepository(
       ]);
       return transaction(pool, async (db) => {
         const before = await lock(db, input.executionId, input.ownership);
+        // A worker may repeat its progress update after a park or resume.
+        // Only the gate transactions can change the execution's wait.
+        if (
+          input.ownership &&
+          ((input.status !== undefined && input.status !== before.status) ||
+            (input.pendingHumanTaskId !== undefined &&
+              input.pendingHumanTaskId !== (before.pendingHumanTaskId ?? null)) ||
+            (input.resumeRequired !== undefined && before.resumeRequired != null))
+        )
+          throw conditionalFailure('Worker cannot change the execution wait');
         if (
           (input.fromStatus != null && before.status !== input.fromStatus) ||
           (input.ifOrchestratorRunId != null &&
@@ -397,6 +407,9 @@ export function createPostgresExecutionRepository(
         const meta = await lock(db, input.executionId, ownership);
         if (runId && (meta.orchestratorRunId !== runId || !active(meta)))
           throw conditionalFailure();
+        const park = ownership ? !input.unitSlug : orchestratorRunId && !input.laneGate;
+        if (park && meta.pendingHumanTaskId)
+          throw conditionalFailure('Execution is already waiting on another gate');
         if (runId) item.orchestratorRunId = runId;
         if (ownership) {
           item.stageCallbackId = ownership.stageCallbackId;
@@ -416,7 +429,7 @@ export function createPostgresExecutionRepository(
           });
         }
         await put(db, item, true);
-        if ((ownership && !input.unitSlug) || (orchestratorRunId && !input.laneGate))
+        if (park)
           await saveMeta(
             db,
             indexedMeta({ ...meta, status: 'WAITING', pendingHumanTaskId: item.humanTaskId }),

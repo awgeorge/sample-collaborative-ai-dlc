@@ -210,6 +210,44 @@ describe('atomic execution ownership', () => {
     );
     await platform.outbox.acknowledge(signals[0]);
   });
+  it('commits just one linear wait when a worker and controller park concurrently', async () => {
+    const { id, ownership } = await run();
+    const worker = {
+      executionId: id,
+      ownership,
+      stageInstanceId: ownership.stageInstanceId,
+      humanTaskId: 'worker',
+      kind: 'question',
+    };
+    const controller = {
+      executionId: id,
+      orchestratorRunId: ownership.orchestratorRunId,
+      humanTaskId: 'controller',
+      kind: 'validation',
+    };
+    const results = await Promise.allSettled(
+      [worker, controller].map((task) => platform.execution.createHumanTask(task)),
+    );
+    const [winner] = results.filter((result) => result.status === 'fulfilled');
+    expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
+      { reason: { code: 'CONDITION_FAILED' } },
+    ]);
+    const { humanTaskId } = winner.value;
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: humanTaskId,
+    });
+    const workerWon = humanTaskId === worker.humanTaskId;
+    expect(
+      await platform.execution.getHumanTask(
+        id,
+        workerWon ? controller.humanTaskId : worker.humanTaskId,
+      ),
+    ).toBeNull();
+    expect((await platform.execution.getStage(id, ownership.stageInstanceId)).state).toBe(
+      workerWon ? 'WAITING_FOR_HUMAN' : 'RUNNING',
+    );
+  });
   it('resumes the saved answer once even when delivery is early or repeated', async () => {
     const { id, ownership } = await run();
     const { humanTaskId } = await platform.execution.createHumanTask({
@@ -386,7 +424,12 @@ describe('atomic execution ownership', () => {
           ownership: { ...ownership, stageCallbackId: 'callback-2' },
         });
       } else {
-        await platform.execution.createHumanTask(question);
+        await platform.execution.updateStageState({
+          executionId: id,
+          stageInstanceId: ownership.stageInstanceId,
+          state: 'WAITING_FOR_HUMAN',
+          pendingHumanTaskId: 'new-question',
+        });
       }
       for (const expected of [conditions, {}, { ifOrchestratorRunId: '', ifStageCallbackId: '' }])
         expect(await platform.execution.answerHumanTask({ ...answer, ...expected })).toBeNull();

@@ -827,6 +827,11 @@ or mark the execution complete. The AWS store retains its existing grant
 contract. No running Azure workers need a transition because hosted dispatch
 remains disabled.
 
+An owned worker progress update can repeat the current status and pending
+task. It cannot replace the execution's wait. Competing linear parks commit
+only one gate. A worker with a signed unit must include that unit on its
+questions so that only its own stage parks.
+
 On PostgreSQL, the saved human task determines which run receives an answer.
 Caller preconditions must agree with that task. A worker question must still
 be the pending question for the same stage callback. A stale answer changes

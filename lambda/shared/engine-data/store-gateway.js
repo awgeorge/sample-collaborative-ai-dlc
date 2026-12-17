@@ -286,6 +286,8 @@ export const createStoreGateway = ({
       // The controller owns validation and override decisions. Workers still
       // open their own questions and persist attempt-scoped checkpoint evidence.
       if (method === 'createHumanTask' && input.kind !== 'question') deny('op_not_allowed');
+      // Omitting the signed unit would turn a lane question into a global wait.
+      if (method === 'createHumanTask' && grant.unitSlug && !input.unitSlug) deny('scope_mismatch');
       if (
         method === 'updateExecution' &&
         input.status &&

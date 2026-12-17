@@ -244,6 +244,8 @@ const loopBackFixture = async () => {
     humanTaskId: gateId,
     ownership: reviewOwner,
     stageInstanceId: reviewOwner.stageInstanceId,
+    unitSlug: 'api',
+    sectionIndex: 0,
     kind: 'approval',
     loopBackTarget: 'code',
   });
@@ -901,6 +903,8 @@ it('does not use an answered gate from another lane to archive that lane or the 
     humanTaskId: 'web-choice',
     ownership: foreign,
     stageInstanceId: foreign.stageInstanceId,
+    unitSlug: 'web',
+    sectionIndex: 0,
     kind: 'approval',
     loopBackTarget: 'code',
   });
@@ -1205,6 +1209,51 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
   });
   expect(invalid.error).toMatchObject({ code: 'grant_invalid' });
   expect(writeFiles).not.toHaveBeenCalled();
+});
+
+it('preserves a controller wait across stage progress and lane questions', async () => {
+  const { scope, ownership, token } = await graphFixture();
+  const executionId = scope.intentId;
+  const call = (method, fields) =>
+    invokeGraph({
+      grant: token,
+      op: 'store.' + method,
+      args: [{ executionId, ownership, ...fields }],
+    });
+  const { humanTaskId } = await platform.execution.createHumanTask({
+    executionId,
+    orchestratorRunId: ownership.orchestratorRunId,
+    kind: 'validation',
+  });
+  for (const fields of [
+    { status: 'RUNNING' },
+    { pendingHumanTaskId: 'other' },
+    { pendingHumanTaskId: null, ifPendingHumanTaskId: humanTaskId },
+  ]) {
+    expect(await call('updateExecution', fields)).toMatchObject({
+      error: { code: 'CONDITION_FAILED' },
+    });
+  }
+  const question = { kind: 'question', stageInstanceId: ownership.stageInstanceId };
+  expect(await call('createHumanTask', question)).toMatchObject({
+    error: { code: 'scope_mismatch' },
+  });
+  expect(
+    await call('createHumanTask', {
+      ...question,
+      orchestratorRunId: ownership.orchestratorRunId,
+      unitSlug: 'api',
+      sectionIndex: 0,
+    }),
+  ).toMatchObject({ ok: true, result: { unitSlug: 'api', status: 'pending' } });
+  expect(await call('updateExecution', { currentPhase: 'construction' })).toMatchObject({
+    ok: true,
+  });
+  expect(await platform.execution.getExecution(executionId)).toMatchObject({
+    status: 'WAITING',
+    pendingHumanTaskId: humanTaskId,
+    currentPhase: 'construction',
+  });
 });
 
 it('keeps controller writes out of the worker store without blocking stage evidence', async () => {
