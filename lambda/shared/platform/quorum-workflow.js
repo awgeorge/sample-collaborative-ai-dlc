@@ -7,7 +7,7 @@ import {
   buildDownstreamRewritePrompt,
   generateQuorumRewrite,
 } from '../quorum-edit-prompts.js';
-import { parseQuorumSignal } from './quorum-signals.js';
+import { parseQuorumSignal, quorumScope } from './quorum-signals.js';
 
 async function generateCandidates({ artifact, changeDescription, updates }, generate) {
   const rewrite = (doc, buildPrompt) =>
@@ -43,7 +43,7 @@ async function generateCandidates({ artifact, changeDescription, updates }, gene
 // A host invokes this handler for Quorum messages only. No model or workflow
 // service is selected by default. Thrown transport failures remain retryable.
 // The injected dispatcher must deduplicate each key across process restarts.
-export function createQuorumSignalHandler({ activities, oneShot, dispatchBudgetMs = Infinity }) {
+export function createQuorumPhaseHandler({ activities, oneShot, dispatchBudgetMs = Infinity }) {
   if (typeof oneShot !== 'function') throw new TypeError('A Quorum dispatcher is required');
   const inFlight = new Map();
   const run = async (scope, phase) => {
@@ -86,11 +86,10 @@ export function createQuorumSignalHandler({ activities, oneShot, dispatchBudgetM
     }
     return { accepted: true };
   };
-  return async (message) => {
-    const signal = parseQuorumSignal(message);
-    if (!signal) return { accepted: false };
-    const { scope, phase } = signal;
-    const key = JSON.stringify([scope.projectId, scope.intentId, scope.runId, message.id]);
+  return async (input, phase) => {
+    if (phase !== 'PLANNING' && phase !== 'APPLYING') throw new TypeError('Invalid Quorum phase');
+    const scope = quorumScope(input);
+    const key = JSON.stringify([scope.projectId, scope.intentId, scope.runId, scope.editId, phase]);
     if (!inFlight.has(key)) {
       inFlight.set(
         key,
@@ -98,5 +97,14 @@ export function createQuorumSignalHandler({ activities, oneShot, dispatchBudgetM
       );
     }
     return inFlight.get(key);
+  };
+}
+
+export function createQuorumSignalHandler(options) {
+  const handle = createQuorumPhaseHandler(options);
+  return async (message) => {
+    const signal = parseQuorumSignal(message);
+    if (!signal) return { accepted: false };
+    return handle(signal.scope, signal.action === 'requested' ? 'PLANNING' : 'APPLYING');
   };
 }

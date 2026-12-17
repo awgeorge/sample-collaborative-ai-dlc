@@ -198,3 +198,14 @@ it('defers excess model work to a new activity and retries with the original doc
     ],
   });
 });
+
+it('accepts only planning and application as work activity inputs', async () => {
+  const activities = { checkQuorumDeadline: vi.fn() };
+  const { work } = register(activities);
+  for (const phase of ['AWAITING_APPROVAL', 'REJECTED', 'decided'])
+    await expect(work({ scope, phase })).rejects.toThrow('Quorum work failed');
+  await expect(
+    work({ scope: { ...scope, approvedBy: 'other' }, phase: 'APPLYING' }),
+  ).rejects.toThrow('Quorum work failed');
+  expect(activities.checkQuorumDeadline).not.toHaveBeenCalled();
+});

@@ -7,10 +7,9 @@ export function quorumScope(input) {
   return Object.fromEntries(fields.map((key) => [key, requireIdentifier(input[key], key)]));
 }
 
-export function quorumSignal(scope, phase) {
+export function quorumSignal(scope, action) {
   const payload = quorumScope(scope);
-  if (phase !== 'PLANNING' && phase !== 'APPLYING') throw new TypeError('Invalid Quorum phase');
-  const action = phase === 'PLANNING' ? 'requested' : 'decided';
+  if (action !== 'requested' && action !== 'decided') throw new TypeError('Invalid Quorum signal');
   return {
     id: `quorum:${payload.editId}:${action}`,
     name: `quorum-edit-${action}`,
@@ -22,9 +21,9 @@ export function quorumSignal(scope, phase) {
 
 export function parseQuorumSignal({ id, name, executionId, runId, payload }) {
   if (name !== 'quorum-edit-requested' && name !== 'quorum-edit-decided') return null;
-  const phase = name === 'quorum-edit-requested' ? 'PLANNING' : 'APPLYING';
-  const expected = quorumSignal(payload, phase);
+  const action = name === 'quorum-edit-requested' ? 'requested' : 'decided';
+  const expected = quorumSignal(payload, action);
   if (id !== expected.id || executionId !== expected.executionId || runId !== expected.runId)
     return null;
-  return { scope: expected.payload, phase };
+  return { scope: expected.payload, action };
 }

@@ -34,7 +34,7 @@ export function createQuorumWorkflow({ client, activities }) {
     async signal(message) {
       const signal = parseQuorumSignal(message);
       if (!signal) return { accepted: false };
-      const { scope, phase } = signal;
+      const { scope, action } = signal;
       // Check the captured binding and run even for a duplicate or a late rejection.
       const { state } = await activities.readQuorumEdit(scope);
       const active = Object.hasOwn(QUORUM_PHASE_HOURS, state);
@@ -52,24 +52,21 @@ export function createQuorumWorkflow({ client, activities }) {
         return { accepted: started === instanceId };
       }
       if (!matches(status)) return { accepted: false };
-      if (status.runtimeStatus === Status.Pending && phase === 'PLANNING')
+      if (status.runtimeStatus === Status.Pending && action === 'requested')
         return { accepted: true };
       if (status.runtimeStatus !== Status.Running) return { accepted: !active };
-      if (phase === 'APPLYING') {
-        // A wake-up carries no authority. Replayed events never select documents.
-        await client.raiseEvent(instanceId, message.name, { id: message.id });
-        // The SDK also resolves raiseEvent on HTTP 410. If the instance
-        // stopped during delivery, only a committed outcome settles the edit.
-        if (active) {
-          const after = await lookup(client, instanceId);
-          if (!matches(after)) return { accepted: false };
-          if (after.runtimeStatus !== Status.Running) {
-            const latest = await activities.readQuorumEdit(scope);
-            return { accepted: !Object.hasOwn(QUORUM_PHASE_HOURS, latest.state) };
-          }
-        }
-      }
-      return { accepted: true };
+      if (action === 'requested') return { accepted: true };
+
+      // A wake-up carries no authority. Replayed events never select documents.
+      await client.raiseEvent(instanceId, message.name, { id: message.id });
+      if (!active) return { accepted: true };
+      // The SDK also resolves raiseEvent on HTTP 410. If the instance
+      // stopped during delivery, only a committed outcome settles the edit.
+      const after = await lookup(client, instanceId);
+      if (!matches(after)) return { accepted: false };
+      if (after.runtimeStatus === Status.Running) return { accepted: true };
+      const latest = await activities.readQuorumEdit(scope);
+      return { accepted: !Object.hasOwn(QUORUM_PHASE_HOURS, latest.state) };
     },
   };
 }

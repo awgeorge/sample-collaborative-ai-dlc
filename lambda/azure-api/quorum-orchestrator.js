@@ -1,6 +1,6 @@
 import * as durable from 'durable-functions';
-import { quorumScope, quorumSignal } from '../shared/platform/quorum-signals.js';
-import { createQuorumSignalHandler } from '../shared/platform/quorum-workflow.js';
+import { quorumScope } from '../shared/platform/quorum-signals.js';
+import { createQuorumPhaseHandler } from '../shared/platform/quorum-workflow.js';
 import { quorumInstanceId, quorumOrchestrator } from './quorum-client.js';
 
 const inspect = 'quorum-check-v1';
@@ -44,7 +44,7 @@ function* orchestrate({ df }) {
 
 export function registerQuorumOrchestration({ activities, oneShot }) {
   // Reserve time in the five-minute Functions invocation for controller I/O.
-  const handle = createQuorumSignalHandler({ activities, oneShot, dispatchBudgetMs: 240_000 });
+  const handle = createQuorumPhaseHandler({ activities, oneShot, dispatchBudgetMs: 240_000 });
   durable.app.orchestration(quorumOrchestrator, orchestrate);
   durable.app.activity(inspect, {
     handler: async (input) => {
@@ -59,7 +59,7 @@ export function registerQuorumOrchestration({ activities, oneShot }) {
   durable.app.activity(work, {
     handler: async ({ scope, phase }) => {
       try {
-        await handle(quorumSignal(scope, phase));
+        await handle(scope, phase);
         return true;
       } catch {
         // Durable persists errors as well as return values. Keep model and

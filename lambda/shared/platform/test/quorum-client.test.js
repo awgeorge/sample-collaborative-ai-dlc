@@ -6,8 +6,8 @@ import { createQuorumWorkflow, quorumInstanceId } from '../../../azure-api/quoru
 import { quorumSignal } from '../quorum-signals.js';
 
 const scope = { projectId: 'project', intentId: 'intent', editId: 'edit', runId: 'run' };
-const request = quorumSignal(scope, 'PLANNING');
-const decision = quorumSignal(scope, 'APPLYING');
+const request = quorumSignal(scope, 'requested');
+const decision = quorumSignal(scope, 'decided');
 const instanceId = quorumInstanceId(scope);
 const running = { instanceId, name: 'quorum-edit-v1', input: scope, runtimeStatus: 'Running' };
 
