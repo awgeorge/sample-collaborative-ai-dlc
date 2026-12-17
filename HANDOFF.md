@@ -100,7 +100,8 @@ revision. The published checkout contains migrations through
   workflow binds an OCI worker and three ZIPs to one release manifest,
   with separate image publisher and application deployment identities.
   The application deployer checkpoints OneDeploy IDs in a private versioned
-  blob. ZIP-only recovery and rollback verify both workers and drain
+  blob with linked checkpoint hashes and optional independently retained
+  receipt anchors. ZIP-only recovery and rollback verify both workers and drain
   evidence before uploads and final receipts. A partial rollback keeps
   the displaced pool identity for retry. For older rollbacks, `history`
   verifies the retained checkpoints and selects the last forward attempt.
@@ -228,7 +229,10 @@ environment, destination binding and drain verifier. The
 [legacy reconciliation guide](docs/development/azure-platform.md#reconcile-a-legacy-quorum-zip-rollback)
 covers the read-only `history` receipt. Review its `reconciliation` object
 for `QUORUM_JOURNAL_RECONCILIATION` before repairing a missing `zip_source`.
-The repair repeats selection and verifies the intervening versions.
+Refresh older approvals to include `history_sha256`. The repair repeats
+selection and verifies every intervening checkpoint. Keep `journal_anchor`
+outside storage for the protected `QUORUM_JOURNAL_ANCHOR` check. Review
+the narrower journal role and container destruction guard before rollout.
 Unknown submission IDs still require investigation. The
 [pool restoration guide](docs/development/azure-platform.md#quorum-worker-pool-restoration)
 covers retained worker selection and the separate `quorum-pool-restore`
@@ -263,11 +267,19 @@ The manual workflow has no deployment authority in this code-only scope.
 
 ## Validation evidence and economical restart
 
+Quorum journal retention and integrity checks through `8603ea81` passed
+210 focused release, workflow and packaging tests and 21 Terraform mock
+plans on 2026-12-17. Simulated Blob responses covered missing versions,
+removed retry pairs, stripped metadata and truncation behind an anchor.
+Terraform validation, Actionlint, formatting and secret checks passed.
+Lint and dependency checks reported 93 and 37 warnings with zero errors.
+Live permissions, retention and the role transition remain unqualified.
+
 Automated Quorum journal history verification through `b6db898d` passed
 200 focused release, workflow and packaging tests on 2026-12-17. Local
 fixtures exercised paginated listings, stale source selection, deleted
 or rewritten checkpoints, retried submissions and races during drain.
-The `history` stage supplied the four approval fields without writing.
+That revision returned the original four fields from `history`.
 Actionlint and formatting passed. Lint and dependency checks reported 93
 and 37 warnings with zero errors. The protected repair still requires
 independent approval. Permanently deleted writes can leave no evidence

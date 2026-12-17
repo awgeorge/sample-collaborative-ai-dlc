@@ -1500,6 +1500,59 @@ is unexpectedly missing, investigate and restore it under change control.
 The standalone `--publish-stopped` command bypasses this history. Keep it
 off journal-managed sites.
 
+**Retain the journal.** Before upgrading an existing foundation, review
+the custom [Azure role](https://learn.microsoft.com/en-us/azure/role-based-access-control/custom-roles)
+and the replacement of the old Storage Blob Data Contributor assignment.
+The infrastructure principal needs role definition and assignment authority
+at the resource group. The new assignment grants only Blob read and write
+on the journal container. Remove conflicting inherited grants separately.
+Finish that change before running a pool restore, which rejects unrelated
+Terraform changes.
+
+Terraform guards the journal container with `prevent_destroy`. Disabling
+applications or replacing the account requires an explicit preservation
+plan. Keep versioning and [soft delete](https://learn.microsoft.com/en-us/azure/storage/blobs/soft-delete-blob-overview)
+enabled. The shared account uses `backup_retention_days` for deleted blobs
+and containers and disables permanent deletion during Blob soft retention.
+This recovery window is distinct from the lifetime of the active history.
+Keep all journal versions and exclude them from expiry rules. These
+controls do not provide locked immutable storage.
+
+**Verify checkpoint integrity.** Deploy the updated tools together. Every
+application journal operation now needs version listing with metadata.
+The runner checks the exact blob, rejects deleted versions and limits
+listing to 64 pages of at most 256 entries. A missing live blob with
+retained versions blocks even an `initial` release. Each checkpoint stores
+two metadata fields in the same conditional write as its version 1 JSON.
+
+- `quorumsha256` is the SHA-256 of the exact body bytes.
+- `quorumparent` commits to the deployment scope and all earlier version
+  IDs and content hashes in chronological order. The service supplies
+  the new version ID after each write.
+
+The runner verifies the chain from the listing, checks the bytes and
+metadata of downloaded versions, and rechecks the inventory before ZIP
+uploads and receipts. Older versions contribute their IDs only. The first
+new write starts linking without rewriting them. After that point, a
+writer that omits these fields breaks verification. Do not roll back the
+release tooling with the application ZIPs.
+
+**Keep an independent anchor.** Retain the `journal_anchor` object from a
+successful linked release or repair receipt outside the storage account.
+Set the optional protected `QUORUM_JOURNAL_ANCHOR` variable to that exact
+JSON object (`version` and `chain_sha256`) in each application, ZIP
+recovery and pool restoration environment. The standalone publisher
+accepts the same variable. Later releases can extend that prefix. A
+missing version or changed prefix stops the runner before deployment.
+Advance the anchor after independently reviewing the new receipt.
+Unlinked legacy receipts have no anchor.
+
+The chain detects missing or inconsistent links. It does not authenticate
+the writer. Without an independent anchor, an older intact prefix or a
+complete replacement can look valid. With one, changes wholly after the
+anchor still need review. On any integrity failure, retain all evidence
+and investigate before resuming. Never clear the anchor to retry.
+
 **Choose the source and target.** Keep the apps stopped and dispatch
 disabled. Review both hashes in the protected environment for that stage.
 Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
@@ -1621,23 +1674,28 @@ using these results.
 **Approve the repair.** Review the `history` receipt, including
 `versionsChecked`, the release hashes and the `reconciliation` object.
 After independent approval, set `QUORUM_JOURNAL_RECONCILIATION` in
-`quorum-zip-recovery` to that object alone. Its four string fields use
-UTC version IDs with seven fractional digits and lowercase SHA-256 hashes
-of the exact journal bytes.
+`quorum-zip-recovery` to that object alone. Its five string fields use
+UTC version IDs with seven fractional digits and lowercase SHA-256 hashes.
+Four-field approvals are no longer accepted. For an outstanding repair,
+rerun `history` and approve the new result. If a previous repair may
+already have succeeded, verify the live journal and receipt first.
+`history` only selects a rollback that still lacks `zip_source`.
 
-| Field             | Value                                        |
-| ----------------- | -------------------------------------------- |
-| `source_version`  | Last pending B immediately before rollback   |
-| `source_sha256`   | Hash of that entire journal version          |
-| `journal_version` | Current Blob version with the missing worker |
-| `journal_sha256`  | Hash of that entire legacy journal version   |
+| Field             | Value                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------- |
+| `source_version`  | Last pending B immediately before rollback                                             |
+| `source_sha256`   | Hash of that entire journal version                                                    |
+| `journal_version` | Current Blob version with the missing worker                                           |
+| `journal_sha256`  | Hash of that entire legacy journal version                                             |
+| `history_sha256`  | Hash of the scoped, ordered version IDs and byte hashes from baseline through rollback |
 
 **Repair the journal.** Dispatch `reconcile`. It repeats selection and
-verification and requires an exact match to the approved values. Previously
-prepared approvals use the same format and now require the full checkpoint
-sequence. A conditional write adds only `zip_source`, preserving operation
-IDs, previous receipts and pending status. Neither stage submits ZIPs,
-publishes images or runs Terraform. If the write response is lost, retry
+verification and requires an exact match to the approved values. Removing
+even an entire retry pair after review changes the history digest. The
+conditional write adds `zip_source` to the JSON and links the new version
+in metadata, preserving operation IDs, previous receipts and pending status.
+Neither stage submits ZIPs, publishes images or runs Terraform. If the
+write response is lost, retry
 `reconcile` with the same approvals. Only an exact repair immediately
 following the approved journal version can replay without another write.
 
