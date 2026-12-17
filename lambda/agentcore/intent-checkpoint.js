@@ -7,13 +7,18 @@ import {
   validateCheckpoint,
   validateEntry,
 } from '../shared/platform/intent-checkpoint.js';
+import { RUNTIME_EXCLUDES, ensureRuntimeExcludes } from './git-engine.js';
 import { repoTargetDirs } from './repo-paths.js';
 import { buildCloneUrl } from '../shared/git-providers.js';
 
 // Only preserve object data and checkout state. Rebuild remotes from the
 // pinned repositories. Never copy hooks, helper configuration or reflogs.
 function ignored(name) {
-  if (name.startsWith('workspace/') && name.split('/').at(-1) === 'node_modules') return true;
+  if (
+    name.startsWith('workspace/') &&
+    RUNTIME_EXCLUDES.some((pattern) => name.split('/').at(-1) === pattern.replace(/\/$/, ''))
+  )
+    return true;
   return /\/\.git\/(config|hooks|logs|info|description|FETCH_HEAD|ORIG_HEAD|COMMIT_EDITMSG|objects\/info)$/.test(
     name,
   );
@@ -161,6 +166,7 @@ export async function restoreIntentCheckpoint({
         '\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n',
       { flag: 'wx', mode: 0o600 },
     );
+    await ensureRuntimeExcludes({ dir: targetDir });
   }
   if (gitDirs.size) throw new Error('Unexpected checkpoint repository');
   return {

@@ -1,0 +1,23 @@
+import { createHash } from 'node:crypto';
+import { checkpointLimit } from './intent-checkpoint.js';
+
+export const intentSessionLimit = checkpointLimit + 1024 * 1024;
+
+// Sign a domain-separated digest. No credential or workspace bytes go to
+// the signer. A poll proof cannot authorize work, even in the same session.
+export function intentSessionProof(operation, challenge, body) {
+  if (
+    !['start', 'result'].includes(operation) ||
+    typeof challenge !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(challenge)
+  )
+    throw new TypeError('Invalid intent session proof');
+  return Buffer.from(
+    [
+      'aidlc.intent.session.v1',
+      operation,
+      challenge,
+      createHash('sha256').update(body).digest('hex'),
+    ].join('\n'),
+  );
+}

@@ -1,0 +1,257 @@
+import { randomBytes, verify } from 'node:crypto';
+import { createServer } from 'node:http';
+import { Readable } from 'node:stream';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { requireFields, requireIdentifier } from '../shared/platform/contracts.js';
+import { readHttpBytes } from '../shared/platform/http.js';
+import { intentSessionLimit, intentSessionProof } from '../shared/platform/intent-session.js';
+import { checkContent } from '../shared/platform/intent-checkpoint.js';
+import { verifyGatewayGrant } from '../shared/gateway-grant.js';
+import { captureIntentCheckpoint, restoreIntentCheckpoint } from './intent-checkpoint.js';
+import { findCodexRollout } from './cli/codex-store.js';
+import { runWithGatewayGrant } from './mcp/gateway-context.js';
+import { createHttpEngineDataInvoke } from './engine-data-http.js';
+import {
+  createRemoteProcessStore,
+  createRemoteGraphAccess,
+  createRemoteCatalog,
+} from './engine-data-client.js';
+
+const invalid = () => new Error('Invalid isolated stage');
+const executeStage = async (payload, deps) => {
+  const { runStage } = await import('./commands/run-stage.js');
+  const { materializeStage, renderRulesDoc } = await import('./stage-materializer.js');
+  return runStage(payload, {
+    ...deps,
+    materializeStage,
+    renderRulesDoc,
+    mcpEntry: new URL('./mcp/index.js', import.meta.url).pathname,
+  });
+};
+
+async function checkConversation({ cli, cliSessionId }, directory) {
+  if (!cliSessionId) return;
+  // Only the validated rollout store is portable. Never export CODEX_HOME.
+  if (cli !== 'codex') throw invalid();
+  const rollout = await findCodexRollout({ homeDir: directory, threadId: cliSessionId });
+  if (!rollout.ok || rollout.truncated) throw invalid();
+}
+
+async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
+  const { grant, dispatchId, payload, checkpoint, sourceId } = input;
+  const { stageInstanceId, stageCallbackId, orchestratorRunId, executionId } = payload;
+  const remote = { invoke, grant: () => grant };
+  const store = createRemoteProcessStore(remote);
+  const readStage = async () => {
+    const row = await store.getStage(executionId, stageInstanceId);
+    if (
+      !row ||
+      row.stageInstanceId !== stageInstanceId ||
+      row.stageId !== payload.stageId ||
+      row.callbackClosed ||
+      row.orchestratorRunId !== orchestratorRunId ||
+      row.stageCallbackId !== stageCallbackId
+    )
+      throw invalid();
+    return row;
+  };
+  const prior = await readStage();
+  const directory = await mkdtemp(join(root, 'intent-'));
+  try {
+    const paths = await restoreIntentCheckpoint({
+      root: directory,
+      checkpoint,
+      sourceId,
+      resume: Boolean(payload.resumeFrom),
+      stageInstanceId,
+      repos: payload.repos,
+      repoProviders: payload.repoProviders,
+      gitProvider: payload.gitProvider,
+    });
+    if (payload.resumeFrom) {
+      if (paths.cli !== prior.cli || paths.cliSessionId !== prior.cliSessionId) throw invalid();
+      await checkConversation(prior, paths.conversationDir);
+    }
+    signal.throwIfAborted();
+    const runtime = await prepareRuntime({ payload, grant, signal, ...paths });
+    try {
+      if (!runtime.env || !Array.isArray(runtime.secrets)) throw invalid();
+      const secrets = [grant, ...runtime.secrets];
+      const outcome = await runWithGatewayGrant(grant, () =>
+        execute(
+          { ...payload, workspaceDir: paths.workspaceDir },
+          {
+            store,
+            ...createRemoteCatalog(remote),
+            openEngineGraph: createRemoteGraphAccess(remote),
+            availableClis: ['codex'],
+            credentialBindings: runtime.credentialBindings,
+            missingCredentialBindings: runtime.missingCredentialBindings,
+            env: { ...runtime.env, V2_CODEX_STORE_DIR: paths.conversationDir },
+            cliTimeoutMs: Math.max(1, input.deadline - Date.now()),
+          },
+        ),
+      );
+      signal.throwIfAborted();
+      const row = await readStage();
+      if (
+        row.state !== 'FAILED' &&
+        (!outcome?.ok ||
+          outcome.stageInstanceId !== stageInstanceId ||
+          outcome.state !== row.state ||
+          !['SUCCEEDED', 'WAITING_FOR_HUMAN'].includes(row.state))
+      )
+        throw invalid();
+      if (payload.resumeFrom && (row.cli !== prior.cli || row.cliSessionId !== prior.cliSessionId))
+        throw invalid();
+      const saved = await captureIntentCheckpoint({
+        root: directory,
+        dispatchId,
+        stageInstanceId,
+        cli: row.cli,
+        cliSessionId: row.cliSessionId,
+        secrets,
+      });
+      await checkConversation(row, paths.conversationDir);
+      const result = { stageInstanceId, stageCallbackId, state: row.state };
+      for (const field of ['reviewVerdict', 'ensembleEvidence', 'changedInputs'])
+        if (outcome?.[field] != null) result[field] = outcome[field];
+      checkContent(Buffer.from(JSON.stringify(result)), secrets);
+      const response = { state: 'COMPLETE', dispatchId, checkpoint: saved, result };
+      if (Buffer.byteLength(JSON.stringify(response)) > intentSessionLimit) throw invalid();
+      return response;
+    } finally {
+      await runtime.dispose?.();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+// One process, one isolated session. No pool management client, Blob
+// credential, signing capability or controller operations enter the worker.
+export function createIntentWorker({
+  verificationKey,
+  engineEndpoint,
+  runtimeVersion,
+  prepareRuntime,
+  root = tmpdir(),
+  execute = executeStage,
+  fetcher,
+}) {
+  if (
+    verificationKey?.type !== 'public' ||
+    verificationKey.asymmetricKeyType !== 'ec' ||
+    verificationKey.asymmetricKeyDetails.namedCurve !== 'prime256v1' ||
+    typeof prepareRuntime !== 'function'
+  )
+    throw new TypeError('A pinned P-256 worker key and scoped runtime are required');
+  requireIdentifier(runtimeVersion, 'runtimeVersion');
+  const invoke = createHttpEngineDataInvoke({ endpoint: engineEndpoint, fetcher });
+  const challenge = randomBytes(32).toString('hex');
+  let dispatchId,
+    output,
+    blocked = false;
+  return createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
+    function reply(status, value) {
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        Connection: 'close',
+      });
+      res.end(JSON.stringify(value));
+    }
+    const route = req.url.split('?')[0];
+    if (req.method === 'GET' && route === '/health') return reply(204);
+    if (req.method !== 'POST') return reply(404);
+    if (
+      Object.entries(req.headers).some(
+        ([key, value]) => /authorization|access-token/i.test(key) || /\bBearer\s/i.test(value),
+      )
+    )
+      blocked = true;
+    if (blocked) return reply(403);
+    if (route === '/intent/challenge')
+      return dispatchId ? reply(409) : reply(200, { challenge, runtimeVersion, engineEndpoint });
+    if (!['/intent/start', '/intent/result'].includes(route)) return reply(404);
+    const operation = route.slice('/intent/'.length);
+    try {
+      const signature = req.headers['x-intent-signature'];
+      if (typeof signature !== 'string' || req.headers['content-type'] !== 'application/json')
+        return reply(403);
+      const bytes = await readHttpBytes(
+        { body: Readable.toWeb(req) },
+        operation === 'start' ? intentSessionLimit : 256,
+      );
+      if (
+        !verify(
+          'sha256',
+          intentSessionProof(operation, challenge, bytes),
+          verificationKey,
+          Buffer.from(signature, 'base64url'),
+        )
+      )
+        return reply(403);
+      const input = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes));
+      if (operation === 'result') {
+        requireFields(input, ['dispatchId']);
+        if (!dispatchId || dispatchId !== input.dispatchId) return reply(409);
+        return reply(200, output);
+      }
+      requireFields(input, [
+        'payload',
+        'dispatchId',
+        'grant',
+        'checkpoint',
+        'sourceId',
+        'deadline',
+        'runtimeVersion',
+        'engineEndpoint',
+      ]);
+      const { payload, deadline } = input;
+      const scope = await verifyGatewayGrant(input.grant, {
+        publicKeyFor: async () => verificationKey,
+      });
+      if (
+        scope.mode !== 'stage' ||
+        scope.unitSlug ||
+        scope.sectionIndex !== null ||
+        [
+          'projectId',
+          'intentId',
+          'executionId',
+          'stageId',
+          'stageCallbackId',
+          'orchestratorRunId',
+        ].some((k) => !scope[k] || scope[k] !== payload[k]) ||
+        !/^[a-f0-9]{64}$/.test(input.dispatchId) ||
+        !Number.isSafeInteger(deadline) ||
+        deadline <= Date.now() ||
+        deadline > scope.expiresAt * 1000 ||
+        input.runtimeVersion !== runtimeVersion ||
+        input.engineEndpoint !== engineEndpoint ||
+        (payload.requestedCli && payload.requestedCli !== 'codex')
+      )
+        return reply(403);
+      // No await between the one-shot check and consumption. Losing the
+      // HTTP response never cancels or restarts the accepted stage.
+      if (dispatchId) return reply(409);
+      dispatchId = input.dispatchId;
+      output = { state: 'RUNNING', dispatchId };
+      const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+      void run(input, { root, invoke, prepareRuntime, execute, signal }).then(
+        (result) => {
+          output = signal.aborted ? { state: 'FAILED', dispatchId } : result;
+        },
+        () => {
+          output = { state: 'FAILED', dispatchId };
+        },
+      );
+      return reply(200, output);
+    } catch {
+      return reply(400);
+    }
+  });
+}
