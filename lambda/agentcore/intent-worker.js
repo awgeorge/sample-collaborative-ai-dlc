@@ -3,13 +3,22 @@ import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { requireFields, requireIdentifier } from '../shared/platform/contracts.js';
 import { readHttpBytes } from '../shared/platform/http.js';
-import { intentSessionLimit, intentSessionProof } from '../shared/platform/intent-session.js';
+import {
+  intentEndpoints,
+  intentSessionLimit,
+  intentSessionProof,
+} from '../shared/platform/intent-session.js';
 import { checkContent } from '../shared/platform/intent-checkpoint.js';
 import { verifyGatewayGrant } from '../shared/gateway-grant.js';
 import { captureIntentCheckpoint, restoreIntentCheckpoint } from './intent-checkpoint.js';
+import { getDriver } from './cli/drivers.js';
+import { createGatewayBackend } from './cli/backend-adapters.js';
+import { createCredentialSession } from './credential-session.js';
+import { gatewayOnlyMcp } from '../shared/runtime-mcp-policy.js';
 import { findCodexRollout } from './cli/codex-store.js';
 import { runWithGatewayGrant } from './mcp/gateway-context.js';
 import { createHttpEngineDataInvoke } from './engine-data-http.js';
@@ -21,13 +30,14 @@ import {
 
 const invalid = () => new Error('Invalid isolated stage');
 const executeStage = async (payload, deps) => {
+  if (!gatewayOnlyMcp()) throw invalid();
   const { runStage } = await import('./commands/run-stage.js');
   const { materializeStage, renderRulesDoc } = await import('./stage-materializer.js');
   return runStage(payload, {
     ...deps,
     materializeStage,
     renderRulesDoc,
-    mcpEntry: new URL('./mcp/index.js', import.meta.url).pathname,
+    mcpEntry: fileURLToPath(new URL('./mcp/index.js', import.meta.url)),
   });
 };
 
@@ -58,6 +68,13 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
     return row;
   };
   const prior = await readStage();
+  const meta = await store.getExecution(executionId);
+  if (
+    meta?.orchestratorRunId !== orchestratorRunId ||
+    meta.status !== 'RUNNING' ||
+    meta.agentCli !== payload.requestedCli
+  )
+    throw invalid();
   const directory = await mkdtemp(join(root, 'intent-'));
   try {
     const paths = await restoreIntentCheckpoint({
@@ -75,26 +92,52 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
       await checkConversation(prior, paths.conversationDir);
     }
     signal.throwIfAborted();
+    const backend = createGatewayBackend({ endpoint: input.modelEndpoint });
     const runtime = await prepareRuntime({ payload, grant, signal, ...paths });
+    let session;
     try {
-      if (!runtime.env || !Array.isArray(runtime.secrets)) throw invalid();
-      const secrets = [grant, ...runtime.secrets];
-      const outcome = await runWithGatewayGrant(grant, () =>
-        execute(
-          { ...payload, workspaceDir: paths.workspaceDir },
-          {
-            store,
-            ...createRemoteCatalog(remote),
-            openEngineGraph: createRemoteGraphAccess(remote),
-            availableClis: ['codex'],
-            credentialBindings: runtime.credentialBindings,
-            missingCredentialBindings: runtime.missingCredentialBindings,
-            env: { ...runtime.env, V2_CODEX_STORE_DIR: paths.conversationDir },
-            cliTimeoutMs: Math.max(1, input.deadline - Date.now()),
-          },
+      signal.throwIfAborted();
+      if (
+        typeof runtime.token !== 'string' ||
+        !runtime.token.trim() ||
+        !Number.isSafeInteger(runtime.expiresAt) ||
+        runtime.expiresAt <= Date.now() ||
+        runtime.expiresAt > input.deadline
+      )
+        throw invalid();
+      const secrets = [grant, runtime.token, ...(runtime.secrets ?? [])];
+      const env = {
+        AIDLC_MCP_GATEWAY_URL: input.mcpEndpoint,
+        RUNTIME_MCP_CREDENTIALS: 'gateway_only',
+        V2_CODEX_STORE_DIR: paths.conversationDir,
+        V2_CODEX_HOME_ROOT: join(directory, 'cli'),
+      };
+      session = createCredentialSession({
+        env,
+        expiresAt: runtime.expiresAt,
+        credentialEnvironment: { AIDLC_GATEWAY_TOKEN: runtime.token },
+      });
+      signal.addEventListener('abort', () => session.cancel(), { once: true });
+      const outcome = await session.run(() =>
+        runWithGatewayGrant(grant, () =>
+          execute(
+            { ...payload, workspaceDir: paths.workspaceDir },
+            {
+              store,
+              ...createRemoteCatalog(remote),
+              openEngineGraph: createRemoteGraphAccess(remote),
+              availableClis: ['codex'],
+              credentialBindings: runtime.credentialBindings,
+              missingCredentialBindings: runtime.missingCredentialBindings,
+              env,
+              backend,
+              getDriver: (cli) => getDriver(cli, { backend }),
+              cliTimeoutMs: Math.max(1, runtime.expiresAt - Date.now()),
+            },
+          ),
         ),
       );
-      signal.throwIfAborted();
+      session.assertAvailable();
       const row = await readStage();
       if (
         row.state !== 'FAILED' &&
@@ -123,7 +166,11 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
       if (Buffer.byteLength(JSON.stringify(response)) > intentSessionLimit) throw invalid();
       return response;
     } finally {
-      await runtime.dispose?.();
+      try {
+        await session?.release();
+      } finally {
+        await runtime.dispose?.();
+      }
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -135,6 +182,8 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
 export function createIntentWorker({
   verificationKey,
   engineEndpoint,
+  modelEndpoint,
+  mcpEndpoint,
   runtimeVersion,
   prepareRuntime,
   root = tmpdir(),
@@ -149,6 +198,7 @@ export function createIntentWorker({
   )
     throw new TypeError('A pinned P-256 worker key and scoped runtime are required');
   requireIdentifier(runtimeVersion, 'runtimeVersion');
+  const endpoints = intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint });
   const invoke = createHttpEngineDataInvoke({ endpoint: engineEndpoint, fetcher });
   const challenge = randomBytes(32).toString('hex');
   let dispatchId,
@@ -174,7 +224,7 @@ export function createIntentWorker({
       blocked = true;
     if (blocked) return reply(403);
     if (route === '/intent/challenge')
-      return dispatchId ? reply(409) : reply(200, { challenge, runtimeVersion, engineEndpoint });
+      return dispatchId ? reply(409) : reply(200, { challenge, runtimeVersion, ...endpoints });
     if (!['/intent/start', '/intent/result'].includes(route)) return reply(404);
     const operation = route.slice('/intent/'.length);
     try {
@@ -208,7 +258,7 @@ export function createIntentWorker({
         'sourceId',
         'deadline',
         'runtimeVersion',
-        'engineEndpoint',
+        ...Object.keys(endpoints),
       ]);
       const { payload, deadline } = input;
       const scope = await verifyGatewayGrant(input.grant, {
@@ -231,8 +281,8 @@ export function createIntentWorker({
         deadline <= Date.now() ||
         deadline > scope.expiresAt * 1000 ||
         input.runtimeVersion !== runtimeVersion ||
-        input.engineEndpoint !== engineEndpoint ||
-        (payload.requestedCli && payload.requestedCli !== 'codex')
+        Object.entries(endpoints).some(([k, v]) => input[k] !== v) ||
+        payload.requestedCli !== 'codex'
       )
         return reply(403);
       // No await between the one-shot check and consumption. Losing the

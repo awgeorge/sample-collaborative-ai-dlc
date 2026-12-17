@@ -21,3 +21,19 @@ export function intentSessionProof(operation, challenge, body) {
     ].join('\n'),
   );
 }
+
+export function intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint }) {
+  for (const endpoint of [engineEndpoint, modelEndpoint, mcpEndpoint]) {
+    const url = new URL(endpoint);
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      url.href !== endpoint
+    )
+      throw new TypeError('A fixed HTTPS intent worker endpoint is required');
+  }
+  return { engineEndpoint, modelEndpoint, mcpEndpoint };
+}

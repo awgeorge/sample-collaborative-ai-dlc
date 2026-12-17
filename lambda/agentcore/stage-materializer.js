@@ -649,7 +649,7 @@ export const scrubCustomMcpAuth = (customServers = {}) =>
 // collision too, and it carries no endpoint or credential.
 const relayEntry = (socketPath) => ({
   command: process.execPath,
-  args: [new URL('./mcp/stdio-relay.js', import.meta.url).pathname, socketPath],
+  args: [fileURLToPath(new URL('./mcp/stdio-relay.js', import.meta.url)), socketPath],
   env: CUSTOM_MCP_AUTH_ENV_SCRUB,
 });
 
@@ -740,7 +740,7 @@ export const buildMcpConfig = ({ mcpEntry, scope, env = {}, customServers = {} }
   },
 });
 
-const GATEWAY_PROXY_ENTRY = new URL('./mcp/gateway-proxy.js', import.meta.url).pathname;
+const GATEWAY_PROXY_ENTRY = fileURLToPath(new URL('./mcp/gateway-proxy.js', import.meta.url));
 
 const localMcpDisabled = (message) =>
   Object.assign(new Error(message), { code: 'MCP_LOCAL_SERVER_DISABLED' });

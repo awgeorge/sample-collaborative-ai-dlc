@@ -149,12 +149,14 @@ async function setup() {
       const server = createIntentWorker({
         verificationKey: publicKey,
         engineEndpoint,
+        modelEndpoint: 'https://model.invalid/v1',
+        mcpEndpoint: 'https://mcp.invalid/api',
         runtimeVersion,
         execute,
         fetcher: gateway,
         prepareRuntime: async ({ grant }) => {
           grants.push(grant);
-          return { env: {}, secrets: [randomUUID()] };
+          return { token: randomUUID(), expiresAt: Date.now() + 30000 };
         },
       });
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -190,6 +192,8 @@ async function setup() {
     poolOrigin,
     taskHub: { name: 'IntentHub', account: 'intenttest' },
     engineEndpoint,
+    modelEndpoint: 'https://model.invalid/v1',
+    mcpEndpoint: 'https://mcp.invalid/api',
     runtimeVersion,
     fetcher,
     credential: { getToken: async () => ({ token: management }) },

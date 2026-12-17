@@ -6,7 +6,11 @@ import { planProjectionOptions } from '../shared/intent-projection.js';
 import { issueGatewayGrant, gatewayPolicyDigest } from '../shared/gateway-grant.js';
 import { requireFields, requireIdentifier } from '../shared/platform/contracts.js';
 import { readHttpJson } from '../shared/platform/http.js';
-import { intentSessionProof, intentSessionLimit } from '../shared/platform/intent-session.js';
+import {
+  intentEndpoints,
+  intentSessionProof,
+  intentSessionLimit,
+} from '../shared/platform/intent-session.js';
 import { checkContent, validateCheckpoint } from '../shared/platform/intent-checkpoint.js';
 import { intentRoute } from './intent-client.js';
 
@@ -101,6 +105,8 @@ export function createAzureIntentDispatcher({
   credential,
   keyId,
   engineEndpoint,
+  modelEndpoint,
+  mcpEndpoint,
   runtimeVersion,
   fetcher = fetch,
   sign,
@@ -110,16 +116,10 @@ export function createAzureIntentDispatcher({
   const workers = platform.controllerActivities.intentWorkflow?.workers;
   const { grants } = platform;
   const key = keyReference(keyId);
-  const engine = new URL(engineEndpoint);
+  const endpoints = intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint });
   if (
     !isSessionPoolOrigin(poolOrigin) ||
-    engine.protocol !== 'https:' ||
-    engine.origin === poolOrigin ||
-    engine.username ||
-    engine.password ||
-    engine.hash ||
-    engine.search ||
-    engine.href !== engineEndpoint ||
+    Object.values(endpoints).some((endpoint) => new URL(endpoint).origin === poolOrigin) ||
     keyId !== key.origin + '/keys/' + key.name + '/' + key.version ||
     !credential?.getToken ||
     !workers ||
@@ -138,7 +138,7 @@ export function createAzureIntentDispatcher({
     canonicalJson({
       route,
       poolOrigin,
-      engineEndpoint,
+      ...endpoints,
       keyId,
       runtimeVersion,
       binding: platform.binding,
@@ -201,7 +201,7 @@ export function createAzureIntentDispatcher({
     const probe = await post(job, 'challenge');
     ensure(
       probe.runtimeVersion === runtimeVersion &&
-        probe.engineEndpoint === engineEndpoint &&
+        Object.entries(endpoints).every(([name, value]) => probe[name] === value) &&
         /^[a-f0-9]{64}$/.test(probe.challenge),
     );
     const now = Date.parse(job.issuedAt);
@@ -229,7 +229,7 @@ export function createAzureIntentDispatcher({
       grant,
       deadline: Math.floor(Date.parse(job.deadline) / 1000) * 1000,
       runtimeVersion,
-      engineEndpoint,
+      ...endpoints,
       payload,
       checkpoint,
       sourceId: prior?.dispatchId,

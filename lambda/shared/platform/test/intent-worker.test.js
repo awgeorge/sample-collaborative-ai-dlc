@@ -3,6 +3,7 @@ import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, readdir, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { currentCredentialSession } from '../../../agentcore/credential-session.js';
 import { createIntentWorker } from '../../../agentcore/intent-worker.js';
 import { intentSessionProof } from '../intent-session.js';
 import { issueGatewayGrant } from '../../gateway-grant.js';
@@ -38,9 +39,19 @@ async function fixture(mode) {
   const grant = await issueGatewayGrant(payload, { sign: signer, keyId: 'worker-test' });
   const secret = randomUUID();
   const dispose = vi.fn();
-  const prepareRuntime = vi.fn(async () => ({ env: {}, secrets: [secret], dispose }));
+  const prepareRuntime = vi.fn(async () => ({
+    token: secret,
+    expiresAt: Date.now() + (mode === 'expired' ? -1 : 30000),
+    dispose,
+  }));
   const row = { ...payload, state: 'PENDING' };
-  const execute = vi.fn(async ({ workspaceDir }, { env }) => {
+  const invocation = {};
+  const execute = vi.fn(async ({ workspaceDir }, { env, getDriver }) => {
+    const session = currentCredentialSession();
+    invocation.authorized = session.credentialEnvironment.AIDLC_GATEWAY_TOKEN === secret;
+    invocation.session = session;
+    invocation.args = getDriver('codex').buildInvocation({ prompt: 'local', model: 'pinned' }).args;
+    invocation.tokenInParams = JSON.stringify({ env, args: invocation.args }).includes(secret);
     row.state = 'SUCCEEDED';
     row.cli = 'codex';
     row.cliSessionId = randomUUID();
@@ -61,12 +72,23 @@ async function fixture(mode) {
   const server = createIntentWorker({
     verificationKey: publicKey,
     engineEndpoint,
+    modelEndpoint: 'https://model.invalid/v1',
+    mcpEndpoint: 'https://mcp.invalid/api',
     runtimeVersion,
     prepareRuntime,
     execute,
     root,
     fetcher: async (url, init) => {
       const data = JSON.parse(init.body);
+      if (data.op === 'store.getExecution' && data.grant === grant)
+        return Response.json({
+          ok: true,
+          result: {
+            status: 'RUNNING',
+            orchestratorRunId: payload.orchestratorRunId,
+            agentCli: 'codex',
+          },
+        });
       if (url !== engineEndpoint || data.grant !== grant || data.op !== 'store.getStage')
         return new Response(null, { status: 403 });
       return Response.json({ ok: true, result: row });
@@ -87,6 +109,8 @@ async function fixture(mode) {
     dispatchId,
     runtimeVersion,
     engineEndpoint,
+    modelEndpoint: 'https://model.invalid/v1',
+    mcpEndpoint: 'https://mcp.invalid/api',
     deadline: Date.now() + 60_000,
   };
   function send(op, input, proof = op, nonce = challenge.challenge) {
@@ -107,7 +131,7 @@ async function fixture(mode) {
     );
     return response;
   };
-  return { root, execute, post, send, start, prepareRuntime, dispose, result };
+  return { invocation, root, execute, post, send, start, prepareRuntime, dispose, result };
 }
 
 it('requires a stage-bound signature, consumes a racing start once and permits only signed result reads', async () => {
@@ -119,6 +143,9 @@ it('requires a stage-bound signature, consumes a racing start once and permits o
     (await send('start', { ...start, payload: { ...start.payload, stageCallbackId: 'wrong' } }))
       .status,
   ).toBe(403);
+  expect((await send('start', { ...start, modelEndpoint: 'https://other.invalid/' })).status).toBe(
+    403,
+  );
   expect(f.prepareRuntime).not.toHaveBeenCalled();
   const replies = await Promise.all([send('start', start), send('start', start)]);
   expect(replies.map((r) => r.status).toSorted()).toEqual([200, 409]);
@@ -129,10 +156,15 @@ it('requires a stage-bound signature, consumes a racing start once and permits o
   expect(result.checkpoint.entries.map((e) => e[0])).not.toContain('workspace/.aidlc');
   expect(await f.result()).toEqual(result);
   expect(f.execute).toHaveBeenCalledOnce();
+  expect(f.invocation.authorized).toBe(true);
+  expect(f.invocation.session.disposed).toBe(true);
+  expect(f.invocation.tokenInParams).toBe(false);
+  expect(f.invocation.args.join(' ')).toContain(start.modelEndpoint);
+  expect(f.invocation.args.join(' ')).not.toContain('amazon-bedrock');
   expect(f.dispose).toHaveBeenCalledOnce();
   expect(await readdir(f.root)).toEqual([]);
 });
-it.each(['leak', 'corrupt'])(
+it.each(['leak', 'corrupt', 'expired'])(
   'discards unsafe %s evidence before returning any data',
   async (mode) => {
     const f = await fixture(mode);
@@ -140,6 +172,7 @@ it.each(['leak', 'corrupt'])(
     expect(await f.result()).toEqual({ state: 'FAILED', dispatchId: f.start.dispatchId });
     expect(await readdir(f.root)).toEqual([]);
     expect(f.dispose).toHaveBeenCalledOnce();
+    if (mode === 'expired') expect(f.execute).not.toHaveBeenCalled();
   },
 );
 it('retires a session that sees forwarded management credentials', async () => {

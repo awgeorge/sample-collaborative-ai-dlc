@@ -3092,7 +3092,14 @@ const runStageAttempt = async (
   // env default; bare tier aliases (opus/sonnet) resolve to full region-prefixed
   // Bedrock ids. Resolved here (before the RUNNING write) so it's persisted on the
   // stage row + threaded to the MCP scope for read-time token pricing.
-  const model = resolveStageModel({ cliModels, tierModels, agentBlock, cli, env });
+  const model = resolveStageModel({
+    cliModels,
+    tierModels,
+    agentBlock,
+    cli,
+    env,
+    backend: deps.backend,
+  });
   const priorStageRow = await store.getStage(executionId, stageInstanceId).catch(() => null);
   const carriedCodeCommitRefs = carryCommitRefs(priorStageRow);
   if (priorStageRow?.aidlcRepoRef && aidlcRepoRef && priorStageRow.aidlcRepoRef !== aidlcRepoRef) {
