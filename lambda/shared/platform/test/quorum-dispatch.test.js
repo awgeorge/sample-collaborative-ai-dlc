@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { generateKeyPair, SignJWT } from 'jose';
+import { createQuorumModelApi } from '../../../azure-broker/quorum.js';
+import { createAzureQuorumDispatcher } from '../azure/quorum-dispatch.js';
+import { createQuorumSignalHandler } from '../quorum-workflow.js';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { quorumDispatchKey } from '../quorum-signals.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -74,6 +78,7 @@ async function scene(selection = model) {
     claim,
     decide,
     actions: platform.controllerActivities,
+    now: () => now,
     advance: (ms) => {
       now += ms;
     },
@@ -253,4 +258,180 @@ it('binds the grant to its prompt, model, phase, attempt, document and current a
   await f.connect(f.actor, { githubUserId: 'changed' });
   await expect(f.actions.startQuorumInvocation(grant)).rejects.toThrow();
   expect((await f.receipts())[0].started).toBe(false);
+});
+
+async function service(f) {
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const tenantId = randomUUID();
+  const clientId = randomUUID();
+  const audience = randomUUID();
+  const origin = 'https://model.example.invalid';
+  const sign = (claims = {}) =>
+    new SignJWT({
+      tid: tenantId,
+      ver: '2.0',
+      azp: clientId,
+      idtyp: 'app',
+      roles: ['Quorum.Invoke'],
+      aud: audience,
+      ...claims,
+    })
+      .setProtectedHeader({ alg: 'RS256' })
+      .setIssuer('https://login.microsoftonline.com/' + tenantId + '/v2.0')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(privateKey);
+  const token = await sign();
+  const credential = { getToken: vi.fn(async () => ({ token })) };
+  const invokeIsolated = vi.fn().mockResolvedValue({ ok: true, text: '{"items":[]}' });
+  const secrets = { get: vi.fn(async () => 'gho_fixtureOnly') };
+  const handle = createQuorumModelApi({
+    identity: { tenantId, audience, clientId, keySet: publicKey },
+    activities: (await f.open()).controllerActivities,
+    copilot: {
+      clientId: profile.oauthClientId,
+      repository: accounts,
+      secrets,
+      clientSecretReference: { name: 'unused', version: 'fixture' },
+      redirectUri: 'https://app.example.invalid/auth/copilot/callback',
+    },
+    invokeIsolated,
+    now: f.now,
+  });
+  const send = (body, access = token) =>
+    handle(
+      new Request(origin + '/api/quorum/invoke', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + access, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
+  const deliver = async (url, options) => {
+    const res = await handle(new Request(url, options));
+    return new Response(null, { status: res.status });
+  };
+  const dispatch = (fetcher = deliver) =>
+    createAzureQuorumDispatcher({
+      activities: f.actions,
+      configuration: { origin, audience },
+      credential,
+      fetcher,
+    });
+  return { sign, send, deliver, dispatch, invokeIsolated, secrets, credential, audience };
+}
+
+const shot = ({ model: selected, ...request }) => ({
+  ...request,
+  requestedCli: 'copilot',
+  cliModels: { copilot: selected },
+  timeoutMs: 30000,
+});
+
+it('denies delegated scopes, wrong service identities, stale grants and replays before model access', async () => {
+  const f = await pending();
+  const s = await service(f);
+  const { grant } = await f.actions.reserveQuorumDispatch(f.request, 30000);
+  for (const claims of [
+    { azp: randomUUID() },
+    { tid: randomUUID() },
+    { aud: randomUUID() },
+    { roles: ['platform-admin'] },
+    { idtyp: 'user' },
+    { scp: 'user_impersonation' },
+  ])
+    expect((await s.send(grant, await s.sign(claims))).status).toBe(403);
+  expect((await s.send(grant, 'invalid')).status).toBe(403);
+  expect((await s.send({ ...grant, prompt: 'forged' })).status).toBe(409);
+  expect(s.secrets.get).not.toHaveBeenCalled();
+  expect(s.invokeIsolated).not.toHaveBeenCalled();
+  expect(await s.send(grant)).toEqual({ status: 204, headers: { 'Cache-Control': 'no-store' } });
+  expect((await s.send(grant)).status).toBe(409);
+  expect(s.invokeIsolated).toHaveBeenCalledOnce();
+  expect(s.secrets.get).toHaveBeenCalledOnce();
+});
+
+it('reconciles a lost response using only the committed receipt, including on another invocation', async () => {
+  const f = await pending();
+  const s = await service(f);
+  const fetcher = vi.fn(async (url, options) => {
+    await s.deliver(url, options);
+    throw new Error('lost response');
+  });
+  const expected = { ok: true, text: '{"items":[]}' };
+  expect(await s.dispatch(fetcher)(shot(f.request))).toEqual(expected);
+  expect(await s.dispatch(fetcher)(shot(f.request))).toEqual(expected);
+  expect(s.invokeIsolated).toHaveBeenCalledOnce();
+  expect(s.credential.getToken).toHaveBeenCalledWith(
+    'api://' + s.audience + '/.default',
+    expect.any(Object),
+  );
+  expect(fetcher).toHaveBeenCalledOnce();
+  const [, options] = fetcher.mock.calls[0];
+  expect(options.redirect).toBe('error');
+  expect(options.body).not.toMatch(/gho_fixture|secretReference|oauthClientId|userId/);
+  const [call] = s.invokeIsolated.mock.calls[0];
+  expect(call.lease.material.value).toBe('gho_fixtureOnly');
+  expect(call).toMatchObject({ prompt: f.request.prompt, model: 'pinned', timeoutMs: 30000 });
+  expect(call).not.toHaveProperty('scope');
+  expect(call).not.toHaveProperty('claimId');
+});
+
+it('ignores forged HTTP output and rechecks account ownership after secret redemption', async () => {
+  const f = await pending();
+  const s = await service(f);
+  const fake = () => Response.json({ ok: true, text: 'forged' });
+  await expect(s.dispatch(fake)(shot(f.request))).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  f.advance(30001);
+  s.secrets.get.mockImplementationOnce(async () => {
+    await accounts.revoke({ userId: f.actor.userId, expectedRevision: 1 });
+    return 'gho_fixtureOnly';
+  });
+  await expect(s.dispatch()(shot(f.request))).rejects.toThrow();
+  expect(s.invokeIsolated).not.toHaveBeenCalled();
+});
+
+it('uses the requester and then the distinct approving reviewer for a complete edit', async () => {
+  const f = await scene();
+  const requester = await f.connect();
+  const reviewer = await f.connect(f.viewer);
+  await f.platform.membership.change({
+    spaceId: f.scope.projectId,
+    userId: f.viewer.userId,
+    actorId: f.actor.userId,
+    role: 'member',
+    action: 'role-changed',
+    before: await f.platform.membership.get(f.scope.projectId, f.viewer.userId),
+  });
+  const s = await service(f);
+  s.invokeIsolated
+    .mockResolvedValueOnce({ ok: true, text: '{"items":[]}' })
+    .mockResolvedValueOnce({ ok: true, text: '# Approved' });
+  const handle = createQuorumSignalHandler({ activities: f.actions, oneShot: s.dispatch() });
+  const edit = await f.request();
+  await handle((await f.claim())[0]);
+  await f.decide(f.viewer, edit.editId);
+  await handle((await f.claim())[0]);
+  expect(s.secrets.get.mock.calls).toEqual([
+    [requester.secretReference],
+    [reviewer.secretReference],
+  ]);
+  expect(s.invokeIsolated.mock.calls.map(([call]) => call.model)).toEqual(['pinned', 'pinned']);
+  expect(
+    (await f.platform.knowledge.getArtifactContent(f.scope, { artifactId: f.source.logicalKey }))
+      .content,
+  ).toBe('# Approved');
+});
+
+it('drops raw provider diagnostics and refuses reflected lease material', async () => {
+  const f = await pending();
+  const s = await service(f);
+  s.invokeIsolated.mockResolvedValueOnce({
+    ok: true,
+    text: 'reflected gho_fixtureOnly',
+    trace: 'private',
+  });
+  expect(await s.dispatch()(shot(f.request))).toEqual({ ok: false });
+  expect(JSON.stringify(await f.receipts())).not.toMatch(/private|gho_fixtureOnly/);
 });

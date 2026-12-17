@@ -99,3 +99,43 @@ export function createEntraIdentity({
     },
   });
 }
+
+// This private service accepts only the control application's own token.
+// Delegated browser scopes and platform administrator roles confer no access.
+export function createQuorumCallerVerifier({ tenantId, clientId, audience, keySet }) {
+  if (![tenantId, clientId, audience].every((id) => tenantPattern.test(id ?? '')))
+    throw new PlatformError(
+      'QUORUM_CONFIGURATION_REQUIRED',
+      'Configure the Quorum service identity',
+      503,
+    );
+  const issuer = `https://login.microsoftonline.com/${tenantId}/v2.0`;
+  const keys =
+    keySet ??
+    createRemoteJWKSet(
+      new URL(`https://login.microsoftonline.com/${tenantId}/discovery/v2.0/keys`),
+      { timeoutDuration: 5000, cooldownDuration: 30_000 },
+    );
+  return async (header) => {
+    if (!/^Bearer \S+$/.test(header ?? '')) return false;
+    try {
+      const { payload } = await jwtVerify(header.slice(7), keys, {
+        issuer,
+        audience,
+        algorithms: ['RS256'],
+        requiredClaims: ['iat', 'exp'],
+      });
+      return (
+        payload.tid === tenantId &&
+        payload.ver === '2.0' &&
+        payload.azp === clientId &&
+        payload.idtyp === 'app' &&
+        payload.scp === undefined &&
+        Array.isArray(payload.roles) &&
+        payload.roles.includes('Quorum.Invoke')
+      );
+    } catch {
+      return false;
+    }
+  };
+}

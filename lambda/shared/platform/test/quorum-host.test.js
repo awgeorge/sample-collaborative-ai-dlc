@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
-import { quorumTaskHub } from '../../../azure-api/config.js';
+import { azureQuorumConfiguration, quorumTaskHub } from '../../../azure-api/config.js';
 import { registerPlatformApi } from '../../../azure-api/functions.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -243,4 +243,40 @@ it('checks the actual Durable input before admitting an edit or leasing signals'
   f.client.taskHubName = hub.name;
   expect((await f.start()).status).toBe(202);
   expect(f.client.startNew).toHaveBeenCalledOnce();
+});
+
+it('enables only an explicit private model origin and pins both the endpoint and the hub', () => {
+  const control = randomUUID();
+  const env = {
+    ...hubEnv,
+    PLATFORM_PROVIDER: 'azure',
+    AZURE_QUORUM_ENABLED: 'true',
+    AZURE_CONTROL_CLIENT_ID: control,
+    QuorumStorage__clientId: control,
+    ENTRA_TENANT_ID: randomUUID(),
+    ENTRA_API_AUDIENCE: randomUUID(),
+    COPILOT_OAUTH_CLIENT_ID: 'consent',
+    QUORUM_MODEL_ORIGIN: 'https://model.example.invalid',
+    QUORUM_MODEL_AUDIENCE: randomUUID(),
+  };
+  expect(azureQuorumConfiguration({})).toBeUndefined();
+  expect(azureQuorumConfiguration({ ...env, AZURE_QUORUM_ENABLED: 'false' })).toBeUndefined();
+  for (const change of [
+    { PLATFORM_PROVIDER: 'local' },
+    { AZURE_QUORUM_ENABLED: 'yes' },
+    { QUORUM_MODEL_ORIGIN: 'http://model.example.invalid' },
+    { QUORUM_MODEL_ORIGIN: 'https://model.example.invalid/path?query' },
+    { QUORUM_MODEL_ORIGIN: 'https://user@model.example.invalid' },
+    { QUORUM_MODEL_AUDIENCE: env.ENTRA_API_AUDIENCE },
+    { COPILOT_OAUTH_CLIENT_ID: '' },
+  ])
+    expect(() => azureQuorumConfiguration({ ...env, ...change })).toThrow();
+  const route = azureQuorumConfiguration(env).profile.route;
+  expect(azureQuorumConfiguration({ ...env }).profile.route).toBe(route);
+  for (const change of [
+    { QUORUM_MODEL_ORIGIN: 'https://other.example.invalid' },
+    { [settings + 'hubName']: 'OtherHub' },
+    { COPILOT_OAUTH_CLIENT_ID: 'other' },
+  ])
+    expect(azureQuorumConfiguration({ ...env, ...change }).profile.route).not.toBe(route);
 });

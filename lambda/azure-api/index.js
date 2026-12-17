@@ -1,11 +1,17 @@
 import { app } from '@azure/functions';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
-import { azureApiConfiguration } from './config.js';
+import { azureApiConfiguration, azureQuorumConfiguration } from './config.js';
 import { registerPlatformApi } from './functions.js';
 import { publishApplicationEvents } from '../shared/platform/application-events.js';
 
-const platform = await createAzurePlatform(azureApiConfiguration());
-registerPlatformApi({ platform, origin: process.env.APPLICATION_ORIGIN });
+const quorumDispatch = azureQuorumConfiguration();
+const platform = await createAzurePlatform({ ...azureApiConfiguration(), quorumDispatch });
+registerPlatformApi({
+  platform,
+  origin: process.env.APPLICATION_ORIGIN,
+  taskHub: quorumDispatch?.taskHub,
+  oneShot: platform.controllerActivities.dispatchQuorumModel,
+});
 if (platform.realtime)
   app.timer('application-events', {
     schedule: '*/5 * * * * *',
