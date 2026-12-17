@@ -9,7 +9,7 @@ import {
 } from '../contracts.js';
 import { connectedCopilotBinding } from '../copilot-authorization.js';
 import { intentKey } from '../intent-workflow.js';
-import { isPinnedQuorumModel } from '../quorum-model.js';
+import { isPinnedCopilotModel } from '../quorum-model.js';
 import { requireIntentAccess } from './access.js';
 import { transaction } from './database.js';
 import { grantRetired } from './grant-retirement.js';
@@ -31,7 +31,7 @@ export async function captureIntentCopilot(db, meta, now, revision) {
   const model = meta.cliModels?.copilot;
   if (
     meta.agentCli !== 'copilot' ||
-    !isPinnedQuorumModel(model) ||
+    !isPinnedCopilotModel(model) ||
     binding.userId !== userId ||
     !binding.githubUserId ||
     !binding.connectionId ||

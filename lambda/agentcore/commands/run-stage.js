@@ -2113,6 +2113,7 @@ const runStageAttempt = async (
     selectCli: selectStageCli = selectCli,
     getDriver: stageDriver = getDriver,
     createCliOutputSink: stageOutputSink = createCliOutputSink,
+    runStageCli = runChild,
     cliTimeoutMs = 0,
     credentialBindings = [],
     missingCredentialBindings = [],
@@ -4261,7 +4262,7 @@ const runStageAttempt = async (
     argc: invocation.args.length,
   });
   const spawnCli = () =>
-    runChild({
+    runStageCli({
       command: invocation.command,
       args: invocation.args,
       env: childEnv,
@@ -5275,7 +5276,7 @@ const runStageAttempt = async (
           claudeModel: model,
         });
         const spawnRepair = () =>
-          runChild({
+          runStageCli({
             command: repair.command,
             args: repair.args,
             env: { ...childEnv, ...repair.env },

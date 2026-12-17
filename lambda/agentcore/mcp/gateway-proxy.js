@@ -21,6 +21,8 @@
 //   AIDLC_MCP_GATEWAY_TARGET Gateway target name (default `aidlc`)
 //   AIDLC_MCP_GATEWAY_MODE  `passthrough` for the customer tools, else built-in
 //   plus the V2_* scope variables the local server reads.
+import { fileURLToPath } from 'node:url';
+import { governedTools } from '../cli/copilot-output.js';
 import { createHash, createHmac } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -169,6 +171,7 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
   const registered = registerTools({
     server,
     handlers: gatewayForwardingHandlers({ client, target }),
+    allowedTools: env.AIDLC_INTENT_GATEWAY === 'copilot' ? governedTools : undefined,
     role,
     stageId: scope.stageId,
     policy: scope.policy,
@@ -227,6 +230,28 @@ export const createGatewayPassthroughServer = ({ client }) => {
   return server;
 };
 
+// The private intent gateway verifies the same grant and session headers.
+// Never follow a redirect, probe a different OAuth endpoint or sign with AWS.
+export function intentGatewayFetch(endpoint, fetcher = fetch) {
+  const target = new URL(endpoint);
+  if (
+    target.protocol !== 'https:' ||
+    target.username ||
+    target.password ||
+    target.search ||
+    target.hash
+  )
+    throw new Error('Invalid intent MCP gateway');
+  return (url, init) => {
+    if (String(url) !== target.href) throw new Error('Unexpected intent MCP destination');
+    return fetcher(target.href, {
+      ...init,
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+    });
+  };
+}
 export const startGatewayProxy = async ({ env = process.env } = {}) => {
   const gatewayUrl = env.AIDLC_MCP_GATEWAY_URL;
   const grant = env.AIDLC_MCP_GATEWAY_GRANT;
@@ -234,8 +259,13 @@ export const startGatewayProxy = async ({ env = process.env } = {}) => {
   const { scope, role } = contextFromEnv(env);
   const target = env.AIDLC_MCP_GATEWAY_TARGET || 'aidlc';
 
+  const governed = env.AIDLC_INTENT_GATEWAY === 'copilot';
+  if (governed && (target !== 'aidlc' || env.AIDLC_MCP_GATEWAY_MODE))
+    throw new Error('Invalid intent gateway target');
   const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
-    fetch: createSignedFetch({ region: env.AWS_REGION }),
+    fetch: governed
+      ? intentGatewayFetch(gatewayUrl)
+      : createSignedFetch({ region: env.AWS_REGION }),
     requestInit: {
       headers: {
         [GRANT_HEADER]: grant,
@@ -261,9 +291,12 @@ export const startGatewayProxy = async ({ env = process.env } = {}) => {
   return server;
 };
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (fileURLToPath(import.meta.url) === process.argv[1]) {
   startGatewayProxy().catch((e) => {
-    console.error('[agentcore-mcp] gateway proxy fatal:', e?.message);
+    console.error(
+      '[agentcore-mcp] gateway proxy fatal:',
+      process.env.AIDLC_INTENT_GATEWAY ? 'unavailable' : e?.message,
+    );
     process.exit(1);
   });
 }

@@ -1,3 +1,5 @@
+import { createCopilotOutputSink, UUID } from '../cli/copilot-output.js';
+export { createCopilotOutputSink };
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -5,7 +7,6 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { materializeMcpConfig, materializeStage } from '../stage-materializer.js';
 
 const TOOLS = ['ask_question', 'create_artifact', 'send_output'];
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export const manualCopilotAnswer = (gate, input, allowedOption = 'Proceed') => {
   const questions = JSON.parse(gate.questions);
@@ -157,124 +158,6 @@ const restrictMcpTools = async (filename, { taskFile, writable = false } = {}) =
   }
   await writeFile(filename, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   return filename;
-};
-
-export const createCopilotOutputSink = ({
-  emit,
-  onSession = () => {},
-  onUsage = () => {},
-  onError = () => {},
-  usageBaseline = null,
-  saveUsageBaseline = () => {},
-}) => {
-  let pending = '';
-  let sessionId = null;
-  let checkpoint = null;
-  const usageEvents = [];
-  const calls = new Map();
-  const observeSession = (id) => {
-    if (!UUID.test(id) || (sessionId && sessionId !== id)) {
-      onError('Copilot reported an invalid or changed session ID');
-      return;
-    }
-    if (!sessionId) onSession(id);
-    sessionId = id;
-  };
-  const tokensFrom = (data) => {
-    const fields = {
-      tokensInput: Number.isFinite(data.inputTokens)
-        ? Math.max(
-            0,
-            data.inputTokens -
-              (Number.isFinite(data.cacheReadTokens) ? data.cacheReadTokens : 0) -
-              (Number.isFinite(data.cacheWriteTokens) ? data.cacheWriteTokens : 0),
-          )
-        : undefined,
-      tokensOutput: data.outputTokens,
-      tokensCacheRead: data.cacheReadTokens,
-      tokensCacheWrite: data.cacheWriteTokens,
-    };
-    return Object.fromEntries(
-      Object.entries(fields).filter(([, value]) => Number.isFinite(value) && value >= 0),
-    );
-  };
-  const consume = (line) => {
-    if (!line.trim()) return;
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      onError('Copilot emitted a non-JSON output line');
-      return;
-    }
-    const data = event.data ?? {};
-    if (['session.start', 'session.resume'].includes(event.type) && data.sessionId) {
-      observeSession(data.sessionId);
-    } else if (event.type === 'result') {
-      if (event.sessionId) observeSession(event.sessionId);
-      if (event.exitCode !== 0) onError(`Copilot exited with ${event.exitCode}`);
-    } else if (event.type === 'session.usage_checkpoint') {
-      checkpoint = data.accountingSnapshot?.modelMetrics ?? null;
-    } else if (event.type === 'assistant.message' && typeof data.content === 'string') {
-      emit({ content: data.content, display: { type: 'message' } });
-    } else if (event.type === 'tool.execution_start') {
-      calls.set(data.toolCallId, data);
-    } else if (event.type === 'tool.execution_complete') {
-      const call = calls.get(data.toolCallId);
-      if (!call) return;
-      calls.delete(data.toolCallId);
-      const name = call.mcpToolName || call.toolName || 'tool';
-      const edit = ['create', 'edit', 'apply_patch', 'write_file'].includes(name);
-      const content = `${name}: ${data.success === false ? 'failed' : 'completed'}`;
-      emit({
-        content,
-        display: {
-          type: edit ? 'edit' : 'tool',
-          title: name,
-          summary: content,
-          ...(data.success === false ? { level: 'error' } : {}),
-        },
-      });
-      if (data.success === false) onError(data.error?.message || `${name} failed`);
-    } else if (event.type === 'assistant.usage') {
-      usageEvents.push({ metrics: tokensFrom(data), event, model: data.model });
-    } else if (event.type === 'session.error') {
-      onError(data.message || data.errorType || 'Copilot session failed');
-    }
-  };
-  return {
-    write(chunk) {
-      pending += chunk;
-      const lines = pending.split(/\r?\n/);
-      pending = lines.pop() ?? '';
-      for (const line of lines) consume(line);
-    },
-    flush() {
-      if (pending) consume(pending);
-      pending = '';
-      if (!checkpoint) {
-        for (const { metrics, event, model } of usageEvents) {
-          if (Object.keys(metrics).length) onUsage(metrics, event, { model });
-        }
-        return;
-      }
-      if (!sessionId || (usageBaseline && usageBaseline.sessionId !== sessionId))
-        throw new Error('Cannot account for Copilot usage without the same persisted session');
-      const models = {};
-      for (const [model, entry] of Object.entries(checkpoint)) {
-        const total = tokensFrom(entry.usage ?? {});
-        const previous = usageBaseline?.models?.[model] ?? {};
-        const delta = Object.fromEntries(
-          Object.entries(total).map(([key, value]) => [key, value - (previous[key] ?? 0)]),
-        );
-        if (Object.values(delta).some((value) => value < 0))
-          throw new Error('Copilot session usage moved backwards; refusing guessed accounting');
-        models[model] = total;
-        if (Object.keys(delta).length) onUsage(delta, checkpoint, { model });
-      }
-      saveUsageBaseline({ sessionId, models });
-    },
-  };
 };
 
 const persistentOutputSink = (options) => {

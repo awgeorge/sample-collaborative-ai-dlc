@@ -597,9 +597,14 @@ export const registerTools = ({
   describeChanges = false,
   crossUnitFindings = false,
   z,
+  allowedTools,
   env = process.env,
 }) => {
-  const names = toolsForRole(role, stageId, policy, { checkpointOwner, canAsk, describeChanges });
+  const names = toolsForRole(role, stageId, policy, {
+    checkpointOwner,
+    canAsk,
+    describeChanges,
+  }).filter((name) => !allowedTools || allowedTools.includes(name));
   const schemas = toolSchemas(z, policy, {
     crossUnitFindings: role === 'reviewer' && crossUnitFindings === true,
   });
