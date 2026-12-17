@@ -78,3 +78,26 @@ export function drainBinding(source) {
     database_user: prefix + '-quorum-drain',
   };
 }
+
+export function queueInventory(verifier) {
+  const id =
+    '/subscriptions/' +
+    verifier.subscription_id +
+    '/resourceGroups/' +
+    verifier.prefix +
+    '-platform/providers/Microsoft.Storage/storageAccounts/' +
+    verifier.storage_account +
+    '/queueServices/default/queues';
+  const names = [
+    'quorumeditv1-workitems',
+    ...Array.from(
+      { length: verifier.partition_count },
+      (_, i) => 'quorumeditv1-control-' + String(i).padStart(2, '0'),
+    ),
+  ];
+  return { value: names.map((name) => ({ id: id + '/' + name, name })).toReversed() };
+}
+
+export function queueDepth(count) {
+  return new Response(null, { headers: { 'x-ms-approximate-messages-count': String(count) } });
+}

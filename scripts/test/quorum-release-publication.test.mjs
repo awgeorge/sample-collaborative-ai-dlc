@@ -6,7 +6,13 @@ import test from 'node:test';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
 import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
-import { drainBinding, restoreEnvironment, restorePlan } from './helpers/quorum-restore.mjs';
+import {
+  drainBinding,
+  queueDepth,
+  queueInventory,
+  restoreEnvironment,
+  restorePlan,
+} from './helpers/quorum-restore.mjs';
 
 const login = 'aidlctestimages.azurecr.io';
 const registry = group + '/providers/Microsoft.ContainerRegistry/registries/aidlctestimages';
@@ -627,6 +633,10 @@ function restoration(source, destination) {
     },
     fetcher: async (url, request) => {
       const { pathname, hostname } = new URL(url);
+      if (pathname.endsWith('/queueServices/default/queues'))
+        return Response.json(queueInventory(verifier));
+      if (hostname === verifier.storage_account + '.queue.core.windows.net')
+        return queueDepth(state.messages?.(pathname) ?? 0);
       if (hostname === verifier.storage_account + '.table.core.windows.net')
         return Response.json({ value: state.instances ?? [] });
       if (pathname === '/.management/listSessions')
@@ -709,6 +719,8 @@ test('readiness checks the retained release with restore disabled and never rese
     signals: 0,
     dispatches: 0,
     active: 0,
+    queuesChecked: 5,
+    queued: 0,
     sourceOccupied: false,
     targetOccupied: false,
   });
