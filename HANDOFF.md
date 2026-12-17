@@ -52,9 +52,9 @@ current HEAD need not equal the code checkpoint SHA. The ancestor check must
 succeed. No patch application or copying from private handoff bundles is needed.
 
 Do not overwrite another person's edits or substitute a different upstream
-revision. The checkout includes the new adapter modules and additive PostgreSQL
-migrations through `019-user-retirement.sql`; cloning does not apply migrations
-or start services.
+revision. The published checkout contains migrations through
+`019-user-retirement.sql`. The local controller branch adds
+`020-quorum-dispatch.sql`. Cloning does not apply migrations or start services.
 
 ## Start reading here
 
@@ -88,9 +88,10 @@ or start services.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
   Quorum now prepares scoped prompts, retries unsafe rewrites once and applies
-  approved documents together. The local dispatcher tests use simulated answers.
-  The opt-in Azure Durable Functions listener schedules all three phase
-  deadlines. Independent timers retry Quorum signals and expire abandoned edits.
+  approved documents together. The opt-in Durable Functions listener checks
+  its task hub, schedules all three phase deadlines and retries signals. The
+  private model endpoint checks per-user Copilot consent and stores temporary
+  dispatch receipts. Local tests simulate inference.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -125,8 +126,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
-  capture, autonomous stage approvals, durable gate answer delivery and a
-  production Quorum dispatcher with persistent deduplication.
+  capture, autonomous stage approvals, durable gate answer delivery and
+  isolated Copilot runner integration for the private Quorum host.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -179,10 +180,12 @@ describe the opt-in listener, Quorum edit identity and phase-specific recovery.
 The [Quorum guide](docs/development/azure-platform.md#quorum-dispatch-and-timeout-recovery)
 describes the dispatcher, stable retry keys and deadline checks.
 The [Durable Functions listener](docs/development/azure-platform.md#durable-functions-listener-for-quorum)
-consumes only Quorum messages. The packaged API supplies no dispatcher.
-Keep hosted controls disabled pending authorized model dispatch, task hub
-configuration and hosted recovery checks. Preserve v1 activity names and
-scheduling order during changes. Worker grants and database tables are unchanged.
+consumes only Quorum messages. The [dispatcher and task hub guide](docs/development/azure-platform.md#quorum-model-dispatch-and-task-hub)
+covers migration 020, managed identity settings, consent, recovery and the
+separate private host package. Dispatch defaults off. The private bootstrap
+must supply an isolated runner. Preserve v1 activity order and keep the
+original hub and route available until active edits drain. Worker grants are
+unchanged. Hosted deployment, inference and recovery checks remain deferred.
 
 ## Confirmed decisions and constraints
 
@@ -204,6 +207,21 @@ scheduling order during changes. Worker grants and database tables are unchanged
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum model dispatch and task hub changes through `fc797e5c` passed 348
+focused tests across 24 files twice on 2026-12-17. Both runs used Node 22,
+a temporary Vitest configuration, a fresh loopback PostgreSQL 17.7 database
+and disposable Azurite 3.35.0 containers. Reusing the first exploratory
+database after the API suite removed its blob container caused one stale
+catalog reference failure. Give each run a new database as well as new
+containers. Tests covered simulated inference, signed service tokens,
+distinct requester and reviewer consent, revocation, duplicate dispatch,
+lost responses, timeouts, history transfer and existing AWS replay.
+The API, consent, private model and Azure Yjs builds passed. A clean offline
+install checked package imports, migration inclusion and route isolation.
+All 13 Lambda packaging tests passed. Lint reported 93 warnings and the
+dependency check reported 37 warnings, both with zero errors. The extra
+warning flags the eleventh production caller of the shared HTTP helper.
 
 The Quorum listener changes through `1994b129` passed 273 focused tests
 across 17 files twice on 2026-12-17 with Node 22, a temporary Vitest

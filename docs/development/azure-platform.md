@@ -373,6 +373,7 @@ npm run test:platform
 npm run test:azure-infra
 npm --workspace azure-api run build
 npm --workspace azure-broker run build
+npm --workspace azure-broker run build:quorum
 npm --prefix lambda/yjs-server run build:azure
 npm --prefix frontend test -- src/services/auth.test.ts src/services/auth-entra.test.ts
 npm --prefix frontend run build
@@ -530,7 +531,7 @@ Display profiles are retained, but their source token timestamps are reset so
 the first verified target sign-in can refresh its own display claims.
 
 The format omits credential stores, OAuth requests, invocation grants,
-durable/application outboxes and live collaboration members. Known
+Quorum dispatch receipts, durable/application outboxes and live collaboration members. Known
 invocation-authority fields are removed from historical control records and
 listed in the manifest. Release decisions and channel revisions are retained
 as historical-only audit records. They never become active target selections
@@ -986,7 +987,7 @@ The API factory accepts an injected `workflow.signal` listener. Without it
 the three POST routes below return 501 and create no pending work. The
 [Quorum listener](#durable-functions-listener-for-quorum) enables only the two
 edit routes. Gate answers still require their own listener. The packaged entry
-point supplies neither listener. The dashboard still reports
+point enables neither listener by default. The dashboard still reports
 `executionEnabled: false`. Tests exercise the existing authenticated routes
 under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
 
@@ -1064,9 +1065,10 @@ the edit lock and leaves any human gate waiting for its own answer.
 
 `registerPlatformApi({ platform, origin, oneShot })` in
 `lambda/azure-api/functions.js` registers the Quorum listener when trusted
-host code supplies the dispatcher. The packaged entry point omits `oneShot`,
-so it requires no Durable client binding and schedules no Quorum work. Tests
-use simulated dispatch, the Node Durable Functions SDK and local PostgreSQL.
+host code supplies the dispatcher. With `AZURE_QUORUM_ENABLED` unset or
+`false`, the API requires no Durable client binding and schedules no Quorum work.
+Tests use simulated model responses, the Node Durable Functions SDK and local
+PostgreSQL.
 
 - Immediate delivery and the `quorum-signals` timer use the same outbox leases.
   Every 15 seconds the timer retries eligible messages for the pinned platform
@@ -1092,11 +1094,76 @@ use simulated dispatch, the Node Durable Functions SDK and local PostgreSQL.
   reusing earlier results. Prompts, candidates and raw provider errors stay
   outside orchestration history.
 
-Keep the v1 activity names and scheduling order stable for replay. These
-changes use existing tables and worker grants. Hosted use still requires an
-authorized, idempotent model dispatcher, a configured task hub and storage,
-and validation of restart, event delivery and timer behavior in that host.
-The general intent workflow and human gate listener remain separate work.
+Keep the v1 activity names and scheduling order stable for replay. Worker
+grants are unchanged. The general intent workflow and human gate listener
+remain separate work.
+
+### Quorum model dispatch and task hub
+
+Hosted execution stays disabled. The following describes the opt-in code
+contract. No task hub, application identity or isolated runner is provisioned
+by a build.
+
+**Storage and upgrade.** Migration 020 adds `quorum_dispatches`. Review it
+before a coordinated database and host upgrade. All PostgreSQL hosts verify
+the full migration history at startup. Drain older listeners and active edits
+under their original bindings before changing the route. A changed hub, storage
+account, model endpoint, application identity, OAuth client or platform binding
+cannot adopt an existing edit. Keep the original host available for its timers
+and recovery. Historical imports omit the private dispatch table.
+
+**Identity and dispatch.** An execution must select `copilot` and a specific
+model in its captured settings. The Quorum tier wins over the flat selection
+and fallback tier. Automatic selection and other providers are rejected.
+Planning uses the requester’s personal consent. Approval checks and pins the
+reviewer’s own consent. Rejection needs no model access. Token rotation for
+the same account and binding generation is allowed. A disconnect invalidates
+that binding. Each call rechecks the editor, document evidence, phase and
+deadline under the execution lock.
+
+The controller reserves a per-document attempt in PostgreSQL and sends the
+prompt and single-use claim over HTTPS. No user token crosses this interface.
+The private handler verifies the control identity, obtains the user lease
+and consumes the claim before invoking the isolated runner. It persists a
+bounded result before returning HTTP 204. The controller always reads the
+committed receipt, including after a lost response. Unused claims can expire
+and be reclaimed. A started attempt with no result at expiry fails closed
+to avoid duplicate billing. Phase transitions discard receipts and candidate
+content. Prompts and credentials are never stored in the receipt table.
+
+**API host.** The opt-in code path requires `AZURE_QUORUM_ENABLED=true` and
+the normal Azure platform settings. Use the Functions
+[host overrides](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json#override-hostjson-values)
+and [identity-based storage settings](https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-azure-storage-provider)
+for the same dedicated hub and account.
+
+| Setting                                                                                             | Required value                                                               |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `AzureFunctionsJobHost__extensions__durableTask__hubName`                                           | 3–45 alphanumeric characters, starting with a letter                         |
+| `AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName`                   | `QuorumStorage`                                                              |
+| `QuorumStorage__credential`, `QuorumStorage__clientId`                                              | `managedidentity` and the control identity client ID                         |
+| `QuorumStorage__blobServiceUri`, `QuorumStorage__queueServiceUri`, `QuorumStorage__tableServiceUri` | HTTPS endpoints of one Azure public cloud storage account                    |
+| `QUORUM_MODEL_ORIGIN`, `QUORUM_MODEL_AUDIENCE`                                                      | Private HTTPS origin and distinct Entra application ID for the model service |
+| `COPILOT_OAUTH_CLIENT_ID`                                                                           | The consent broker’s application-owned OAuth client ID                       |
+
+**Private host.** The separate `build:quorum` output under
+`lambda/azure-broker/.build-quorum` exports `registerQuorumModelHost`.
+The isolated runtime bootstrap must supply `invokeIsolated` explicitly.
+Importing the package registers no routes. The browser consent package has
+no model route. The private app uses the same platform and model settings
+and a distinct `AZURE_QUORUM_CLIENT_ID` for PostgreSQL, Blob and versioned
+Key Vault reads through `AZURE_KEY_VAULT_URL`. Set `QUORUM_HUB_NAME` and
+`QUORUM_STORAGE_ACCOUNT` to the matching names for route verification.
+The private app does not need the controller’s task hub storage credential.
+
+Only `POST /api/quorum/invoke` accepts the control identity’s app-only
+Entra v2 token for the private audience. Require the
+[`idtyp` claim](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)
+with value `app`, the configured tenant and caller, and the `Quorum.Invoke`
+application role. The isolated runner must honor the abort signal, timeout
+and credential expiry. It receives only the lease, prompt, model, attempt
+key and time limits. Hosted runner isolation, operator-managed identity and
+storage configuration, and restart and recovery qualification remain open.
 
 ### Offline index backfill
 
@@ -1163,11 +1230,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay and deadline scheduling, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                                                                 |
-| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, hosted Quorum dispatch and outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                           |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts and deadline scheduling, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                                                                                          |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, isolated Quorum runtime and outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                   |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
