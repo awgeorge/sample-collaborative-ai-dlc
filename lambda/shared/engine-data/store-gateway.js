@@ -195,6 +195,10 @@ export const createStoreGateway = ({
       deny('op_not_allowed');
     }
     if (discussion && !DISCUSSION_METHODS.has(method)) deny('op_not_allowed');
+    // On the PostgreSQL worker transport, execution grants carry no run
+    // authority. A client-supplied run ID cannot turn one into a controller.
+    if (atomicStageWrites && grant.mode === 'execution' && !STAGE_READS.has(method))
+      deny('op_not_allowed');
     if (grant.mode === 'stage' && !STAGE_READS.has(method) && !STAGE_WRITES.has(method)) {
       deny('op_not_allowed');
     }
@@ -279,6 +283,22 @@ export const createStoreGateway = ({
       if (!task || task.stageInstanceId !== own) deny('scope_mismatch');
     }
     if (atomicStageWrites) {
+      // The controller owns validation and override decisions. Workers still
+      // open their own questions and persist attempt-scoped checkpoint evidence.
+      if (method === 'createHumanTask' && input.kind !== 'question') deny('op_not_allowed');
+      if (
+        method === 'updateExecution' &&
+        input.status &&
+        !['RUNNING', 'WAITING'].includes(input.status)
+      )
+        deny('op_not_allowed');
+      if (
+        method === 'putReceipt' &&
+        (input.kind === 'stage-approval' ||
+          input.kind === 'sensor-override' ||
+          input.choice === 'override-and-approve')
+      )
+        deny('op_not_allowed');
       if (!grant.orchestratorRunId || !grant.stageCallbackId) deny('ownership_required');
       return {
         orchestratorRunId: grant.orchestratorRunId,

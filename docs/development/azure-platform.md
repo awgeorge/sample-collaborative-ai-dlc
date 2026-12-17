@@ -820,6 +820,13 @@ captured when scheduling an activity. The worker HTTP gateway never resolves a
 missing run ID from the current execution. Existing AWS grants and durable
 step names stay unchanged.
 
+Execution-mode grants are read-only on the PostgreSQL worker store. Stage
+workers may open questions and save their own checkpoint evidence. They
+cannot issue validation gates, record stage approvals or sensor overrides,
+or mark the execution complete. The AWS store retains its existing grant
+contract. No running Azure workers need a transition because hosted dispatch
+remains disabled.
+
 The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
 once-per-workflow validation gate. After recording the stage approval, the
 trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,

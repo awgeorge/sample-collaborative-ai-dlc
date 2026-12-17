@@ -1202,3 +1202,76 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
   expect(invalid.error).toMatchObject({ code: 'grant_invalid' });
   expect(writeFiles).not.toHaveBeenCalled();
 });
+
+it('keeps controller writes out of the worker store without blocking stage evidence', async () => {
+  const { scope, ownership, token } = await graphFixture();
+  const executionId = scope.intentId;
+  const execution = await issue({ ...scope, executionId, mode: 'execution' });
+  const call = (grant, method, input) =>
+    invokeGraph({ grant, op: 'store.' + method, args: [input] });
+  expect(await call(execution, 'getExecution', executionId)).toMatchObject({ ok: true });
+  const receipt = {
+    executionId,
+    stageInstanceId: ownership.stageInstanceId,
+    attempt: 0,
+    unitSlug: 'api',
+    sectionIndex: 0,
+    kind: 'stage-approval',
+    choice: 'approve',
+  };
+  for (const [method, fields] of [
+    ['putReceipt', receipt],
+    ['updateExecution', { status: 'CANCELLED' }],
+    ['putUnitPlan', { units: [], batches: [] }],
+    ['claimStageAttempt', { ownership }],
+    ['createHumanTask', { kind: 'validation', humanTaskId: 'forged' }],
+  ]) {
+    expect(await call(execution, method, { executionId, ...fields })).toMatchObject({
+      error: { code: 'op_not_allowed' },
+    });
+  }
+  for (const kind of ['stage-approval', 'sensor-override']) {
+    expect(await call(token, 'putReceipt', { ...receipt, kind })).toMatchObject({
+      error: { code: 'op_not_allowed' },
+    });
+  }
+  expect(
+    await call(token, 'putReceipt', {
+      ...receipt,
+      kind: 'plan-approval',
+      choice: 'override-and-approve',
+    }),
+  ).toMatchObject({ error: { code: 'op_not_allowed' } });
+  expect(
+    await call(token, 'updateExecution', {
+      executionId,
+      ownership,
+      status: 'SUCCEEDED',
+    }),
+  ).toMatchObject({ error: { code: 'op_not_allowed' } });
+  const task = {
+    executionId,
+    stageInstanceId: ownership.stageInstanceId,
+    ownership,
+    unitSlug: 'api',
+    sectionIndex: 0,
+    humanTaskId: 'worker-gate',
+  };
+  expect(await call(token, 'createHumanTask', { ...task, kind: 'validation' })).toMatchObject({
+    error: { code: 'op_not_allowed' },
+  });
+  expect(await platform.execution.getHumanTask(executionId, task.humanTaskId)).toBeNull();
+  expect(await platform.execution.listReceipts(executionId)).toEqual([]);
+  expect(await platform.execution.getUnitPlan(executionId)).toBeNull();
+  expect((await platform.execution.getExecution(executionId)).status).toBe('RUNNING');
+  expect(await call(token, 'putReceipt', { ...receipt, kind: 'pipeline-link' })).toMatchObject({
+    ok: true,
+    result: { kind: 'pipeline-link' },
+  });
+  expect(
+    await call(token, 'createHumanTask', { ...task, kind: 'question', questions: '[]' }),
+  ).toMatchObject({
+    ok: true,
+    result: { kind: 'question', status: 'pending', stageCallbackId: ownership.stageCallbackId },
+  });
+});
