@@ -96,7 +96,9 @@ revision. The published checkout contains migrations through
   tests simulate the pool and model. Optional Terraform defines restricted
   egress, three stopped private Function Apps, a token-only vault, identities
   and task hub. Local checks cover the packaged hosts, approved ZIP digests
-  and simulated OneDeploy success and failure paths.
+  and simulated OneDeploy success and failure paths. The manual Quorum
+  workflow binds an OCI worker and three ZIPs to one release manifest,
+  with separate image publisher and application deployment identities.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -132,7 +134,6 @@ not delete an Entra identity; stored PR history is not live delivery integration
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
   capture, autonomous stage approvals and durable gate answer delivery.
-- Worker image publication and full release automation.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -144,8 +145,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
 **Implemented components still needing actual configuration/qualification:**
 
 Entra browser/API identity, per-user OAuth/Copilot entitlement, Key Vault,
-Blob/Web PubSub, Quorum container isolation and egress, private Functions
-publication, infrastructure and managed service integration. Local tests
+Blob/Web PubSub, Quorum container isolation and egress, the Linux worker
+build and scan, private ACR and Functions publication, GitHub environment
+protections, infrastructure and managed service integration. Local tests
 and mocked Terraform plans do not establish this.
 
 The runtime isolation proof is particularly important: pool-wide management
@@ -203,6 +205,13 @@ Preserve v1 activity order and keep the
 original hub and route available until active edits drain. Worker grants are
 unchanged. Hosted deployment, inference and recovery checks remain deferred.
 
+The [worker publication and release guide](docs/development/azure-platform.md#quorum-worker-publication-and-release-automation)
+covers the new optional publisher, candidate approval, private runner
+and staged release. The worker digest must be pinned by a separately
+approved infrastructure change before the applications stage. Keep
+`QUORUM_RELEASES_ENABLED` unset. The manual workflow has no deployment
+authority in this code-only scope.
+
 ## Confirmed decisions and constraints
 
 - Full-platform Azure is the target; retain AWS and local support.
@@ -223,6 +232,16 @@ unchanged. Hosted deployment, inference and recovery checks remain deferred.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum release changes through `01ccd082` passed 121 focused tooling tests,
+114 runtime tests across eight files and 15 mocked Terraform plans on
+2026-12-17. The runtime checks used disposable loopback PostgreSQL 17.7.
+Actionlint, shell syntax, Azure builds, formatting and secret checks passed.
+Lint and dependency checks had 93 and 37 warnings respectively, with zero
+errors. Three real ZIPs and a fixture OCI layout verified together. The
+registry SDK used a fake transport. Docker was unavailable, so the real
+Linux build and Trivy scan remain unverified. No workflow, publication,
+cloud provisioning or hosted execution ran.
 
 Quorum egress and application wiring through `5d946322` passed 12
 Terraform mock plans, 21 packaging and deployment tests, and 367 focused

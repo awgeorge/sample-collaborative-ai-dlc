@@ -1249,9 +1249,10 @@ session termination, the Linux image and per-user entitlement.
 ### Quorum pool and hosted bootstrap
 
 The optional Terraform in `infra/azure/quorum*.tf` describes a private
-qualification environment. The inputs `quorum`, `quorum_host` and
-`quorum_applications` default to null. The base foundation creates no
-Quorum resources. All configured Function Apps stay stopped. The controller
+qualification environment. The inputs `quorum`, `quorum_host`,
+`quorum_applications` and `quorum_worker_publisher` default to null.
+The base foundation creates no Quorum resources. All configured
+Function Apps stay stopped. The controller
 and model have `AZURE_QUORUM_ENABLED=false`. Egress defaults to disabled.
 Terraform does not publish code or start inference.
 
@@ -1293,7 +1294,8 @@ a private endpoint, integration subnet, Flex plan, deployment container
 and host account. The API runs as control and the consent app as broker.
 They consume the same settings as the outputs above. The additional
 `quorum_deployment` output identifies the tenant, subscription, deployment
-client, prefix and three site resource IDs. It is null for model-only plans.
+client, prefix, registry, worker digest, pool origin and three site resource
+IDs. It is null for model-only plans.
 
 ### Restricted Quorum egress
 
@@ -1372,13 +1374,104 @@ and verifies that the site remains stopped. A partial or ambiguous release
 halts. Reconcile submitted operation IDs before retrying. There is no
 automatic rollback, activation or database migration.
 
-**Outstanding work.** Worker image publication, tenant app roles,
-database grants, private DNS and networking, stopped-site OneDeploy
-behavior and session isolation need separate setup or live qualification.
+**Outstanding work.** Tenant app roles, database grants, private DNS
+and networking, stopped-site OneDeploy behavior and session isolation
+need separate setup or live qualification.
 Drain active edits under the original route before changing the worker
 digest, egress profile, key version, hub or token vault. Preserve the old
 services and network policy until recovery is complete. No new schema
 migration is needed beyond 020.
+
+### Quorum worker publication and release automation
+
+The manual `.github/workflows/quorum-release.yml` workflow builds one
+candidate for the worker and three Functions packages. It defaults to
+`prepare`. No push, pull request, scheduled job or AWS release triggers
+publication. Each publication stage requires its own dispatch. The workflow
+never applies Terraform, migrates a database, enables dispatch or starts a
+site.
+
+**Prepare.** On the default branch, the unprivileged job uses a clean Git
+checkout and runs `npm run package:quorum-release -- <new-directory>`.
+The directory must be new. The local equivalent needs Docker Buildx with
+an [OCI exporter](https://docs.docker.com/build/exporters/oci-docker/).
+It builds the generated worker context for Linux AMD64 and checks the
+image revision, entry point and non-root user. The pinned
+[Trivy scanner](https://trivy.dev/docs/latest/target/container_image/)
+scans the exact local manifest. Fixable HIGH and CRITICAL OS findings
+block the build. This gate does not cover application vulnerabilities or
+replace cloud scan qualification.
+
+The artifact contains the OCI layout in `worker/`, the three ZIPs and
+`release.json`. The latter records the source commit, worker manifest
+digest and each ZIP hash. The job summary shows the prepare run ID and
+the SHA-256 of the release file. Review those bytes independently. The
+workflow keeps the artifact for seven days. Each publication stage
+checks the successful prepare run, its attempt and the default-branch
+revision. Prepare a new candidate if the branch advances or the artifact
+expires.
+
+**Separate identities.** The optional Terraform input
+`quorum_worker_publisher` takes the federated application `client_id`
+and service principal `object_id`. It can be configured before a pool
+exists. Use a dedicated identity separate from the deployer and runtime
+identities. It gets Reader and AcrPush on the private registry. The
+foundation uses [legacy registry RBAC](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-container-registry/troubleshoot-push-error-operation-disallowed-timeout).
+AcrPush grants registry-wide push and pull even though the publisher
+uses only `quorum-worker`. Use a dedicated registry for this trust
+boundary. The pool keeps its pull-only identity. With applications and
+a publisher configured, the deployment principal receives AcrPull to
+verify the image and also needs ARM read access to the registry and pool.
+
+**Protected runner.** Keep `QUORUM_RELEASES_ENABLED` unset until a
+separate authorization. Publication requires that repository variable
+to equal `true` and a dedicated, ephemeral Linux x64 runner labelled
+`quorum-release` with private ACR and SCM connectivity. Restrict runner
+access to the trusted workflow. Protect both GitHub environments with
+default-branch restrictions and independent reviewers. Bind each Entra
+federated identity to its own repository and environment. Configure these
+environment variables through GitHub Actions configuration variables.
+
+| Variable                                                      | Value                                                                                  |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                   |
+| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                      |
+| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file |
+
+**Publish in order.** Set `candidate_run_id` to the original prepare run
+ID for both dispatches. The GitHub path requests an Entra OIDC assertion
+in memory only after verifying the approved candidate. The standalone
+`scripts/publish-quorum-release.mjs` entry takes a stage and a candidate
+directory and uses the same variables plus `AZURE_FEDERATED_TOKEN_FILE`.
+
+1. The `worker` stage uses environment `quorum-worker` and Terraform
+   output `quorum_worker_publication`. It checks the private registry
+   and disabled admin and anonymous access. The
+   [Azure registry client](https://learn.microsoft.com/en-us/javascript/api/overview/azure/container-registry-readme)
+   publishes missing content by digest and reads back the manifest bytes.
+   The receipt includes `worker_digest`. Retain that untagged manifest
+   while any pool or recovery route depends on it. Retrying a matching
+   publication only verifies the existing bytes.
+2. A separately approved infrastructure change must pin that digest in
+   `quorum.worker_digest`. Preserve the selected session limit and egress
+   policy, drain older routes and refresh the Terraform deployment binding.
+3. The `applications` stage uses environment `quorum-applications` and
+   output `quorum_deployment`. It verifies the registry without writing
+   and checks the live session pool's environment, origin and image before
+   and after the stopped-site deployment. A missing image, wrong pool
+   or failed operation halts the release. Reconcile submitted operations
+   before retrying. The original ZIP-only command remains available for
+   separate application maintenance and does not verify the worker.
+
+Local checks use fixture OCI files, the Azure SDK with an in-memory
+transport, mocked ARM and SCM requests and Terraform mock plans. Real
+image builds, scans, OIDC trust, private registry publication, pool image
+pulls and deployment behavior still need qualification.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/quorum-release-*.test.mjs scripts/test/azure-functions-*.test.mjs scripts/test/quorum-worker-package.test.mjs
+npm run test:azure-infra
+```
 
 ### Offline index backfill
 
@@ -1445,11 +1538,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated private Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                             |
-| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, worker image publication, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                             |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                   |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                          |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
