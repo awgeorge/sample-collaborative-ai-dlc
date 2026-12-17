@@ -72,9 +72,20 @@ resource "azurerm_role_assignment" "quorum_documents" {
   principal_id         = azurerm_user_assigned_identity.quorum[each.key].principal_id
 }
 
-# Never give the private app the Durable queues, history or control storage.
+# One host account per site. Only control owns the Durable queues and history.
+locals {
+  quorum_accounts = merge(
+    { for key, site in local.quorum_sites : site.account => site.identity.principal_id },
+    { for key, host in local.quorum_host : "jobs" => azurerm_user_assigned_identity.control.principal_id }
+  )
+  quorum_storage_services = merge([for account, principal in local.quorum_accounts : {
+    for service in(account == "jobs" ? ["blob", "table", "queue"] : ["blob", "table"]) :
+    "${account}_${service}" => { account = account, service = service, principal = principal }
+  }]...)
+}
+
 resource "azurerm_storage_account" "quorum" {
-  for_each                         = length(local.quorum_host) == 0 ? toset([]) : toset(["host", "jobs"])
+  for_each                         = local.quorum_accounts
   name                             = "${var.name}q${each.key}"
   resource_group_name              = azurerm_resource_group.platform.name
   location                         = var.location
@@ -91,24 +102,22 @@ resource "azurerm_storage_account" "quorum" {
 }
 
 resource "azurerm_storage_container" "quorum_package" {
-  for_each              = local.quorum_host
-  name                  = "quorum-package"
-  storage_account_id    = azurerm_storage_account.quorum["host"].id
+  for_each              = local.quorum_sites
+  name                  = "${each.value.name}-package"
+  storage_account_id    = azurerm_storage_account.quorum[each.value.account].id
   container_access_type = "private"
   depends_on            = [azurerm_private_endpoint.quorum_host, azurerm_private_dns_zone_virtual_network_link.quorum_host]
 }
 
 resource "azurerm_role_assignment" "quorum_storage" {
-  for_each = length(local.quorum_host) == 0 ? {} : {
-    host_blob  = { account = "host", role = "Storage Blob Data Owner" }
-    host_table = { account = "host", role = "Storage Table Data Contributor" }
-    jobs_blob  = { account = "jobs", role = "Storage Blob Data Contributor" }
-    jobs_table = { account = "jobs", role = "Storage Table Data Contributor" }
-    jobs_queue = { account = "jobs", role = "Storage Queue Data Contributor" }
-  }
-  scope                = azurerm_storage_account.quorum[each.value.account].id
-  role_definition_name = each.value.role
-  principal_id         = each.value.account == "jobs" ? azurerm_user_assigned_identity.control.principal_id : azurerm_user_assigned_identity.quorum["private"].principal_id
+  for_each = local.quorum_storage_services
+  scope    = azurerm_storage_account.quorum[each.value.account].id
+  role_definition_name = {
+    blob  = each.value.account == "jobs" ? "Storage Blob Data Contributor" : "Storage Blob Data Owner"
+    queue = "Storage Queue Data Contributor"
+    table = "Storage Table Data Contributor"
+  }[each.value.service]
+  principal_id = each.value.principal
 }
 
 resource "azurerm_private_dns_zone" "quorum_host" {
@@ -130,14 +139,12 @@ resource "azurerm_private_dns_zone_virtual_network_link" "quorum_host" {
 }
 
 resource "azurerm_private_endpoint" "quorum_host" {
-  for_each = length(local.quorum_host) == 0 ? {} : {
-    tokens     = { group = "vault", resource = azurerm_key_vault.quorum_tokens["private"].id }
-    host_blob  = { group = "blob", resource = azurerm_storage_account.quorum["host"].id }
-    host_table = { group = "table", resource = azurerm_storage_account.quorum["host"].id }
-    jobs_blob  = { group = "blob", resource = azurerm_storage_account.quorum["jobs"].id }
-    jobs_table = { group = "table", resource = azurerm_storage_account.quorum["jobs"].id }
-    jobs_queue = { group = "queue", resource = azurerm_storage_account.quorum["jobs"].id }
-  }
+  for_each = merge(
+    { for key, host in local.quorum_host : "tokens" => { group = "vault", resource = azurerm_key_vault.quorum_tokens[key].id } },
+    { for key, service in local.quorum_storage_services : key => {
+      group = service.service, resource = azurerm_storage_account.quorum[service.account].id
+    } }
+  )
   name                = "${var.name}-q-${replace(each.key, "_", "-")}"
   location            = var.location
   resource_group_name = azurerm_resource_group.platform.name
@@ -156,11 +163,11 @@ resource "azurerm_private_endpoint" "quorum_host" {
 }
 
 resource "azurerm_subnet" "quorum_host" {
-  for_each                        = local.quorum_host
-  name                            = "quorum-host"
+  for_each                        = local.quorum_sites
+  name                            = "quorum-${each.value.account}"
   resource_group_name             = azurerm_resource_group.platform.name
   virtual_network_name            = azurerm_virtual_network.platform.name
-  address_prefixes                = [cidrsubnet(var.address_space, 3, 3)]
+  address_prefixes                = [cidrsubnet(var.address_space, 3, each.value.subnet)]
   default_outbound_access_enabled = false
   delegation {
     name = "functions"
@@ -172,8 +179,8 @@ resource "azurerm_subnet" "quorum_host" {
 }
 
 resource "azurerm_service_plan" "quorum" {
-  for_each            = local.quorum_host
-  name                = "${var.name}-quorum"
+  for_each            = local.quorum_sites
+  name                = "${var.name}-${each.value.name}"
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location
   os_type             = "Linux"
@@ -254,15 +261,15 @@ resource "azurerm_function_app_flex_consumption" "quorum" {
 # The storage endpoints must exist before the deployment container and app.
 # The site's own endpoint can only be created after the app exists.
 resource "azurerm_private_endpoint" "quorum_model" {
-  for_each            = local.quorum_host
-  name                = "${var.name}-q-model"
+  for_each            = local.quorum_site_ids
+  name                = "${var.name}-q-${each.key == "private" ? "model" : each.key}"
   location            = var.location
   resource_group_name = azurerm_resource_group.platform.name
   subnet_id           = azurerm_subnet.private_endpoints.id
   tags                = var.tags
   private_service_connection {
-    name                           = "model"
-    private_connection_resource_id = azurerm_function_app_flex_consumption.quorum[each.key].id
+    name                           = each.key == "private" ? "model" : each.key
+    private_connection_resource_id = each.value
     subresource_names              = ["sites"]
     is_manual_connection           = false
   }
@@ -274,8 +281,8 @@ resource "azurerm_private_endpoint" "quorum_model" {
 
 # Settings for separately packaged hosts. The controller owns all Durable
 # bindings. Its model origin is the private app's generated default hostname.
-output "quorum_controller_settings" {
-  value = one([for key, host in local.quorum_host : merge(local.quorum_route[key], {
+locals {
+  quorum_controller_settings = one([for key, host in local.quorum_host : merge(local.quorum_route[key], {
     QUORUM_MODEL_ORIGIN                                                             = "https://${azurerm_function_app_flex_consumption.quorum[key].default_hostname}"
     AzureFunctionsJobHost__extensions__durableTask__hubName                         = host.hub_name
     AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName = "QuorumStorage"
@@ -285,13 +292,18 @@ output "quorum_controller_settings" {
     QuorumStorage__queueServiceUri                                                  = azurerm_storage_account.quorum["jobs"].primary_queue_endpoint
     QuorumStorage__tableServiceUri                                                  = azurerm_storage_account.quorum["jobs"].primary_table_endpoint
   })])
-}
-
-output "quorum_consent_settings" {
-  value = one([for key, host in local.quorum_host : {
+  quorum_consent_settings = one([for key, host in local.quorum_host : {
     AZURE_COPILOT_TOKEN_VAULT_URL = azurerm_key_vault.quorum_tokens[key].vault_uri
     COPILOT_OAUTH_CLIENT_ID       = host.oauth_client_id
   }])
+}
+
+output "quorum_controller_settings" {
+  value = local.quorum_controller_settings
+}
+
+output "quorum_consent_settings" {
+  value = local.quorum_consent_settings
 }
 
 output "quorum_database_principal" {

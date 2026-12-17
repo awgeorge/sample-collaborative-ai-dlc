@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { azureQuorumConfiguration } from '../lambda/azure-api/config.js';
+import { azureApiConfiguration, azureQuorumConfiguration } from '../lambda/azure-api/config.js';
+import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
 function verifyQuorumPlan(plan) {
@@ -22,11 +23,40 @@ function verifyQuorumPlan(plan) {
     format: 'der',
   });
   assert.equal(key.asymmetricKeyDetails.namedCurve, 'prime256v1');
-  const controller = plan.output_changes.quorum_controller_settings.after;
+  const settings = (index) =>
+    plan.resource_changes.find(
+      (resource) =>
+        resource.type === 'azurerm_function_app_flex_consumption' &&
+        resource.name === 'applications' &&
+        resource.index === index,
+    ).change.after.app_settings;
+  const controller = settings('api');
+  const consent = settings('broker');
+  for (const [name, value] of Object.entries(plan.output_changes.quorum_controller_settings.after))
+    assert.equal(controller[name], value, name);
+  for (const [name, value] of Object.entries(plan.output_changes.quorum_consent_settings.after))
+    assert.equal(consent[name], value, name);
+  const configuration = azureApiConfiguration(controller);
+  assert.equal(configuration.managedIdentityClientId, controller.AzureWebJobsStorage__clientId);
+  assert.equal(consent.AZURE_BROKER_CLIENT_ID, consent.AzureWebJobsStorage__clientId);
+  assert.notEqual(consent.AZURE_KEY_VAULT_URL, consent.AZURE_COPILOT_TOKEN_VAULT_URL);
+  assert.equal(new URL(consent.COPILOT_OAUTH_REDIRECT_URI).origin, controller.APPLICATION_ORIGIN);
+  createCopilotAuthorization({
+    clientId: consent.COPILOT_OAUTH_CLIENT_ID,
+    clientSecretReference: {
+      name: consent.COPILOT_OAUTH_SECRET_NAME,
+      version: consent.COPILOT_OAUTH_SECRET_VERSION,
+    },
+    redirectUri: consent.COPILOT_OAUTH_REDIRECT_URI,
+    repository: {},
+    secrets: {},
+    tokenSecrets: {},
+  });
   const host = plan.resource_changes.find(
     (resource) =>
       resource.type === 'azurerm_function_app_flex_consumption' && resource.name === 'quorum',
   ).change.after;
+  assert.deepEqual(azureApiConfiguration(host.app_settings).binding, configuration.binding);
   assert.equal(azureQuorumConfiguration(controller), undefined);
   assert.equal(host.app_settings.AZURE_QUORUM_ENABLED, 'false');
   // Exercise both parsers on copies of the mocked settings. There is no
@@ -80,6 +110,7 @@ try {
     'quorum.tf',
     'quorum-egress.tf',
     'quorum-host.tf',
+    'quorum-applications.tf',
     'variables.tf',
     'outputs.tf',
     'versions.tf',
@@ -104,7 +135,7 @@ try {
   });
   assert.ok(hostPlan, 'Missing mocked Quorum host plan');
   verifyQuorumPlan(hostPlan);
-  console.log('Quorum host and controller configurations match.');
+  console.log('Quorum host, controller and consent settings verified.');
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

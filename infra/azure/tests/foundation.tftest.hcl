@@ -153,6 +153,47 @@ run "host_needs_a_pool" {
   expect_failures = [var.quorum_host]
 }
 
+run "quorum_model_only" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_function_app_flex_consumption.quorum) == 1 &&
+      length(azurerm_storage_account.quorum) == 2 &&
+      length(azurerm_private_endpoint.quorum_host) == 6 &&
+      length(azurerm_private_endpoint.quorum_model) == 1 &&
+      length(azurerm_function_app_flex_consumption.applications) == 0 &&
+      output.quorum_deployment == null
+    )
+    error_message = "Existing private host plans must not create any additional applications."
+  }
+}
+
+run "quorum_applications_require_host" {
+  command = plan
+  variables {
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  expect_failures = [var.quorum_applications]
+}
+
 run "quorum_private_host" {
   command = plan
   variables {
@@ -168,6 +209,36 @@ run "quorum_private_host" {
       runtime_profile  = "quorum-v1"
       max_instances    = 40
     }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  override_resource {
+    target          = azurerm_function_app_flex_consumption.applications["api"]
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-api" }
+  }
+  override_resource {
+    target          = azurerm_function_app_flex_consumption.applications["broker"]
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-broker" }
+  }
+  override_resource {
+    target          = azurerm_key_vault.broker
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker", vault_uri = "https://aidlctest-broker.vault.azure.net/" }
+  }
+  override_resource {
+    target          = azurerm_postgresql_flexible_server.platform
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-pg", fqdn = "aidlctest-pg.postgres.database.azure.com" }
+  }
+  override_resource {
+    target          = azurerm_storage_account.artifacts
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects", primary_blob_endpoint = "https://aidlctestobjects.blob.core.windows.net/" }
   }
   override_resource {
     target          = azurerm_container_app_environment.quorum["private"]
@@ -260,6 +331,38 @@ run "quorum_private_host" {
   }
   assert {
     condition = (
+      length(azurerm_function_app_flex_consumption.applications) == 2 &&
+      length(azurerm_storage_account.quorum) == 4 &&
+      length(azurerm_subnet.quorum_host) == 3 &&
+      alltrue([for key, app in azurerm_function_app_flex_consumption.applications : (
+        !app.enabled && !app.public_network_access_enabled && app.https_only &&
+        !app.webdeploy_publish_basic_authentication_enabled &&
+        app.storage_authentication_type == "UserAssignedIdentity" &&
+        app.storage_user_assigned_identity_id == one(one(app.identity).identity_ids) &&
+        app.app_settings["AzureWebJobsStorage__accountName"] == "aidlctestq${key}" &&
+        app.app_settings["AzureWebJobsStorage__credential"] == "managedidentity" &&
+        output.quorum_deployment.sites["azure-${key}"] == app.id
+      )]) &&
+      output.quorum_deployment.sites["azure-quorum"] == azurerm_function_app_flex_consumption.quorum["private"].id
+    )
+    error_message = "Each stopped app needs private storage, its own identity and a matching deployment target."
+  }
+  assert {
+    condition = (
+      azurerm_role_assignment.quorum_storage["api_blob"].principal_id == azurerm_user_assigned_identity.control.principal_id &&
+      azurerm_role_assignment.quorum_storage["broker_blob"].principal_id == azurerm_user_assigned_identity.broker.principal_id &&
+      azurerm_function_app_flex_consumption.applications["api"].storage_user_assigned_identity_id == azurerm_user_assigned_identity.control.id &&
+      azurerm_function_app_flex_consumption.applications["broker"].storage_user_assigned_identity_id == azurerm_user_assigned_identity.broker.id &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings["AZURE_QUORUM_ENABLED"] == "false" &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["api"].app_settings), "AZURE_COPILOT_TOKEN_VAULT_URL") &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["broker"].app_settings), "QuorumStorage__clientId") &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["broker"].app_settings), "QUORUM_SESSION_SIGNING_KEY_ID") &&
+      azurerm_function_app_flex_consumption.applications["broker"].app_settings["COPILOT_OAUTH_REDIRECT_URI"] == "https://app.example.org/auth/copilot/callback"
+    )
+    error_message = "Keep consent, controller tasks and model signing with their respective owners."
+  }
+  assert {
+    condition = (
       !azurerm_function_app_flex_consumption.quorum["private"].enabled &&
       !azurerm_function_app_flex_consumption.quorum["private"].public_network_access_enabled &&
       !azurerm_function_app_flex_consumption.quorum["private"].webdeploy_publish_basic_authentication_enabled &&
@@ -297,8 +400,8 @@ run "quorum_private_host" {
   }
   assert {
     condition = (
-      length(azurerm_private_endpoint.quorum_host) == 6 &&
-      length(azurerm_private_endpoint.quorum_model) == 1 &&
+      length(azurerm_private_endpoint.quorum_host) == 10 &&
+      length(azurerm_private_endpoint.quorum_model) == 3 &&
       alltrue([for account in azurerm_storage_account.quorum : account.public_network_access == "Disabled" && !account.shared_access_key_enabled]) &&
       !azurerm_key_vault.quorum_tokens["private"].public_network_access_enabled &&
       azurerm_role_assignment.quorum_token_reader["private"].role_definition_name == "Key Vault Secrets User" &&
