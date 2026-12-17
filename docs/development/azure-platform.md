@@ -612,7 +612,7 @@ registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
 execution-integrated release selection; the separate
-Azure durable workflow host and isolated production agent integration;
+Azure workflow host for intent execution and isolated production agent integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -984,7 +984,9 @@ A batch decision never creates a stage receipt or updates a unit to merged.
 
 The API factory accepts an injected `workflow.signal` listener. Without it
 the three POST routes below return 501 and create no pending work. The
-production entry point supplies no listener. The dashboard still reports
+[Quorum listener](#durable-functions-listener-for-quorum) enables only the two
+edit routes. Gate answers still require their own listener. The packaged entry
+point supplies neither listener. The dashboard still reports
 `executionEnabled: false`. Tests exercise the existing authenticated routes
 under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
 
@@ -1037,11 +1039,13 @@ or reviewer and the captured document versions before preparing inputs. Plans
 use bounded excerpts. Rewrites get complete source and approved update
 documents only. Oversized originals are never truncated for rewriting.
 
-The dispatcher receives the prompt, captured CLI and effective Quorum models,
-a timeout and an `idempotencyKey` per phase, document and attempt. It must
+The dispatcher receives the captured `scope`, prompt, CLI and effective Quorum
+models, a timeout and an `idempotencyKey` per phase, document and attempt. It must
 deduplicate that key across restarts. Concurrent deliveries to the same
-handler share work. Throwing leaves the signal pending for retry. Return
-`{ ok: true, text }` on success or `{ ok: false }` for a permanent failure.
+handler share work. With direct delivery, a thrown error leaves the signal
+pending. With Durable Functions, the outbox tracks delivery to the workflow
+and the workflow retries failed work through `createQuorumPhaseHandler`.
+Return `{ ok: true, text }` on success or `{ ok: false }` for a permanent failure.
 An invalid structure gets one corrective retry. A failed source rewrite
 closes the edit without publishing changes. Downstream failures leave the
 affected documents stale. No model calls run inside a database transaction.
@@ -1056,9 +1060,43 @@ projects. The execution lock protects the final check. Late work cannot
 publish a plan, approve a change or overwrite documents. Expiry releases
 the edit lock and leaves any human gate waiting for its own answer.
 
-These changes use existing process, history and outbox tables. They need no
-schema migration. Tests inject a local dispatcher. Hosted model access,
-timer scheduling, durable delivery and production listener wiring remain open.
+### Durable Functions listener for Quorum
+
+`registerPlatformApi({ platform, origin, oneShot })` in
+`lambda/azure-api/functions.js` registers the Quorum listener when trusted
+host code supplies the dispatcher. The packaged entry point omits `oneShot`,
+so it requires no Durable client binding and schedules no Quorum work. Tests
+use simulated dispatch, the Node Durable Functions SDK and local PostgreSQL.
+
+- Immediate delivery and the `quorum-signals` timer use the same outbox leases.
+  Every 15 seconds the timer retries eligible messages for the pinned platform
+  binding. It skips human gate answers and historical executions. The separate
+  `quorum-deadlines` timer checks up to 20 overdue edits every minute, including
+  edits whose start was never delivered.
+- `quorum-edit-v1` uses a deterministic instance ID derived from the four
+  captured identifiers. A retry verifies the instance name and input. An early
+  decision can start a missing instance from the committed phase. A decision
+  event carries only a message ID. The listener checks for a stopped instance
+  after sending an active decision because the SDK also resolves HTTP 410.
+  A stopped or suspended instance with active work retains its unacknowledged
+  decision for retry. The relay never replaces that instance.
+- `quorum-check-v1` reads or expires the current phase. The orchestration races
+  `quorum-work-v1` or an external decision event against the saved deadline.
+  It cancels unused timers and reads the phase again after each wake. A failed
+  work activity waits up to 30 seconds before the next check. The check has
+  five attempts. If those fail, the independent sweep can still expire the edit.
+- Only trusted activities read document content and invoke the dispatcher.
+  The dispatcher must honor `timeoutMs` and replay completed results by key.
+  A work invocation allows four minutes for dispatch within the five-minute
+  function limit. A later invocation can resume a multi-document rewrite by
+  reusing earlier results. Prompts, candidates and raw provider errors stay
+  outside orchestration history.
+
+Keep the v1 activity names and scheduling order stable for replay. These
+changes use existing tables and worker grants. Hosted use still requires an
+authorized, idempotent model dispatcher, a configured task hub and storage,
+and validation of restart, event delivery and timer behavior in that host.
+The general intent workflow and human gate listener remain separate work.
 
 ### Offline index backfill
 
@@ -1125,11 +1163,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences        |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                             |
-| Missing implementation, not merely an unrun cloud check          | Azure Durable execution and isolated hosted-worker integration; runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, hosted Quorum and outbound notifications; managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay and deadline scheduling, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                                                                 |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, hosted Quorum dispatch and outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                           |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

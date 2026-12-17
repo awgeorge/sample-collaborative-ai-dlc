@@ -89,7 +89,8 @@ or start services.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
   Quorum now prepares scoped prompts, retries unsafe rewrites once and applies
   approved documents together. The local dispatcher tests use simulated answers.
-  Trusted timer activities can recover abandoned edits after a restart.
+  The opt-in Azure Durable Functions listener schedules all three phase
+  deadlines. Independent timers retry Quorum signals and expire abandoned edits.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -119,13 +120,13 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Azure durable workflow host, production isolated-worker bootstrap/dispatch,
+- Durable intent workflow host, production isolated-worker bootstrap/dispatch,
   workspace checkpoint/recovery and end-to-end hosted agent execution.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
-  capture, autonomous stage approvals, hosted Quorum model access, durable
-  timer scheduling and production signal delivery.
+  capture, autonomous stage approvals, durable gate answer delivery and a
+  production Quorum dispatcher with persistent deduplication.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -176,9 +177,12 @@ the choice. Batch decisions leave unit state to the scheduler.
 The [HTTP contracts](docs/development/azure-platform.md#local-gate-and-quorum-http-contracts)
 describe the opt-in listener, Quorum edit identity and phase-specific recovery.
 The [Quorum guide](docs/development/azure-platform.md#quorum-dispatch-and-timeout-recovery)
-describes the dispatcher, stable retry keys and deadline checks. Keep hosted
-controls disabled until a durable host can consume and retry signals.
-The new activities use existing tables and leave worker grants unchanged.
+describes the dispatcher, stable retry keys and deadline checks.
+The [Durable Functions listener](docs/development/azure-platform.md#durable-functions-listener-for-quorum)
+consumes only Quorum messages. The packaged API supplies no dispatcher.
+Keep hosted controls disabled pending authorized model dispatch, task hub
+configuration and hosted recovery checks. Preserve v1 activity names and
+scheduling order during changes. Worker grants and database tables are unchanged.
 
 ## Confirmed decisions and constraints
 
@@ -200,6 +204,19 @@ The new activities use existing tables and leave worker grants unchanged.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+The Quorum listener changes through `1994b129` passed 273 focused tests
+across 17 files twice on 2026-12-17 with Node 22, a temporary Vitest
+configuration and disposable loopback PostgreSQL 17.7. The pinned Durable
+Functions SDK replayed local histories and sent requests to a loopback
+test server. Tests covered lost acknowledgements, early and duplicate events,
+termination during delivery, task retries, timer races, sweep recovery and
+existing AWS replay. The 13 Lambda packaging tests, strict docs build,
+link checks and 31 docs tooling tests passed. The Azure API, broker and Yjs
+packages built locally. The isolated API install loaded its imports and
+rejected missing configuration. Lint reported 93 warnings and the
+dependency check reported 36 warnings, both with zero errors. No Azure
+Functions host, cloud service or live model was used.
 
 The parallel review and Quorum changes through `a3a47ea0` passed 635 focused
 tests across 26 files twice on 2026-12-17. Both runs used Node 22, a temporary
