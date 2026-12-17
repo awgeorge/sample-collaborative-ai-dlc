@@ -4,6 +4,8 @@ import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { issueGatewayGrant, gatewayPolicyDigest } from '../../gateway-grant.js';
 import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
+import { createIntentMcpHttp } from '../intent-mcp-http.js';
+import { GRANT_HEADER, SESSION_HEADER, encodeGatewaySession } from '../../mcp/gateway-session.js';
 import { copilotFixture } from './intent-copilot-fixture.js';
 
 let pool, platform;
@@ -209,4 +211,73 @@ it('never retries ambiguous redemption or exposes the response error', async () 
     options: { credentials: 'omit', cache: 'no-store', redirect: 'error', method: 'POST' },
   });
   expect((await f.request()).status).toBe(403);
+});
+
+it('requires a live redeemed turn, pinned scope and allowed role on every governed tool call', async () => {
+  const f = await sent();
+  let time = Date.now();
+  const tools = createIntentMcpHttp({
+    ...platform,
+    pool,
+    oauthClientId: f.oauthClientId,
+    publicKeyFor: async () => publicKey,
+    now: () => time,
+  });
+  const call = async ({
+    scope = {},
+    name = 'aidlc___send_output',
+    args = { content: 'governed' },
+    headers = {},
+  } = {}) =>
+    tools(
+      new Request('https://mcp.invalid/api', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          [GRANT_HEADER]: f.grant,
+          [SESSION_HEADER]: encodeGatewaySession({
+            role: 'author',
+            stageInstanceId: f.worker().stageInstanceId,
+            model: 'selected-model',
+            policy: f.call().stage.policy,
+            ...scope,
+          }),
+          ...headers,
+        },
+        body: JSON.stringify({ name, arguments: args }),
+      }),
+    );
+  await f.execution.updateStageState({
+    ...f.worker(),
+    state: 'RUNNING',
+    cli: 'copilot',
+    cliSessionId: randomUUID(),
+  });
+  expect((await call()).status).toBe(403);
+  const reply = await f.request();
+  expect(reply.status).toBe(200);
+  const lease = JSON.parse(reply.body);
+  for (const change of [
+    { scope: { role: 'reader' } },
+    { scope: { stageInstanceId: randomUUID() } },
+    { scope: { stageAttempt: 1 } },
+    { scope: { model: 'substituted' } },
+    { scope: { policy: { unexpected: true } } },
+    { scope: { stageCallbackId: randomUUID() } },
+    { name: 'other___send_output' },
+    { name: 'aidlc___update_artifact' },
+    { name: 'aidlc___ask_question', args: { questions: [] }, scope: { canAsk: false } },
+    { args: { content: lease.material.value } },
+    { args: { content: 'untrusted', ownership: f.worker().ownership } },
+    { headers: { origin: 'https://browser.invalid' } },
+  ])
+    expect((await call(change)).status).toBe(403);
+  expect(await f.execution.getOutputs(f.executionId)).toHaveLength(0);
+  expect((await call()).status).toBe(200);
+  time = lease.expiresAt;
+  expect((await call()).status).toBe(403);
+  time = Date.now();
+  await platform.grants.retireGrant({ grantId: f.job.grantId });
+  expect((await call()).status).toBe(403);
+  expect(await f.execution.getOutputs(f.executionId)).toHaveLength(1);
 });

@@ -324,7 +324,8 @@ export function createCopilotLeaseIssuer({
     });
     // The private stage broker rechecks the active callback and the actual
     // secret revision after vault I/O. A lost reply cannot issue a second lease.
-    if (consumeInvocation) await consumeInvocation(invocationGrant, current.revision);
+    if (consumeInvocation)
+      await consumeInvocation(invocationGrant, current.revision, lease.expiresAt);
     if (lease.expiresAt <= now()) throw reconnect();
     return lease;
   };

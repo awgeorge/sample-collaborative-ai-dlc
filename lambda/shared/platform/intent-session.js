@@ -51,3 +51,7 @@ export function requireCopilotEndpoint(endpoint) {
     throw new TypeError('A fixed private Copilot redemption URL is required');
   return endpoint;
 }
+
+// The gateway independently intersects this set with the stage's allowed
+// operations. No direct repository, shell, URL or built-in GitHub tools.
+export const governedTools = Object.freeze(['ask_question', 'create_artifact', 'send_output']);

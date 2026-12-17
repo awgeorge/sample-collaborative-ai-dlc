@@ -3,10 +3,13 @@
 // when the Gateway is enabled, so the four CLIs keep the same `aidlc` server
 // name, tool names and stdio wiring.
 //
-// It holds no data-plane permissions of its own: every call is SigV4-signed
+// On AWS it holds no data-plane permissions of its own: every call is SigV4-signed
 // for bedrock-agentcore:InvokeGateway and carries the control-plane grant plus
 // the runtime's session context. The Gateway's interceptor verifies both on
 // every request; the Lambda behind it acts on the context it injects.
+//
+// A governed Copilot stage sends only the three permitted calls to a pinned
+// private handler. It uses the stage grant and session headers without AWS.
 //
 // In passthrough mode (AIDLC_MCP_GATEWAY_MODE=passthrough) the same proxy
 // serves the customer MCP targets behind the Gateway instead: it lists the
@@ -22,7 +25,8 @@
 //   AIDLC_MCP_GATEWAY_MODE  `passthrough` for the customer tools, else built-in
 //   plus the V2_* scope variables the local server reads.
 import { fileURLToPath } from 'node:url';
-import { governedTools } from '../cli/copilot-output.js';
+import { governedTools } from '../../shared/platform/intent-session.js';
+import { readHttpJson } from '../../shared/platform/http.js';
 import { createHash, createHmac } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -252,29 +256,55 @@ export function intentGatewayFetch(endpoint, fetcher = fetch) {
     });
   };
 }
+export function createIntentMcpClient({ endpoint, headers, fetcher }) {
+  const post = intentGatewayFetch(endpoint, fetcher);
+  return {
+    async callTool(input) {
+      try {
+        const reply = await post(endpoint, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(30000),
+          body: JSON.stringify(input),
+        });
+        if (reply.status !== 200) {
+          await reply.body?.cancel();
+          throw new Error();
+        }
+        const result = await readHttpJson(reply, 65536);
+        if (!Array.isArray(result.content)) throw new Error();
+        return result;
+      } catch {
+        throw new Error('Intent tool unavailable');
+      }
+    },
+  };
+}
+
 export const startGatewayProxy = async ({ env = process.env } = {}) => {
   const gatewayUrl = env.AIDLC_MCP_GATEWAY_URL;
   const grant = env.AIDLC_MCP_GATEWAY_GRANT;
   if (!gatewayUrl || !grant) throw new Error('Gateway MCP requires a gateway URL and grant');
-  const { scope, role } = contextFromEnv(env);
-  const target = env.AIDLC_MCP_GATEWAY_TARGET || 'aidlc';
-
   const governed = env.AIDLC_INTENT_GATEWAY === 'copilot';
-  if (governed && (target !== 'aidlc' || env.AIDLC_MCP_GATEWAY_MODE))
-    throw new Error('Invalid intent gateway target');
-  const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
-    fetch: governed
-      ? intentGatewayFetch(gatewayUrl)
-      : createSignedFetch({ region: env.AWS_REGION }),
-    requestInit: {
-      headers: {
-        [GRANT_HEADER]: grant,
-        [SESSION_HEADER]: encodeGatewaySession({ ...scope, role }),
-      },
-    },
-  });
-  const client = new Client({ name: 'aidlc-gateway-proxy', version: '1.0.0' });
-  await client.connect(transport);
+  const { scope, role } = contextFromEnv(env, { remoteStore: governed });
+  const target = env.AIDLC_MCP_GATEWAY_TARGET || 'aidlc';
+  const headers = {
+    [GRANT_HEADER]: grant,
+    [SESSION_HEADER]: encodeGatewaySession({ ...scope, role }),
+  };
+  let client;
+  if (governed) {
+    if (target !== 'aidlc' || env.AIDLC_MCP_GATEWAY_MODE)
+      throw new Error('Invalid intent gateway target');
+    client = createIntentMcpClient({ endpoint: gatewayUrl, headers });
+  } else {
+    const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
+      fetch: createSignedFetch({ region: env.AWS_REGION }),
+      requestInit: { headers },
+    });
+    client = new Client({ name: 'aidlc-gateway-proxy', version: '1.0.0' });
+    await client.connect(transport);
+  }
 
   if (env.AIDLC_MCP_GATEWAY_MODE === GATEWAY_PASSTHROUGH_MODE) {
     const server = createGatewayPassthroughServer({ client });

@@ -17,7 +17,7 @@
 // MCP SDK. `startMcpServer()` (only at container entry) wires the real SDK +
 // stdio transport over the same handlers.
 
-import { GraphWriteError } from './graph-writer.js';
+import { GraphWriteError } from './graph-write-error.js';
 import { COMMIT_TYPES } from '../commit-description.js';
 
 // The capability-registry handler ids (aidlc-capabilities.js RUNTIME_HANDLERS)

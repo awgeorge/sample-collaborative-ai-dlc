@@ -9,6 +9,9 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { createAzureBlobStore } from '../azure/blob.js';
+import { createIntentMcpHttp } from '../intent-mcp-http.js';
+import { createServer } from 'node:https';
+import { execFileSync } from 'node:child_process';
 import { createEngineDataHttp } from '../engine-store-http.js';
 import { createAzureIntentDispatcher } from '../../../azure-api/intent-dispatch.js';
 import { createIntentWorker } from '../../../agentcore/intent-worker.js';
@@ -58,7 +61,7 @@ afterAll(async () => {
   await pool?.end();
 });
 
-async function setup(copilotCommand) {
+async function setup(copilotCommand, tlsRoot) {
   const copilotEndpoint = 'https://broker.invalid/api/intent/copilot';
   const provider = copilotCommand
     ? { copilotEndpoint }
@@ -94,6 +97,7 @@ async function setup(copilotCommand) {
       secrets: f.secrets,
       oauthClientId: f.oauthClientId,
     });
+  const mcpEndpoint = tlsRoot ? await startTools(f, errors, tlsRoot) : 'https://mcp.invalid/api';
   const gateway = async (url, options) => {
     if (url === copilotEndpoint) {
       const { grant, claim } = JSON.parse(options.body);
@@ -109,66 +113,55 @@ async function setup(copilotCommand) {
     if (value.error) errors.push(value.error.code);
     return new Response(response.body, response);
   };
-  const execute = vi.fn(
-    copilotCommand
-      ? async (payload, deps) => {
-          try {
-            return await copilotStage(payload, deps, observations);
-          } catch (error) {
-            errors.push(error.message);
-            throw error;
-          }
-        }
-      : async (payload, { store, env }) => {
-          const { executionId, stageInstanceId, stageCallbackId, orchestratorRunId, resumeFrom } =
-            payload;
-          const input = {
-            executionId,
-            stageInstanceId,
-            ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
-          };
-          const file = join(payload.workspaceDir, 'work');
-          const sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
-          const history = join(sessions, 'rollout-' + thread + '.jsonl');
-          const before = await readFile(file, 'utf8').catch(() => null);
-          const historyFiles = await readdir(env.V2_CODEX_STORE_DIR);
-          observations.push({
-            before,
-            historyFiles,
-            workspace: payload.workspaceDir,
-            model: payload.cliModels.codex,
-          });
-          if (!before) {
-            await writeFile(file, 'uncommitted changes');
-            await mkdir(sessions);
-            await writeFile(
-              history,
-              JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
-            );
-            await store.updateStageState({
-              ...input,
-              state: 'RUNNING',
-              cli: 'codex',
-              cliSessionId: thread,
-            });
-            await store.createHumanTask({
-              ...input,
-              orchestratorRunId,
-              kind: 'question',
-              prompt: 'Which branch?',
-            });
-            return { ok: true, stageInstanceId, state: 'WAITING_FOR_HUMAN' };
-          }
-          if (resumeFrom) {
-            const task = await store.getHumanTask(executionId, resumeFrom);
-            const saved = await store.resumeStageRow(input);
-            observations.at(-1).thread = saved.cliSessionId;
-            await writeFile(file, before + ' ' + task.answer.decision);
-          }
-          await store.updateStageState({ ...input, state: 'SUCCEEDED' });
-          return { ok: true, state: 'SUCCEEDED', stageInstanceId };
-        },
-  );
+  const execute = vi.fn(async (payload, { store, env }) => {
+    const { executionId, stageInstanceId, stageCallbackId, orchestratorRunId, resumeFrom } =
+      payload;
+    const input = {
+      executionId,
+      stageInstanceId,
+      ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
+    };
+    const file = join(payload.workspaceDir, 'work');
+    const sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
+    const history = join(sessions, 'rollout-' + thread + '.jsonl');
+    const before = await readFile(file, 'utf8').catch(() => null);
+    const historyFiles = await readdir(env.V2_CODEX_STORE_DIR);
+    observations.push({
+      before,
+      historyFiles,
+      workspace: payload.workspaceDir,
+      model: payload.cliModels.codex,
+    });
+    if (!before) {
+      await writeFile(file, 'uncommitted changes');
+      await mkdir(sessions);
+      await writeFile(
+        history,
+        JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+      );
+      await store.updateStageState({
+        ...input,
+        state: 'RUNNING',
+        cli: 'codex',
+        cliSessionId: thread,
+      });
+      await store.createHumanTask({
+        ...input,
+        orchestratorRunId,
+        kind: 'question',
+        prompt: 'Which branch?',
+      });
+      return { ok: true, stageInstanceId, state: 'WAITING_FOR_HUMAN' };
+    }
+    if (resumeFrom) {
+      const task = await store.getHumanTask(executionId, resumeFrom);
+      const saved = await store.resumeStageRow(input);
+      observations.at(-1).thread = saved.cliSessionId;
+      await writeFile(file, before + ' ' + task.answer.decision);
+    }
+    await store.updateStageState({ ...input, state: 'SUCCEEDED' });
+    return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+  });
   const faults = {};
   const fetcher = async (raw, options) => {
     const url = new URL(raw);
@@ -191,9 +184,9 @@ async function setup(copilotCommand) {
         verificationKey: publicKey,
         engineEndpoint,
         ...provider,
-        mcpEndpoint: 'https://mcp.invalid/api',
+        mcpEndpoint,
         runtimeVersion,
-        execute,
+        execute: tlsRoot ? undefined : execute,
         fetcher: gateway,
         copilotCommand,
         prepareRuntime: copilotCommand
@@ -229,6 +222,12 @@ async function setup(copilotCommand) {
   const blobs = {
     ...platform.blobs,
     put: async (...args) => {
+      if (tlsRoot) {
+        const entry = JSON.parse(args[1]).checkpoint.entries.find(
+          ([name]) => name === 'workspace/response',
+        );
+        observations.push(JSON.parse(Buffer.from(entry[2], 'base64')));
+      }
       const ref = await platform.blobs.put(...args);
       if (faults.upload) {
         await destroy(requests.at(-1).id);
@@ -244,7 +243,7 @@ async function setup(copilotCommand) {
     taskHub: { name: 'IntentHub', account: 'intenttest' },
     engineEndpoint,
     ...provider,
-    mcpEndpoint: 'https://mcp.invalid/api',
+    mcpEndpoint,
     runtimeVersion,
     fetcher,
     credential: { getToken: async () => ({ token: management }) },
@@ -437,75 +436,72 @@ it('does not publish an upload reservation when cancellation wins during collect
   expect(servers.size).toBe(0);
 });
 
-// Run the actual stage implementation and isolated CLI spawner. The fixture
-// substitutes the provider executable and simulates the remote question tool.
-async function copilotStage(payload, deps, observations) {
-  const { runStage } = await import('../../../agentcore/commands/run-stage.js');
-  const { materializeStage, renderRulesDoc } =
-    await import('../../../agentcore/stage-materializer.js');
-  const { workspaceDir, executionId, stageInstanceId, orchestratorRunId, stageCallbackId } =
-    payload;
-  const file = join(workspaceDir, 'response');
-  const before = await readFile(file, 'utf8').catch(() => null);
-  const result = await runStage(payload, {
-    ...deps,
-    materializeStage,
-    renderRulesDoc,
-    mcpEntry: '/unused',
-    runStageCli: async (options) => {
-      const outcome = await deps.runStageCli(options);
-      const response = JSON.parse(await readFile(file, 'utf8'));
-      observations.push({ workspaceDir, before, ...response });
-      if (!payload.resumeFrom)
-        await deps.store.createHumanTask({
-          executionId,
-          stageInstanceId,
-          orchestratorRunId,
-          ownership: { orchestratorRunId, stageCallbackId, stageInstanceId },
-          kind: 'question',
-          prompt: 'Which branch?',
-        });
-      return outcome;
-    },
+// Trust an ephemeral loopback certificate only in the test's bridge process.
+async function startTools(f, errors, root) {
+  const ca = join(root, 'loopback.crt');
+  const key = join(root, 'loopback.key');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+      '-keyout',
+      key,
+      '-out',
+      ca,
+    ],
+    { stdio: 'ignore' },
+  );
+  vi.stubEnv('NODE_EXTRA_CA_CERTS', ca);
+  const tools = createIntentMcpHttp({
+    ...platform,
+    pool,
+    publicKeyFor,
+    oauthClientId: f.oauthClientId,
   });
-  return result;
+  const server = createServer(
+    { key: await readFile(key), cert: await readFile(ca) },
+    async (req, res) => {
+      const reply = await tools(
+        new Request('https://127.0.0.1/api/tools', {
+          method: req.method,
+          headers: req.headers,
+          body: req,
+          duplex: 'half',
+        }),
+      );
+      if (reply.status !== 200) errors.push('tool ' + reply.status);
+      res.writeHead(reply.status, reply.headers);
+      res.end(reply.body);
+    },
+  );
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  servers.set('tools', server);
+  return 'https://127.0.0.1:' + server.address().port + '/api/tools';
 }
-
-const cliFixture = String.raw`
-const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
-const args=process.argv.slice(2);
-const config=JSON.parse(fs.readFileSync(args.find(a=>a.startsWith('--additional-mcp-config=@')).split('@')[1]));
-const relay=config.mcpServers.aidlc;
-if(relay.env.COPILOT_GITHUB_TOKEN!==''||relay.tools.length!==3||!relay.tools.includes('ask_question')||JSON.stringify(config).includes(process.env.COPILOT_GITHUB_TOKEN)) process.exit(1);
-const home=process.env.COPILOT_HOME;
-const resume=args.find(a=>a.startsWith('--resume='))?.slice(9);
-const sessionId=resume||crypto.randomUUID();
-const dir=path.join(home,'session-state',sessionId),file=path.join(dir,'events.jsonl');
-const prompt=fs.readFileSync(0,'utf8');
-const append=(type,data)=>fs.appendFileSync(file,JSON.stringify({type,data})+'\n');
-if (!resume){
-  fs.mkdirSync(dir,{recursive:true});
-  append('session.start',{sessionId, context:{cwd:process.cwd()}});
-}else{
-  const events=fs.readFileSync(file,'utf8').trim().split('\n').map(e=>JSON.parse(e));
-  if(events[0].data.context.cwd!==process.cwd()||events[1].data.content!=='first')process.exit(2);
-  append('session.resume',{sessionId});
-}
-append('user.message',{content:resume?'second':'first'});
-fs.writeFileSync(path.join(home,'debug.log'),process.env.COPILOT_GITHUB_TOKEN);
-const digest=crypto.createHash('sha256').update(process.env.COPILOT_GITHUB_TOKEN).digest('hex');
-fs.writeFileSync('response',JSON.stringify({digest,sessionId,answered:prompt.includes('main'),model:args[args.indexOf('--model')+1]}));
-console.log(JSON.stringify({type:resume?'session.resume':'session.start',data:{sessionId}}));
-console.log(JSON.stringify({type:'session.usage_checkpoint',data:{accountingSnapshot:{modelMetrics:{'selected-model':{usage:{inputTokens:resume?35:20,outputTokens:4}}}}}}));
-console.log(JSON.stringify({type:'result',sessionId,exitCode:0}));
-`;
 
 it('redeems only in the isolated Copilot process and resumes the parked session with rotated user material', async () => {
   const root = await mkdtemp(join(tmpdir(), 'intent-command-'));
   try {
     const command = join(root, 'copilot');
-    await writeFile(command, '#!' + process.execPath + '\n' + cliFixture, { mode: 0o700 });
-    const f = await setup(command);
+    const cli = new URL('../../../agentcore/test/intent-copilot-cli.mjs', import.meta.url);
+    await writeFile(
+      command,
+      '#!' + process.execPath + '\nimport(' + JSON.stringify(cli.href) + ');',
+      { mode: 0o700 },
+    );
+    const f = await setup(command, root);
     await f.start();
     const collect = async () => {
       expect(await f.tick()).toBe('pending');
@@ -525,8 +521,17 @@ it('redeems only in the isolated Copilot process and resumes the parked session 
     await collect();
     expect(f.errors).toEqual([]);
     expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+    const artifact = await platform.knowledge.getArtifactContent(f.scope, { artifactId: 'draft' });
+    expect(artifact).toMatchObject({
+      content: '# Plan',
+      provenance: { stageInstanceId: f.call().stage.stageInstanceId, executionId: f.executionId },
+    });
+    expect(await f.execution.getOutputs(f.executionId)).toContainEqual(
+      expect.objectContaining({ content: 'Resuming on main' }),
+    );
     const [first, next] = f.observations;
-    expect(first.before).toBeNull();
+    expect(first.before).toBe(false);
+    expect(next.before).toBe(true);
     expect(next).toMatchObject({
       sessionId: first.sessionId,
       model: 'selected-model',

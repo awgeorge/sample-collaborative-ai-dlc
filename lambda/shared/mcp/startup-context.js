@@ -57,7 +57,7 @@ const policyFromEnv = (env) => {
   }
 };
 
-export const contextFromEnv = (env) => {
+export const contextFromEnv = (env, { remoteStore = false } = {}) => {
   const role = env.V2_MCP_ROLE;
   assertMcpRole(role);
   const mode = env.V2_MCP_MODE || 'stage';
@@ -112,7 +112,7 @@ export const contextFromEnv = (env) => {
       throw new Error('Conflict MCP requires reviewer role');
     }
   }
-  if (mode !== 'discussion' && (!scope.executionId || !env.V2_PROCESS_TABLE)) {
+  if (mode !== 'discussion' && (!scope.executionId || (!remoteStore && !env.V2_PROCESS_TABLE))) {
     throw new Error('MCP requires executionId and process table');
   }
   return { scope, role, mode };

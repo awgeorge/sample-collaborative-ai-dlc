@@ -1,7 +1,4 @@
 import { checkContent } from '../../shared/platform/intent-checkpoint.js';
-// The gateway independently intersects this set with the stage's allowed
-// operations. No direct repository, shell, URL or built-in GitHub tools.
-export const governedTools = Object.freeze(['ask_question', 'create_artifact', 'send_output']);
 export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const invalid = () => new Error('Copilot did not return a valid governed turn');

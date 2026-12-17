@@ -48,7 +48,7 @@ export async function captureIntentCopilot(db, meta, now, revision) {
 // The job record is the single-use receipt. Never store a grant or token.
 export function createIntentCopilotAuthorization({ pool, binding, oauthClientId, now = Date.now }) {
   requireIdentifier(oauthClientId, 'oauthClientId');
-  function check({ scope, claim }, revision) {
+  function check({ scope, claim }, { revision, leaseUntil, session } = {}) {
     return transaction(pool, async (db) => {
       const { executionId, stageCallbackId, orchestratorRunId } = scope;
       const meta = (
@@ -97,17 +97,34 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         row.stageId !== stage.stageId ||
         row.unitSlug != null ||
         job?.state !== 'sent' ||
-        job.redeemedAt ||
         job.reservation ||
         job.profile !== run.workerProfile ||
         job.callback !== stageCallbackId ||
         job.grantId !== scope.grantId ||
         job.stageId !== stage.stageId ||
         !isDeepStrictEqual(job.scope, run.scope) ||
-        job.claimHash !== createHash('sha256').update(claim).digest('hex') ||
         Math.floor(Date.parse(job.issuedAt) / 1000) !== scope.issuedAt
       )
         throw denied();
+      if (session) {
+        // A tool must belong to the already redeemed, still active CLI turn.
+        if (
+          !job.redeemedAt ||
+          !(job.leaseUntil > now()) ||
+          row.state !== 'RUNNING' ||
+          row.cli !== 'copilot' ||
+          session.stageInstanceId !== stage.stageInstanceId ||
+          session.stageAttempt !== row.attempt ||
+          session.model !== run.copilot.model ||
+          (stage.policy && session.validationRound !== run.round)
+        )
+          throw denied();
+      } else if (
+        job.redeemedAt ||
+        job.claimHash !== createHash('sha256').update(claim).digest('hex')
+      ) {
+        throw denied();
+      }
       const current = await captureIntentCopilot(db, meta, now(), revision);
       const expiresAt = Math.min(scope.expiresAt * 1000, Date.parse(job.deadline));
       if (
@@ -118,9 +135,11 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
       )
         throw denied();
       if (revision !== undefined) {
+        if (!Number.isSafeInteger(leaseUntil) || leaseUntil > expiresAt || leaseUntil <= now())
+          throw denied();
         await db.query(
           "UPDATE process_records SET data=(data-'claimHash') || $3::jsonb WHERE execution_id=$1 AND record_key=$2",
-          [executionId, sk, { redeemedAt: new Date(now()).toISOString() }],
+          [executionId, sk, { redeemedAt: new Date(now()).toISOString(), leaseUntil }],
         );
       }
       return { userId: meta.startedBy, binding: current.binding, expiresAt };
@@ -128,6 +147,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
   }
   return {
     authorizeInvocation: (request) => check(request),
-    consumeInvocation: (request, revision) => check(request, revision),
+    consumeInvocation: (request, revision, leaseUntil) => check(request, { revision, leaseUntil }),
+    authorizeTool: (scope, session) => check({ scope }, { session }),
   };
 }

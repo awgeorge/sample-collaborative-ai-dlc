@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { createCopilotOutputSink, UUID, governedTools } from './copilot-output.js';
+import { governedTools } from '../../shared/platform/intent-session.js';
+import { createCopilotOutputSink, UUID } from './copilot-output.js';
 import { runChild } from './spawn.js';
 import { isPinnedCopilotModel } from '../../shared/platform/quorum-model.js';
 
