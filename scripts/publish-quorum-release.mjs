@@ -5,7 +5,10 @@ import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-confi
 import { federatedCredential, management, releaseGroup } from './azure-release-identity.mjs';
 import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
 import { verifyQuorumRelease } from './package-quorum-release.mjs';
+import { journalTarget, planApplicationRelease } from './quorum-release-journal.mjs';
 
+export const publicationStages = ['worker', 'applications', 'recover', 'rollback'];
+export const historicalStage = (stage) => stage === 'recover' || stage === 'rollback';
 const repository = 'quorum-worker';
 
 export function registryTarget(binding) {
@@ -107,10 +110,11 @@ export async function publishQuorumRelease({
   getAssertion,
   fetcher = fetch,
   registryTransport,
+  journalTransport,
   wait,
   log = console.log,
 }) {
-  if (!['worker', 'applications'].includes(stage)) throw new Error('Unknown Quorum release stage');
+  if (!publicationStages.includes(stage)) throw new Error('Unknown Quorum release stage');
   const publish = stage === 'worker';
   const { id, hostname } = registryTarget(binding);
   const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
@@ -121,6 +125,9 @@ export async function publishQuorumRelease({
   } else {
     deploymentSites(binding);
     pool = poolTarget(binding, release.worker_digest);
+    journalTarget(binding);
+    if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
+      throw new Error('Expected an approved release source');
   }
   const request = {
     credential: credential ?? federatedCredential(binding, env, getAssertion),
@@ -145,9 +152,26 @@ export async function publishQuorumRelease({
     },
   );
   await ensureImage(client, image, publish, request.signal);
+  let receipt;
   if (!publish) {
     await checkPool(binding, pool, reference, request);
-    await deployAzureFunctions({
+    const plan = await planApplicationRelease({
+      binding,
+      credential: request.credential,
+      journalTransport,
+      stage,
+      from: env.QUORUM_RELEASE_FROM,
+      target: {
+        sha256: approvedHash,
+        revision,
+        worker_digest: release.worker_digest,
+        pool_origin: binding.pool_origin,
+      },
+    });
+    const operations = await deployAzureFunctions({
+      resume: plan.resume,
+      supersede: plan.supersede,
+      checkpoint: plan.checkpoint,
       binding,
       directory,
       digests: release.functions,
@@ -157,8 +181,10 @@ export async function publishQuorumRelease({
       log,
     });
     await checkPool(binding, pool, reference, { ...request, signal: AbortSignal.timeout(30000) });
+    receipt = await plan.complete(operations);
   }
   return {
+    ...receipt,
     stage,
     revision,
     sha256: approvedHash,
@@ -169,12 +195,14 @@ export async function publishQuorumRelease({
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [stage, directory, ...extra] = process.argv.slice(2);
-  if (!['worker', 'applications'].includes(stage) || !directory || extra.length)
+  if (!publicationStages.includes(stage) || !directory || extra.length)
     throw new Error(
-      'Usage: publish-quorum-release.mjs <worker|applications> <candidate-directory>',
+      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback> <candidate-directory>',
     );
   try {
-    const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const revision = historicalStage(stage)
+      ? process.env.QUORUM_CANDIDATE_REVISION
+      : execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const receipt = await publishQuorumRelease({
       stage,
       directory,

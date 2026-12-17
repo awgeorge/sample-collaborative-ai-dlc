@@ -12,7 +12,7 @@ export function temporaryRelease(t) {
   return path.join(temp, 'candidate');
 }
 
-export function fixtureImage(directory, { platform, user, external } = {}) {
+export function fixtureImage(directory, { platform, user, external, source = revision } = {}) {
   const worker = path.join(directory, 'worker');
   const blobs = path.join(worker, 'blobs/sha256');
   mkdirSync(blobs, { recursive: true });
@@ -32,7 +32,7 @@ export function fixtureImage(directory, { platform, user, external } = {}) {
     config: {
       User: user ?? 'node',
       Entrypoint: ['node', '/opt/quorum/index.js'],
-      Labels: { 'org.opencontainers.image.revision': revision },
+      Labels: { 'org.opencontainers.image.revision': source },
     },
   });
   const layer = blob('layer.v1.tar+gzip', 'fixture');

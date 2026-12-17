@@ -67,6 +67,7 @@ export function validateOperations(operations, complete = false) {
     !operations.every(
       (entry, i) =>
         entry?.target === functionTargets[i] &&
+        Object.keys(entry).length === 2 &&
         ((typeof entry.operation === 'string' && uuid.test(entry.operation)) ||
           (!complete && i === operations.length - 1 && entry.operation === null)),
     )

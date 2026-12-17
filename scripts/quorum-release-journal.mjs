@@ -1,0 +1,177 @@
+import { BlockBlobClient } from '@azure/storage-blob';
+import { buffer } from 'node:stream/consumers';
+import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
+import { releaseGroup } from './azure-release-identity.mjs';
+import { validateOperations } from './deploy-azure-functions.mjs';
+
+const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+export function journalTarget(binding) {
+  releaseGroup(binding);
+  const url =
+    'https://' + binding.prefix + 'objects.blob.core.windows.net/quorum-releases/applications.json';
+  if (binding.journal_url !== url) throw new Error('Unexpected Quorum journal binding');
+  return url;
+}
+
+function validateRecord(record, complete) {
+  if (
+    !isHash(record?.sha256) ||
+    Object.keys(record).length !== 7 ||
+    typeof record.revision !== 'string' ||
+    typeof record.worker_digest !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(record.revision) ||
+    !/^sha256:[a-f0-9]{64}$/.test(record.worker_digest) ||
+    !isQuorumPoolOrigin(record.pool_origin) ||
+    typeof record.rollback !== 'boolean' ||
+    (record.from === 'initial' ? record.rollback : !isHash(record.from)) ||
+    record.from === record.sha256 ||
+    !record.operations?.length
+  )
+    throw new Error('Invalid Quorum release record');
+  validateOperations(record.operations, complete);
+}
+
+function validateState(state, scope) {
+  if (
+    state?.version !== 1 ||
+    state.scope !== scope ||
+    Object.keys(state).length !== 5 ||
+    (!state.current && !state.pending)
+  )
+    throw new Error('Invalid Quorum release journal');
+  const { current, previous, pending } = state;
+  if (current !== null) validateRecord(current, true);
+  if (previous !== null) {
+    validateRecord(previous, true);
+    if (!current || previous.sha256 === current.sha256)
+      throw new Error('Invalid Quorum release history');
+  }
+  if (pending !== null) {
+    validateRecord(pending, false);
+    if (
+      pending.rollback
+        ? !current ||
+          !(
+            matches(current, pending) ||
+            (matches(previous, pending) && pending.from === current.sha256)
+          )
+        : pending.from !== (current?.sha256 ?? 'initial')
+    )
+      throw new Error('Inconsistent pending Quorum release');
+  }
+}
+
+function matches(record, target) {
+  return (
+    record?.sha256 === target.sha256 &&
+    record.revision === target.revision &&
+    record.worker_digest === target.worker_digest &&
+    record.pool_origin === target.pool_origin
+  );
+}
+
+// This blob is the serialization point even across runners. A write that
+// loses its response or races another runner must halt before another POST.
+async function openJournal(binding, credential, httpClient) {
+  const scope = (binding.tenant_id + releaseGroup(binding)).toLowerCase();
+  const blob = new BlockBlobClient(journalTarget(binding), credential, {
+    httpClient,
+    retryOptions: { maxTries: 1, tryTimeoutInMs: 15000 },
+    redirectOptions: { allowCrossOriginRedirects: false },
+  });
+  let response;
+  try {
+    response = await blob.download(0, undefined, { abortSignal: AbortSignal.timeout(30000) });
+  } catch (error) {
+    if (error.statusCode !== 404 || error.code !== 'BlobNotFound') throw error;
+  }
+  let etag = response?.etag;
+  let state = { version: 1, scope, current: null, previous: null, pending: null };
+  if (response) {
+    if (!etag || etag === '*' || !(response.contentLength > 0 && response.contentLength <= 16384))
+      throw new Error('Invalid Quorum journal metadata');
+    const bytes = await buffer(response.readableStreamBody);
+    if (bytes.length !== response.contentLength) throw new Error('Incomplete Quorum journal');
+    state = JSON.parse(bytes);
+    validateState(state, scope);
+  }
+  async function save(next) {
+    validateState(next, scope);
+    const result = await blob.uploadData(Buffer.from(JSON.stringify(next)), {
+      abortSignal: AbortSignal.timeout(30000),
+      conditions: etag ? { ifMatch: etag } : { ifNoneMatch: '*' },
+      blobHTTPHeaders: { blobContentType: 'application/json' },
+    });
+    if (!result.etag || result.etag === '*') throw new Error('Missing Quorum journal version');
+    etag = result.etag;
+  }
+  return { state, save };
+}
+
+export async function planApplicationRelease({
+  binding,
+  credential,
+  journalTransport,
+  stage,
+  target,
+  from,
+}) {
+  const { state, save } = await openJournal(binding, credential, journalTransport);
+  const { current, previous, pending } = state;
+  const replay =
+    !pending &&
+    matches(current, target) &&
+    current.from === from &&
+    (stage === 'recover' || current.rollback === (stage === 'rollback'));
+  if (replay) {
+    // The final receipt may have been committed just before the runner died.
+    return {
+      resume: current.operations,
+      checkpoint: async () => {
+        throw new Error('Completed release no longer verifies');
+      },
+      complete: async () => current,
+    };
+  }
+
+  let resume, supersede;
+  let rollback = stage === 'rollback';
+  if (stage === 'recover') {
+    if (!matches(pending, target) || pending.from !== from)
+      throw new Error('Recovery requires the exact pending release and source');
+    resume = pending.operations;
+    rollback = pending.rollback;
+  } else if (rollback) {
+    // A partial update never displaced the last fully verified release.
+    const destination = pending ? current : previous;
+    if (pending?.rollback || (pending ?? current)?.sha256 !== from || !matches(destination, target))
+      throw new Error('Rollback requires the approved source and last verified release');
+    supersede = pending?.operations;
+  } else if (
+    stage !== 'applications' ||
+    pending ||
+    from !== (current?.sha256 ?? 'initial') ||
+    current?.sha256 === target.sha256 ||
+    previous?.sha256 === target.sha256
+  ) {
+    throw new Error('Expected a new Quorum release from the verified baseline');
+  }
+
+  const attempt = { ...target, from, rollback };
+  return {
+    resume,
+    supersede,
+    checkpoint: (operations) => save({ ...state, pending: { ...attempt, operations } }),
+    async complete(operations) {
+      const receipt = { ...attempt, operations };
+      await save({
+        ...state,
+        current: receipt,
+        previous: matches(current, target) ? previous : current,
+        pending: null,
+      });
+      return receipt;
+    },
+  };
+}

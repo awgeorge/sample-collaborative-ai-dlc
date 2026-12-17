@@ -9,7 +9,7 @@ export const group = '/subscriptions/' + subscription + '/resourceGroups/aidlcte
 export const operation = '44444444-4444-4444-4444-444444444444';
 export const targets = ['azure-quorum', 'azure-broker', 'azure-api'];
 
-export async function fixture(t, { changeSite, upload, status } = {}) {
+export async function fixture(t, { changeSite, upload, status, packageSuffix = '' } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'quorum-release-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const binding = {
@@ -53,8 +53,9 @@ export async function fixture(t, { changeSite, upload, status } = {}) {
     };
     apps.set(id, app);
     await mkdir(path.join(directory, target));
-    await writeFile(path.join(directory, target, 'released-package.zip'), target);
-    digests[target] = createHash('sha256').update(target).digest('hex');
+    const contents = target + packageSuffix;
+    await writeFile(path.join(directory, target, 'released-package.zip'), contents);
+    digests[target] = createHash('sha256').update(contents).digest('hex');
   }
   const sent = [];
   const checked = new Set();
@@ -84,7 +85,8 @@ export async function fixture(t, { changeSite, upload, status } = {}) {
       if (request.method === 'POST') {
         assert.equal(checked.size, 3);
         assert.equal(request.headers['Content-Type'], 'application/zip');
-        const target = request.body.toString();
+        const target = targets.find((name) => request.body.toString() === name + packageSuffix);
+        assert.ok(target, 'expected the approved package contents for this revision');
         assert.equal(
           hostname,
           target.replace('azure-', 'aidlctest-') + '.scm.region.azurewebsites.net',

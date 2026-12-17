@@ -13,11 +13,13 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 
 import { deploymentSites } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
+import { journalTarget } from './quorum-release-journal.mjs';
 
 function verifyQuorumPlan(plan) {
   const binding = plan.output_changes.quorum_deployment.after;
   const publisher = plan.output_changes.quorum_worker_publication.after;
   assert.deepEqual(registryTarget(publisher), registryTarget(binding));
+  journalTarget(binding);
   const sites = deploymentSites(binding);
   for (const { id, identity } of sites) {
     const site = plan.resource_changes.find(

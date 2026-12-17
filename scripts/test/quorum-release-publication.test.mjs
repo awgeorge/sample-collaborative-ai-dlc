@@ -4,21 +4,77 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
-import { fixture, group, targets } from './helpers/azure-functions-deployment.mjs';
+import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
 
 const login = 'aidlctestimages.azurecr.io';
 const registry = group + '/providers/Microsoft.ContainerRegistry/registries/aidlctestimages';
 
+const journalUrl =
+  'https://aidlctestobjects.blob.core.windows.net/quorum-releases/applications.json';
+
+// Use the SDK's HTTP boundary so the tests also check identity and conditional
+// headers, error decoding and the ETags returned by downloads and uploads.
+function releaseStorage() {
+  return {
+    version: 0,
+    writes: [],
+    async sendRequest(request) {
+      assert.equal(request.url.split('?')[0], journalUrl);
+      assert.equal(request.headers.get('authorization'), 'Bearer fixture');
+      const response = (status, headers, body = {}) => ({
+        request,
+        status,
+        headers: { toJson: () => headers },
+        ...body,
+      });
+      const reject = (status, code) =>
+        response(
+          status,
+          {
+            'x-ms-error-code': code,
+            'content-type': 'application/xml',
+          },
+          { bodyAsText: '<Error><Code>' + code + '</Code></Error>' },
+        );
+      if (this.error) return reject(...this.error);
+      const etag = '"' + this.version + '"';
+      if (request.method === 'GET') {
+        if (!this.state) return reject(404, 'BlobNotFound');
+        const bytes = Buffer.from(JSON.stringify(this.state));
+        return response(
+          200,
+          {
+            etag,
+            'content-length': String(bytes.length),
+          },
+          { readableStreamBody: Readable.from(bytes) },
+        );
+      }
+      assert.equal(request.method, 'PUT');
+      const match = request.headers.get('if-match');
+      const create = request.headers.get('if-none-match');
+      if (this.version ? match !== etag : create !== '*') return reject(412, 'ConditionNotMet');
+      this.state = JSON.parse(Buffer.from(request.body));
+      this.writes.push(this.state);
+      this.version++;
+      return response(201, { etag: '"' + this.version + '"' });
+    },
+  };
+}
+
 // Exercise the real Azure content client against an in-memory registry.
-async function releaseFixture(t) {
-  const { options, sent, calls } = await fixture(t);
+async function releaseFixture(
+  t,
+  { journal = releaseStorage(), source = revision, ...behavior } = {},
+) {
+  const { options, sent, calls } = await fixture(t, { ...behavior, packageSuffix: source });
   const { directory, digests, binding } = options;
-  const { manifest } = fixtureImage(directory);
+  const { manifest } = fixtureImage(directory, { source });
   const bytes = readFileSync(path.join(directory, 'worker/blobs/sha256', manifest.digest.slice(7)));
   const content = JSON.stringify({
     version: 1,
-    revision,
+    revision: source,
     worker_digest: manifest.digest,
     functions: digests,
   });
@@ -99,7 +155,7 @@ async function releaseFixture(t) {
   Object.assign(publisher, { registry_id: registry, login_server: login });
   const common = {
     ...options,
-    revision,
+    revision: source,
     approvedHash: hash(content),
     registryTransport,
     fetcher: async (url, request) => {
@@ -120,9 +176,23 @@ async function releaseFixture(t) {
   const apps = {
     ...common,
     stage: 'applications',
-    binding: { ...publisher, sites, pool_origin: poolOrigin, worker_digest: manifest.digest },
+    binding: {
+      ...publisher,
+      sites,
+      pool_origin: poolOrigin,
+      worker_digest: manifest.digest,
+      journal_url: journalUrl,
+    },
+    env: { QUORUM_RELEASE_FROM: 'initial' },
+    journalTransport: journal,
+    credential: {
+      getToken: async (scope) =>
+        scope[0] === 'https://storage.azure.com/.default'
+          ? { token: 'fixture', expiresOnTimestamp: Date.now() + 3600000 }
+          : options.credential.getToken(scope),
+    },
   };
-  return { worker, apps, remote, properties, pool, sent, calls, image, bytes };
+  return { worker, apps, remote, properties, pool, sent, calls, image, bytes, journal };
 }
 
 test('uploads blobs and the exact manifest once, reads back by digest and deploys only after pool verification', async (t) => {
@@ -199,4 +269,238 @@ test('a different deployed image blocks every Functions upload', async (t) => {
   await assert.rejects(publishQuorumRelease(apps), /Live session pool/);
   assert.deepEqual(remote.writes, []);
   assert.deepEqual(sent, []);
+});
+
+async function candidate(t, { baseline, ...options } = {}) {
+  const release = await releaseFixture(t, {
+    journal: baseline?.journal,
+    source: baseline ? 'b'.repeat(40) : revision,
+    ...options,
+  });
+  release.remote.bytes = release.bytes;
+  if (baseline) release.apps.env.QUORUM_RELEASE_FROM = baseline.apps.approvedHash;
+  return release;
+}
+
+function rollback(source, destination) {
+  return {
+    ...destination.apps,
+    stage: 'rollback',
+    env: { QUORUM_RELEASE_FROM: source.apps.approvedHash },
+  };
+}
+
+test('an interrupted poll resumes exact operations without re-uploading and a lost final receipt is idempotent', async (t) => {
+  let interrupted = true;
+  const { apps, journal, remote, sent } = await candidate(t, {
+    status(target) {
+      if (target === 'azure-broker' && interrupted) throw new Error('interrupted');
+    },
+  });
+  await assert.rejects(publishQuorumRelease(apps), /interrupted/);
+  assert.equal(journal.state.current, null);
+  assert.deepEqual(
+    journal.state.pending.operations,
+    targets.slice(0, 2).map((target) => ({ target, operation })),
+  );
+  await assert.rejects(publishQuorumRelease(apps), /baseline/);
+  const recover = { ...apps, stage: 'recover' };
+  const other = await candidate(t, { journal, source: 'c'.repeat(40) });
+  await assert.rejects(publishQuorumRelease({ ...other.apps, stage: 'recover' }), /exact pending/);
+  assert.deepEqual(other.sent, []);
+  interrupted = false;
+  const result = await publishQuorumRelease(recover);
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.state.current.sha256, apps.approvedHash);
+  assert.equal(journal.state.pending, null);
+  assert.equal(result.operations.length, 3);
+  assert.deepEqual(await publishQuorumRelease(recover), result);
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.writes.length, 7);
+  assert.deepEqual(remote.writes, []);
+  assert.doesNotMatch(
+    JSON.stringify(journal.state),
+    /Bearer|authorization|released-package|token/i,
+  );
+});
+
+test('a changed pool after all uploads leaves recovery pending until the pinned route verifies again', async (t) => {
+  let drift = true;
+  const { apps, journal, sent, pool, image } = await candidate(t, {
+    status(target) {
+      if (drift && target === 'azure-api')
+        pool.customContainerTemplate.containers[0].image = 'other';
+    },
+  });
+  await assert.rejects(publishQuorumRelease(apps), /Live session pool/);
+  assert.equal(journal.state.current, null);
+  assert.equal(journal.state.pending.operations.length, 3);
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /Live session pool/);
+  assert.equal(journal.state.current, null);
+  drift = false;
+  pool.customContainerTemplate.containers[0].image = image;
+  await publishQuorumRelease({ ...apps, stage: 'recover' });
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.state.current.sha256, apps.approvedHash);
+});
+
+test('rollback of a completed release requires the exact predecessor, source, route and previously published worker', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, { baseline: first });
+  const { journal, apps, sent, remote } = first;
+  await publishQuorumRelease(second.apps);
+  assert.equal(journal.state.previous.sha256, apps.approvedHash);
+  assert.equal(journal.state.current.sha256, second.apps.approvedHash);
+  const restore = rollback(second, first);
+  const other = await candidate(t, { journal, source: 'c'.repeat(40) });
+  await assert.rejects(publishQuorumRelease(rollback(second, other)), /Rollback requires/);
+  await assert.rejects(publishQuorumRelease(rollback(other, first)), /Rollback requires/);
+  await assert.rejects(publishQuorumRelease({ ...restore, stage: 'applications' }), /baseline/);
+  const origin = apps.binding.pool_origin;
+  apps.binding.pool_origin = origin.replace('fixture.', 'other.');
+  first.pool.poolManagementEndpoint = apps.binding.pool_origin;
+  await assert.rejects(publishQuorumRelease(restore), /Rollback requires/);
+  apps.binding.pool_origin = origin;
+  first.pool.poolManagementEndpoint = origin;
+  remote.bytes = undefined;
+  await assert.rejects(publishQuorumRelease(restore), { statusCode: 404 });
+  assert.deepEqual(sent, targets);
+  assert.deepEqual(other.sent, []);
+  remote.bytes = first.bytes;
+  const receipt = await publishQuorumRelease(restore);
+  assert.equal(receipt.rollback, true);
+  assert.equal(receipt.revision, revision);
+  assert.equal(receipt.from, second.apps.approvedHash);
+  assert.equal(journal.state.current.sha256, apps.approvedHash);
+  assert.equal(journal.state.previous.sha256, second.apps.approvedHash);
+  assert.deepEqual(await publishQuorumRelease(restore), receipt);
+  assert.deepEqual(sent, [...targets, ...targets]);
+  assert.deepEqual(second.sent, targets);
+  assert.deepEqual(remote.writes, []);
+});
+
+test('a partial update rolls back to the last complete release and the rollback itself can resume', async (t) => {
+  let interruptRestore = false;
+  const first = await candidate(t, {
+    status(target) {
+      if (interruptRestore && target === 'azure-api') throw new Error('rollback interrupted');
+    },
+  });
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, {
+    baseline: first,
+    status: () =>
+      Response.json({ properties: { deploymentId: operation, status: 'RuntimeFailed' } }),
+  });
+  await assert.rejects(publishQuorumRelease(second.apps), /review/);
+  const { journal } = first;
+  assert.equal(journal.state.current.sha256, first.apps.approvedHash);
+  assert.equal(journal.state.pending.sha256, second.apps.approvedHash);
+  const restore = rollback(second, first);
+  interruptRestore = true;
+  await assert.rejects(publishQuorumRelease(restore), /rollback interrupted/);
+  assert.equal(journal.state.pending.rollback, true);
+  assert.equal(journal.state.pending.from, second.apps.approvedHash);
+  await assert.rejects(publishQuorumRelease(restore), /Rollback requires/);
+  await assert.rejects(publishQuorumRelease({ ...first.apps, stage: 'recover' }), /exact pending/);
+  interruptRestore = false;
+  const result = await publishQuorumRelease({ ...restore, stage: 'recover' });
+  assert.equal(result.rollback, true);
+  assert.equal(journal.state.pending, null);
+  assert.equal(journal.state.previous, null);
+  assert.equal(journal.state.current.sha256, first.apps.approvedHash);
+  assert.deepEqual(first.sent, [...targets, ...targets]);
+  assert.deepEqual(second.sent, ['azure-quorum']);
+});
+
+test('a lost upload response blocks fresh releases, recovery and rollback even on another runner', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, {
+    baseline: first,
+    upload() {
+      throw new Error('lost');
+    },
+  });
+  await assert.rejects(publishQuorumRelease(second.apps), /lost/);
+  await assert.rejects(publishQuorumRelease({ ...second.apps, stage: 'recover' }), /Unresolved/);
+  await assert.rejects(publishQuorumRelease(rollback(second, first)), /Unresolved/);
+  await assert.rejects(publishQuorumRelease(first.apps), /baseline/);
+  assert.deepEqual(first.sent, targets);
+  assert.deepEqual(second.sent, ['azure-quorum']);
+});
+
+test('a conditional write arbitrates simultaneous publishers and stale recovery attempts', async (t) => {
+  const { journal, apps, sent } = await candidate(t);
+  const send = journal.sendRequest.bind(journal);
+  const bothRead = Promise.withResolvers();
+  let readers = 0;
+  journal.sendRequest = async (request) => {
+    const response = await send(request);
+    if (request.method === 'GET') {
+      if (++readers === 2) bothRead.resolve();
+      await bothRead.promise;
+    }
+    return response;
+  };
+  const outcomes = await Promise.allSettled([
+    publishQuorumRelease(apps),
+    publishQuorumRelease(apps),
+  ]);
+  assert.equal(outcomes.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(outcomes.find((result) => result.status === 'rejected').reason.statusCode, 412);
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.writes.length, 7);
+
+  const next = await candidate(t, { journal, source: 'c'.repeat(40) });
+  next.apps.env.QUORUM_RELEASE_FROM = apps.approvedHash;
+  journal.sendRequest = async (request) => {
+    if (request.method === 'PUT') journal.version++;
+    return send(request);
+  };
+  await assert.rejects(publishQuorumRelease(next.apps), { statusCode: 412 });
+  assert.deepEqual(next.sent, []);
+  assert.equal(journal.state.current.sha256, apps.approvedHash);
+});
+
+test('missing, inaccessible or corrupt history cannot silently reset the release baseline', async (t) => {
+  const { apps, sent, calls, journal } = await candidate(t);
+  const wrong = { ...apps.binding, journal_url: journalUrl + '?sig=bad' };
+  await assert.rejects(publishQuorumRelease({ ...apps, binding: wrong }), /journal binding/);
+  await assert.rejects(publishQuorumRelease({ ...apps, env: {} }), /release source/);
+  assert.deepEqual(calls, []);
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /exact pending/);
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'rollback' }), /Rollback requires/);
+  await assert.rejects(
+    publishQuorumRelease({
+      ...apps,
+      env: { QUORUM_RELEASE_FROM: 'f'.repeat(64) },
+    }),
+    /baseline/,
+  );
+  for (const error of [
+    [403, 'AuthorizationFailure'],
+    [404, 'ContainerNotFound'],
+  ]) {
+    journal.error = error;
+    await assert.rejects(publishQuorumRelease(apps), { statusCode: error[0] });
+  }
+  assert.deepEqual(sent, []);
+  assert.deepEqual(journal.writes, []);
+  journal.error = undefined;
+  await publishQuorumRelease(apps);
+  const original = journal.state;
+  for (const change of [
+    { version: 2 },
+    { scope: 'other' },
+    { current: null },
+    { current: { ...original.current, operations: original.current.operations.slice(1) } },
+    { previous: original.current },
+  ]) {
+    journal.state = { ...original, ...change };
+    await assert.rejects(publishQuorumRelease(apps), /Invalid/);
+  }
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.writes.length, 7);
 });
