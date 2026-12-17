@@ -1250,7 +1250,8 @@ session termination, the Linux image and per-user entitlement.
 
 The optional Terraform in `infra/azure/quorum*.tf` describes a private
 qualification environment. The inputs `quorum`, `quorum_host`,
-`quorum_applications` and `quorum_worker_publisher` default to null.
+`quorum_applications`, `quorum_worker_publisher` and `quorum_drain_verifier`
+default to null.
 The base foundation creates no Quorum resources. All configured
 Function Apps stay stopped. The controller
 and model have `AZURE_QUORUM_ENABLED=false`. Egress defaults to disabled.
@@ -1420,8 +1421,8 @@ workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
 to match the dispatch commit on the default branch. Only `recover`,
-`rollback` and `restore` accept an earlier preparation from that branch. The runner
-always executes the release tooling from the dispatch commit.
+`rollback`, `readiness` and `restore` accept an earlier preparation from that
+branch. The runner always executes release tooling from the dispatch commit.
 
 **Separate identities.** The optional Terraform input
 `quorum_worker_publisher` takes the federated application `client_id`
@@ -1541,8 +1542,8 @@ original hub and provider available for existing work.
 
 If the Actions artifact has expired, the standalone publisher can use an
 independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
-to its full 40-character source commit for `recover`, `rollback` or
-`restore`. Rebuilding with different bytes invalidates the approval.
+to its full 40-character source commit for `recover`, `rollback`, `readiness`
+or `restore`. Rebuilding with different bytes invalidates the approval.
 
 ### Quorum worker pool restoration
 
@@ -1556,15 +1557,44 @@ changed hub or network policy, and unjournaled releases need a separately
 reviewed infrastructure change. Restore cannot create or delete a pool,
 change roles or disable the foundation lock.
 
-**Approved inputs.** Keep `QUORUM_POOL_RESTORE_ENABLED` unset until live
-qualification is authorized. The workflow requires both that repository
-variable and `QUORUM_RELEASES_ENABLED` to equal `true`. Protect the separate
-`quorum-pool-restore` environment and authorize its OIDC subject for the
-application deployer. The runner needs private access to the existing
-[Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
-provider resources and application settings. Review the plan permissions,
-state access and app writes independently. Use the approved, ephemeral
-runner and never export a plan, state file or app settings to job logs.
+### Quorum drain verification and rollback readiness
+
+Use `readiness` to check whether a retained worker and its three ZIPs can
+be restored. Both `readiness` and `restore` run the same checks. Neither
+stage stops sites, finishes edits, cancels sessions or clears queues.
+Let work finish on the original route, then keep all three sites stopped
+and dispatch disabled. The separate ZIP-only `rollback` path still requires
+an independently drained and restored route.
+
+**Verifier bootstrap.** Before either dispatch, arrange a reviewed
+infrastructure update with the dedicated hub already initialized. These
+steps are independent of the release workflow.
+
+1. Configure `quorum_drain_verifier` with a dedicated federated application
+   `client_id` and service principal `object_id`. Terraform grants Storage
+   Table Data Reader on the hub's Instances table and Azure ContainerApps
+   Session Executor on each configured pool. The latter can operate
+   sessions. Restrict this identity to the protected runner. Verification
+   only [lists sessions](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#list-all-sessions-in-a-pool).
+2. In the dedicated `aidlc` database, have the schema owner install
+   `infra/azure/quorum-drain.sql` after migration 020. Map the verifier's
+   Entra principal to the `database_user` in the `quorum_drain` output.
+   Give it database connect, schema `public` usage and SELECT on
+   `public.aidlc_schema` and `public.quorum_drain_status` only. The view
+   exposes three counts. Keeping it outside the migration history preserves
+   the checksums and version count expected by retained ZIPs.
+3. Protect `quorum-pool-restore` with independent review and authorize its
+   OIDC subject for both the application deployer and verifier. Keep
+   `AZURE_CLIENT_ID` set to the deployer. The ephemeral runner needs private
+   access to PostgreSQL, Table Storage, both pools, the existing
+   [Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
+   provider resources and application settings. Keep state, plans, settings
+   and credentials out of logs and artifacts.
+
+**Approved inputs.** Keep both repository switches unset until authorized.
+`readiness` requires `QUORUM_RELEASES_ENABLED=true`. Only `restore` also
+requires `QUORUM_POOL_RESTORE_ENABLED=true`. The earlier operator
+acknowledgement `QUORUM_DRAINED_SHA256` is ignored.
 
 For an update from A to B, including a partial B with a recorded operation,
 drain B, keep the sites stopped and dispatch disabled, and select A's
@@ -1574,22 +1604,55 @@ with the existing Azure identity settings.
 | Variable                 | Approved value                                                                                                                   |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `QUORUM_RELEASE_FROM`    | B's release hash                                                                                                                 |
-| `QUORUM_DRAINED_SHA256`  | B's release hash after an operator confirms the drain. The workflow cannot observe running edits.                                |
+| `QUORUM_DRAIN_BINDING`   | Approved `quorum_drain` JSON for the same deployment                                                                             |
 | `QUORUM_APPROVED_SHA256` | A's release hash                                                                                                                 |
 | `QUORUM_RELEASE_BINDING` | Original source B's `quorum_deployment` JSON, including `pool_settings`                                                          |
 | `QUORUM_RESTORE_BACKEND` | JSON object containing only `storage_account_name`, `container_name` and `key` for this foundation's default Terraform workspace |
 | `QUORUM_RESTORE_TFVARS`  | Complete, nonsecret foundation variable JSON with both pools configured and their approved session limits                        |
 
-The runner verifies A's exact bytes, registry manifest and live pool,
-checks the app identities and reconciles prior OneDeploy operations.
-It stages the repository's Terraform modules and lockfile in a temporary
-directory and changes only the selected digest in the supplied variables.
-The [saved plan](https://developer.hashicorp.com/terraform/cli/commands/apply)
-must show the expected deployment binding and only the pool-origin change
-on the stopped model and API sites. Drift or unrelated writes halt the run.
-The journal reserves the rollback before apply. The runner verifies the
-resulting Terraform output and reads both live routes before uploading
-the ZIPs and again before finalizing the receipt.
+**Preview.** Dispatch `readiness`. The runner verifies the exact approved
+artifact and registry manifest, release history, live pools, stopped host
+identities, routes and prior OneDeploy IDs. An outstanding or ambiguous
+submission blocks readiness. The runner checks the API's actual Durable
+storage configuration and both hosts' database and hub settings against
+the verifier binding. It holds a PostgreSQL advisory lock on one connection
+through verification. Updated API hosts reject competing edit creation with
+`QUORUM_DRAINING` (503). Older packages lack this guard, so site isolation
+remains necessary.
+
+The following evidence must be clear before and after planning.
+
+- PostgreSQL has no nonterminal Quorum edits across the database, including
+  parked or overdue edits. Explicitly historical imports are excluded.
+  Undelivered request or decision signals and any dispatch rows block the
+  release, including leased signals and expired claims.
+- Every row in the [Durable Instances table](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-azure-storage-provider)
+  has status `Completed`, `Failed`, `Canceled` or `Terminated`. The scan
+  requests only `RuntimeStatus` and follows continuation keys for up to
+  100 pages. Keep the hub dedicated to Quorum.
+- Both source and destination session listings confirm zero sessions.
+  Unavailable, unauthorized or incomplete evidence blocks the run. The
+  checks report aggregate counts and occupancy flags without payloads or
+  session identifiers.
+
+The runner stages the repository's Terraform modules and lockfile in a
+temporary directory and changes only the selected digest in the supplied
+variables. The [saved plan](https://developer.hashicorp.com/terraform/cli/commands/apply)
+must preserve the verifier, show the expected deployment binding and
+change only the pool origin on the stopped model and API sites. Drift
+or unrelated writes halt the run. The preview checks the journal ETag
+again and returns `ready`, both hashes, the destination, `switchRequired`
+and drain evidence. It never applies the plan, reserves the journal or
+uploads packages. This is a point-in-time observation. The Instances table
+can lag the runtime, and the check does not inspect internal storage queues.
+
+**Restore.** A preview grants no authority to apply. Dispatch `restore`
+with the same protected inputs for fresh verification. The runner reserves
+the rollback just before applying the inspected plan, verifies the output
+and reads back both routes. It repeats the drain checks before each new
+ZIP submission and before the final receipt. Accepted operation IDs are
+checkpointed immediately. Loss of the verifier connection halts further
+verification. A failure after the switch can leave a pending restoration.
 
 **Retry the same `restore` dispatch** with the same source binding and
 approvals after interruption. A pending restoration with an empty operation
@@ -1598,12 +1661,13 @@ finish a partial switch or verify an already restored configuration.
 An ambiguous ZIP submission still requires operator reconciliation.
 After success, persist A's `quorum.active_worker_digest` in the authoritative
 deployment inputs and refresh the application environment's binding before
-the next release. Clear the drain approval. The workflow updates Terraform
-state and leaves the independent configuration store untouched.
+the next release. The workflow updates Terraform state and leaves the
+independent configuration store untouched.
 
 Local checks use fixture OCI files, the registry and Blob SDKs with
-in-memory transports, mocked ARM and SCM requests, Terraform mock plans
-and a simulated restore executor. Live state access, provider updates,
+in-memory transports, disposable PostgreSQL, mocked ARM, Table, session
+and SCM requests, Terraform mock plans and a simulated restore executor.
+Live state access, provider updates,
 image builds, scans, OIDC trust, private registry publication, pool image
 pulls and deployment behavior still need qualification.
 

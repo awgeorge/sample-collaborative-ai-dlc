@@ -101,8 +101,10 @@ revision. The published checkout contains migrations through
   with separate image publisher and application deployment identities.
   The application deployer checkpoints OneDeploy IDs in a private versioned
   blob. Manual recovery and rollback verify the approved source and target.
-  An opt-in restore stage can switch both stopped hosts to a retained pool
-  and resume the ZIP rollback after an interruption.
+  The protected readiness stage checks a retained pool rollback against
+  PostgreSQL, the task hub, both pools and a saved Terraform plan. Restore
+  repeats those checks and can resume after an interrupted switch or ZIP
+  deployment.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -218,8 +220,11 @@ covers the new `journal_url` binding, protected `QUORUM_RELEASE_FROM` value,
 retained candidates and interrupted submissions. The
 [pool restoration guide](docs/development/azure-platform.md#quorum-worker-pool-restoration)
 covers retained worker selection and the separate `quorum-pool-restore`
-environment. Restore requires an operator-confirmed drain and matching
-recorded settings. Pool creation, egress changes and cleanup remain independent.
+environment. The [drain and readiness guide](docs/development/azure-platform.md#quorum-drain-verification-and-rollback-readiness)
+covers the optional verifier identity, reporting view and protected
+`QUORUM_DRAIN_BINDING`. A manual hash acknowledgement no longer authorizes
+a pool restore. Preview leaves the release journal and deployment untouched.
+Pool creation, egress changes and cleanup remain independent.
 Keep `QUORUM_RELEASES_ENABLED` and `QUORUM_POOL_RESTORE_ENABLED` unset.
 The manual workflow has no deployment authority in this code-only scope.
 
@@ -243,6 +248,15 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum drain verification through `019ff5b2` passed 166 focused runtime
+tests, 152 release and packaging tests and 20 Terraform mock plans on
+2026-12-17. Disposable PostgreSQL verified admission exclusion, lock
+loss, aggregate-only access and denied reads. Release fixtures covered
+busy work during planning, stale journal versions and retry after a switch.
+The four Azure builds, Actionlint, formatting and secret checks passed.
+Lint and dependency checks reported 93 and 37 warnings with zero errors.
+No live infrastructure, identity, database or workflow changes were made.
 
 Quorum pool restoration through `8837a5a7` passed 144 focused release and
 packaging tests and 19 Terraform mock plans on 2026-12-17. The local
