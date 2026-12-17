@@ -113,18 +113,22 @@ export async function deployAzureFunctions({
   verifyDrain,
   verifier,
   preview = false,
+  reconcile = false,
 }) {
   const sites = deploymentSites(binding);
-  validateOperations(resume);
+  validateOperations(resume, completed);
   validateOperations(supersede);
   if (
-    (restorePool || verifyDrain || verifier || preview) &&
+    (restorePool || verifyDrain || verifier || preview || reconcile) &&
     (!verifier || typeof verifyDrain !== 'function')
   )
     throw new Error('Expected a Quorum drain verifier');
-  if (resume.length && supersede.length) throw new Error('Conflicting deployment attempts');
-  const prior = supersede.length ? supersede : resume;
-  if (prior.at(-1)?.operation === null) throw new Error('Unresolved OneDeploy submission');
+  if (reconcile) {
+    if (!resume.length || !supersede.length || restorePool || preview)
+      throw new Error('Expected two deployment histories for ZIP reconciliation');
+  } else if (resume.length && supersede.length) throw new Error('Conflicting deployment attempts');
+  if (resume.at(-1)?.operation === null || supersede.at(-1)?.operation === null)
+    throw new Error('Unresolved OneDeploy submission');
   // Verify the entire approved set before authentication, and upload the
   // same bytes even if another process replaces the files during deployment.
   for (const site of sites) {
@@ -165,7 +169,8 @@ export async function deployAzureFunctions({
       if (properties.status === 'RuntimeSuccessful') return true;
       if (['BuildFailed', 'BuildAborted', 'RuntimeFailed'].includes(properties.status))
         return false;
-      if (preview) throw new Error('Outstanding OneDeploy operation for ' + site.target);
+      if (preview || reconcile)
+        throw new Error('Outstanding OneDeploy operation for ' + site.target);
       if (
         ![
           'BuildRequestReceived',
@@ -210,20 +215,30 @@ export async function deployAzureFunctions({
     await verifyRoutes({ expected });
     return drain;
   }
-  await stopped();
-  const operations = [];
   // Only the tail can still be in flight. Recheck the whole prefix before
   // skipping any upload or replacing a partial release with a rollback.
-  for (const [i, entry] of prior.entries()) {
-    const site = sites[i];
-    const done = await successful(site, entry.operation);
-    await check(site);
-    if (!done && (completed || i !== prior.length - 1))
-      throw new Error('Inconsistent deployment history for ' + site.target);
-    if (done && resume.length) {
-      operations.push(entry);
-      log('Verified ' + site.target);
+  async function verifyHistory(entries, complete) {
+    const verified = [];
+    for (const [i, entry] of entries.entries()) {
+      const site = sites[i];
+      const done = await successful(site, entry.operation);
+      await check(site);
+      if (!done && (complete || i !== entries.length - 1))
+        throw new Error('Inconsistent deployment history for ' + site.target);
+      if (done) {
+        verified.push(entry);
+        log('Verified ' + site.target);
+      }
     }
+    return verified;
+  }
+  await stopped();
+  await verifyHistory(supersede, false);
+  const operations = await verifyHistory(resume, completed);
+  if (reconcile) {
+    // Never fill a gap or retry a failed tail during journal repair.
+    await verifyRoutes();
+    return verifyDrainedSites();
   }
   if (restorePool) {
     const readiness = await restorePool(verifyDrainedSites, verifyRoutes);

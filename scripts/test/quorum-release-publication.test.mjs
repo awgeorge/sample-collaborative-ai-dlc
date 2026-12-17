@@ -25,10 +25,29 @@ const journalUrl =
 function releaseStorage() {
   return {
     version: 0,
+    versions: new Map(),
+    versionReads: [],
+    get versionId() {
+      return '2026-12-17T00:00:00.' + String(this.version).padStart(7, '0') + 'Z';
+    },
+    retain(state) {
+      this.state = state;
+      this.version++;
+      this.versions.set(this.versionId, Buffer.from(JSON.stringify(state)));
+      return this.versionId;
+    },
     writes: [],
     async sendRequest(request) {
       assert.equal(request.url.split('?')[0], journalUrl);
       assert.equal(request.headers.get('authorization'), 'Bearer fixture');
+      const { searchParams } = new URL(request.url);
+      const version = searchParams.get('versionid');
+      searchParams.delete('timeout');
+      assert.equal(searchParams.size, version ? 1 : 0, request.url);
+      if (version) {
+        assert.equal(request.method, 'GET');
+        this.versionReads.push(version);
+      }
       const response = (status, headers, body = {}) => ({
         request,
         status,
@@ -48,12 +67,15 @@ function releaseStorage() {
       const etag = '"' + this.version + '"';
       if (request.method === 'HEAD') return response(200, { etag });
       if (request.method === 'GET') {
-        if (!this.state) return reject(404, 'BlobNotFound');
-        const bytes = Buffer.from(JSON.stringify(this.state));
+        const bytes = version
+          ? this.versions.get(version)
+          : this.state && Buffer.from(JSON.stringify(this.state));
+        if (!bytes) return reject(404, 'BlobNotFound');
         return response(
           200,
           {
             etag,
+            'x-ms-version-id': version ?? this.versionId,
             'content-length': String(bytes.length),
           },
           { readableStreamBody: Readable.from(bytes) },
@@ -63,9 +85,8 @@ function releaseStorage() {
       const match = request.headers.get('if-match');
       const create = request.headers.get('if-none-match');
       if (this.version ? match !== etag : create !== '*') return reject(412, 'ConditionNotMet');
-      this.state = JSON.parse(Buffer.from(request.body));
+      this.retain(JSON.parse(Buffer.from(request.body)));
       this.writes.push(this.state);
-      this.version++;
       return response(201, { etag: '"' + this.version + '"' });
     },
   };
@@ -805,6 +826,139 @@ function guardedDeployment(source, destination, stage = 'restore') {
   };
   return { options, state };
 }
+
+const displacedId = '55555555-5555-5555-5555-555555555555';
+const rollbackId = '66666666-6666-6666-6666-666666666666';
+
+// Version 1 before zip_source: B was only pending when a rollback to A
+// replaced it. The two attempts have distinct, site-scoped operation IDs.
+async function legacyRollback(t, { complete = false, settings = true } = {}) {
+  const first = await candidate(t);
+  if (!settings) delete first.apps.binding.pool_settings;
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, { baseline: first });
+  const { journal } = first;
+  const { current } = journal.state;
+  const worker = {
+    sha256: second.apps.approvedHash,
+    worker_digest: second.apps.binding.worker_digest,
+    pool_origin: second.apps.binding.pool_origin,
+    ...(settings && { pool_settings: second.apps.binding.pool_settings }),
+  };
+  const source = {
+    ...worker,
+    revision: second.apps.revision,
+    from: current.sha256,
+    rollback: false,
+    operations: [{ target: targets[0], operation: displacedId }],
+  };
+  const prior = journal.retain({ ...journal.state, pending: source });
+  const attempt = {
+    ...current,
+    from: source.sha256,
+    rollback: true,
+    operations: (complete ? targets : targets.slice(0, 1)).map((target) => ({
+      target,
+      operation: rollbackId,
+    })),
+  };
+  const live = journal.retain({
+    ...journal.state,
+    current: complete ? attempt : current,
+    pending: complete ? null : attempt,
+  });
+  const pins = {
+    source_version: prior,
+    source_sha256: hash(journal.versions.get(prior)),
+    journal_version: live,
+    journal_sha256: hash(journal.versions.get(live)),
+  };
+  const { options, state } = guardedDeployment(second, first, 'reconcile');
+  options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify(pins);
+  const fetcher = options.fetcher;
+  state.probes = [];
+  options.fetcher = async (url, request) => {
+    const { pathname } = new URL(url);
+    const id = pathname.split('/').at(-1);
+    if (id === displacedId || id === rollbackId) {
+      assert.equal(request.method, 'GET');
+      const site = targets.find(
+        (name) => pathname === first.apps.binding.sites[name] + '/deploymentStatus/' + id,
+      );
+      assert.ok(site);
+      state.probes.push([site, id]);
+      return Response.json({
+        properties: {
+          deploymentId: id,
+          status: 'RuntimeSuccessful',
+          ...state.status?.(site, id),
+        },
+      });
+    }
+    return fetcher(url, request);
+  };
+  return { first, second, journal, pins, options, state, worker };
+}
+
+test('reconciliation restores only the displaced worker and recovery submits only missing ZIPs', async (t) => {
+  const { first, journal, pins, options, state, worker } = await legacyRollback(t);
+  const expected = structuredClone(journal.state);
+  expected.pending.zip_source = worker;
+  const { version } = journal;
+  const result = await publishQuorumRelease(options);
+  assert.equal(result.reconciled, true);
+  assert.equal(result.pending, true);
+  assert.equal(journal.version, version + 1);
+  assert.deepEqual(journal.state, expected);
+  assert.deepEqual(journal.versionReads, [pins.source_version]);
+  assert.deepEqual(state.probes, [
+    [targets[0], displacedId],
+    [targets[0], rollbackId],
+  ]);
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.uploads, []);
+  assert.deepEqual(first.remote.writes, []);
+  assert.deepEqual(
+    new Set(state.sessions),
+    new Set([worker.pool_origin, first.apps.binding.pool_origin]),
+  );
+
+  delete options.env.QUORUM_JOURNAL_RECONCILIATION;
+  await publishQuorumRelease({ ...options, stage: 'recover' });
+  assert.deepEqual(first.sent, [...targets, ...targets.slice(1)]);
+  assert.deepEqual(journal.state.current.zip_source, worker);
+  assert.deepEqual(journal.state.current.operations[0], expected.pending.operations[0]);
+  assert.equal(journal.state.pending, null);
+});
+
+test('reconciliation of a completed legacy rollback survives a lost write response without inventing pool settings', async (t) => {
+  const { journal, pins, options, state, worker } = await legacyRollback(t, {
+    complete: true,
+    settings: false,
+  });
+  const expected = structuredClone(journal.state);
+  expected.current.zip_source = worker;
+  const { version } = journal;
+  const send = journal.sendRequest.bind(journal);
+  journal.sendRequest = async (request) => {
+    const result = await send(request);
+    if (request.method === 'PUT') throw new Error('lost acknowledgement');
+    return result;
+  };
+  await assert.rejects(publishQuorumRelease(options), /lost acknowledgement/);
+  assert.deepEqual(journal.state, expected);
+  const replay = await publishQuorumRelease(options);
+  assert.equal(replay.pending, false);
+  assert.deepEqual(journal.versionReads, [
+    pins.source_version,
+    pins.journal_version,
+    pins.source_version,
+  ]);
+  await publishQuorumRelease({ ...options, stage: 'recover' });
+  assert.equal(journal.version, version + 1);
+  assert.deepEqual(state.uploads, []);
+  assert.deepEqual(state.commands, []);
+});
 
 async function pairedReleases(t) {
   const first = await candidate(t);

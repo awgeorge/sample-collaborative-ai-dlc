@@ -8,6 +8,27 @@ import { validateOperations } from './deploy-azure-functions.mjs';
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const maxJournalBytes = 16384;
 const strongETag = (value) => typeof value === 'string' && /^"[^"\s]+"$/.test(value);
+const isVersion = (value) =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$/.test(value) &&
+  Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString().slice(0, 23) === value.slice(0, 23);
+
+// Only two immutable versions of the bound journal can supply evidence.
+// No caller-provided pool, operation ID, URL or version search is allowed.
+function reconciliationApproval(value) {
+  const pins = JSON.parse(value || 'null');
+  if (
+    !isVersion(pins?.source_version) ||
+    !isVersion(pins.journal_version) ||
+    pins.source_version >= pins.journal_version ||
+    !isHash(pins.source_sha256) ||
+    !isHash(pins.journal_sha256) ||
+    Object.keys(pins).length !== 4
+  )
+    throw new Error('Expected protected Quorum journal versions and hashes');
+  return pins;
+}
 
 export function journalTarget(binding) {
   releaseGroup(binding);
@@ -116,6 +137,12 @@ function matches(record, target) {
   );
 }
 
+const downloadJournal = (client) =>
+  client.download(0, undefined, {
+    maxRetryRequests: 0,
+    abortSignal: AbortSignal.timeout(30000),
+  });
+
 async function readJournal(response, scope) {
   const { etag, contentLength, readableStreamBody } = response;
   if (
@@ -138,7 +165,11 @@ async function readJournal(response, scope) {
   if (offset !== contentLength) throw new Error('Incomplete Quorum journal');
   const state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   validateState(state, scope);
-  return state;
+  return {
+    state,
+    version: response.versionId,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
 }
 
 // This blob is the serialization point even across runners. A write that
@@ -152,17 +183,23 @@ async function openJournal(binding, credential, httpClient) {
   });
   let response;
   try {
-    response = await blob.download(0, undefined, {
-      maxRetryRequests: 0,
-      abortSignal: AbortSignal.timeout(30000),
-    });
+    response = await downloadJournal(blob);
   } catch (error) {
     if (error.statusCode !== 404 || error.code !== 'BlobNotFound') throw error;
   }
   let etag = response?.etag;
-  const state = response
+  const live = response
     ? await readJournal(response, scope)
-    : { version: 1, scope, current: null, previous: null, pending: null };
+    : { state: { version: 1, scope, current: null, previous: null, pending: null } };
+  async function approvedVersion(version, sha256) {
+    const snapshot =
+      version === live.version
+        ? live
+        : await readJournal(await downloadJournal(blob.withVersion(version)), scope);
+    if (snapshot.version !== version || snapshot.sha256 !== sha256)
+      throw new Error('Unapproved Quorum journal version or content');
+    return snapshot.state;
+  }
   async function save(next) {
     validateState(next, scope);
     const bytes = Buffer.from(JSON.stringify(next));
@@ -177,10 +214,10 @@ async function openJournal(binding, credential, httpClient) {
     etag = result.etag;
   }
   async function verifyVersion() {
-    const live = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
-    if (live.etag !== etag) throw new Error('Quorum release changed during verification');
+    const properties = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
+    if (properties.etag !== etag) throw new Error('Quorum release changed during verification');
   }
-  return { state, save, verifyVersion };
+  return { ...live, approvedVersion, save, verifyVersion };
 }
 
 // Keep the precise source binding across a crash, even when replacing an
@@ -259,6 +296,63 @@ function zipDrainSource({ current, previous }, record) {
   return workerSnapshot(source);
 }
 
+// Older ZIP rollbacks could displace the only record of a partially
+// submitted forward release. Restore just its worker on the exact rollback.
+async function reconcileRollback(journal, target, from, pins) {
+  const { state, version, approvedVersion, save, verifyVersion } = journal;
+  const replay = version !== pins.journal_version;
+  if (
+    !isVersion(version) ||
+    version < pins.journal_version ||
+    (replay && !(state.pending ?? state.current)?.zip_source)
+  )
+    throw new Error('Stale Quorum journal reconciliation');
+
+  const legacy = await approvedVersion(pins.journal_version, pins.journal_sha256);
+  const field = legacy.pending ? 'pending' : 'current';
+  const record = legacy[field];
+  if (
+    !record?.rollback ||
+    record.restore_source ||
+    record.zip_source ||
+    record.from !== from ||
+    !matches(record, target) ||
+    legacy.previous?.sha256 === from ||
+    legacy.current.sha256 === from
+  )
+    throw new Error('Expected a legacy ZIP rollback with a missing source');
+
+  const before = await approvedVersion(pins.source_version, pins.source_sha256);
+  const source = before.pending;
+  if (
+    !source ||
+    source.rollback ||
+    source.sha256 !== from ||
+    !before.current ||
+    !matches(before.current, record) ||
+    !isDeepStrictEqual(before.previous, legacy.previous) ||
+    (legacy.pending && !isDeepStrictEqual(before.current, legacy.current))
+  )
+    throw new Error('Inconsistent displaced Quorum release');
+
+  const repaired = { ...record, zip_source: workerSnapshot(source) };
+  const next = { ...legacy, [field]: repaired };
+  validateState(next, legacy.scope);
+  if (replay && !isDeepStrictEqual(state, next))
+    throw new Error('Stale Quorum journal reconciliation');
+  return {
+    drainSource: zipDrainSource(next, { ...repaired, pool_settings: target.pool_settings }),
+    supersede: source.operations,
+    resume: record.operations,
+    completed: !legacy.pending,
+    async complete() {
+      if (replay) await verifyVersion();
+      else await save(next);
+      return { reconciled: true, from, pending: !!legacy.pending, ...pins };
+    },
+  };
+}
+
 export async function planApplicationRelease({
   binding,
   credential,
@@ -266,8 +360,12 @@ export async function planApplicationRelease({
   stage,
   target,
   from,
+  reconciliation,
 }) {
-  const { state, save, verifyVersion } = await openJournal(binding, credential, journalTransport);
+  const pins = stage === 'reconcile' ? reconciliationApproval(reconciliation) : undefined;
+  const journal = await openJournal(binding, credential, journalTransport);
+  if (pins) return reconcileRollback(journal, target, from, pins);
+  const { state, save, verifyVersion } = journal;
   const { current, previous, pending } = state;
   const restoration =
     stage === 'restore' ? restorationTarget(state, binding, target, from) : undefined;

@@ -19,11 +19,13 @@ export const publicationStages = [
   'applications',
   'recover',
   'rollback',
+  'reconcile',
   'restore',
   'readiness',
 ];
+const zipStage = (stage) => ['recover', 'rollback', 'reconcile'].includes(stage);
 export const historicalStage = (stage) =>
-  stage === 'recover' || stage === 'rollback' || stage === 'restore' || stage === 'readiness';
+  zipStage(stage) || stage === 'restore' || stage === 'readiness';
 const repository = 'quorum-worker';
 
 export function registryTarget(binding) {
@@ -271,7 +273,7 @@ export async function publishQuorumRelease({
         !binding.pool_settings)
     )
       throw new Error('Expected protected source and drain verifier settings');
-    if ((stage === 'recover' || stage === 'rollback') && !env.QUORUM_DRAIN_BINDING)
+    if (zipStage(stage) && !env.QUORUM_DRAIN_BINDING)
       throw new Error('Expected a protected ZIP drain verifier');
     journalTarget(binding);
     if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
@@ -308,6 +310,7 @@ export async function publishQuorumRelease({
       credential: request.credential,
       journalTransport,
       stage: preview ? 'restore' : stage,
+      reconciliation: env.QUORUM_JOURNAL_RECONCILIATION,
       from: env.QUORUM_RELEASE_FROM,
       target: {
         sha256: approvedHash,
@@ -326,6 +329,7 @@ export async function publishQuorumRelease({
       });
     await verifyPool();
     const deployment = {
+      reconcile: stage === 'reconcile',
       completed: plan.completed,
       resume: plan.resume,
       supersede: plan.supersede,
@@ -405,7 +409,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [stage, directory, ...extra] = process.argv.slice(2);
   if (!publicationStages.includes(stage) || !directory || extra.length)
     throw new Error(
-      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback|restore|readiness> <candidate-directory>',
+      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback|reconcile|restore|readiness> <candidate-directory>',
     );
   try {
     const revision = historicalStage(stage)
