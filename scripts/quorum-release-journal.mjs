@@ -277,7 +277,7 @@ function restorationTarget({ current, previous, pending }, binding, candidate, f
 // A ZIP-only deployment already points at the destination. Resolve the
 // outgoing worker from verified history, never from a caller-supplied URL.
 // The initial deployment has only one pool.
-function zipDrainSource({ current, previous }, record) {
+function zipDrainSource({ current, previous }, record, target) {
   if (record.restore_source) throw new Error('Verify a pool restoration with the restore stage');
   if (record.from === 'initial') return workerSnapshot(record);
   const retained = [current, previous].find((entry) => entry?.sha256 === record.from);
@@ -289,8 +289,8 @@ function zipDrainSource({ current, previous }, record) {
       !isDeepStrictEqual(workerSnapshot(retained), record.zip_source)) ||
     (source.pool_origin === record.pool_origin && source.worker_digest !== record.worker_digest) ||
     (source.pool_settings &&
-      record.pool_settings &&
-      source.pool_settings.route_sha256 !== record.pool_settings.route_sha256)
+      target.pool_settings &&
+      source.pool_settings.route_sha256 !== target.pool_settings.route_sha256)
   )
     throw new Error('Missing or inconsistent Quorum ZIP drain source');
   return workerSnapshot(source);
@@ -358,7 +358,7 @@ async function reconcileRollback(journal, target, from, pins) {
   if (replay && !isDeepStrictEqual(state, next))
     throw new Error('Stale Quorum journal reconciliation');
   return {
-    drainSource: zipDrainSource(next, { ...repaired, pool_settings: target.pool_settings }),
+    drainSource: zipDrainSource(next, repaired, target),
     supersede: source.operations,
     resume: record.operations,
     completed: !legacy.pending,
@@ -409,7 +409,7 @@ export async function planApplicationRelease({
       restoration,
       verifyVersion,
       completed: true,
-      drainSource: zip ? zipDrainSource(state, current) : undefined,
+      drainSource: zip ? zipDrainSource(state, current, target) : undefined,
       resume: current.operations,
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
@@ -452,7 +452,7 @@ export async function planApplicationRelease({
     else if (pending.zip_source) attempt.zip_source = pending.zip_source;
   }
   return {
-    drainSource: zip ? zipDrainSource(state, attempt) : undefined,
+    drainSource: zip ? zipDrainSource(state, attempt, target) : undefined,
     restoration,
     verifyVersion,
     resume,

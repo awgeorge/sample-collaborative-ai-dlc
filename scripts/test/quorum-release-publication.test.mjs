@@ -832,7 +832,10 @@ const rollbackId = '66666666-6666-6666-6666-666666666666';
 
 // Version 1 before zip_source: B was only pending when a rollback to A
 // replaced it. The two attempts have distinct, site-scoped operation IDs.
-async function legacyRollback(t, { complete = false, settings = true } = {}) {
+async function legacyRollback(
+  t,
+  { complete = false, settings = true, sourceSettings = settings } = {},
+) {
   const first = await candidate(t);
   if (!settings) delete first.apps.binding.pool_settings;
   await publishQuorumRelease(first.apps);
@@ -843,7 +846,7 @@ async function legacyRollback(t, { complete = false, settings = true } = {}) {
     sha256: second.apps.approvedHash,
     worker_digest: second.apps.binding.worker_digest,
     pool_origin: second.apps.binding.pool_origin,
-    ...(settings && { pool_settings: second.apps.binding.pool_settings }),
+    ...(sourceSettings && { pool_settings: second.apps.binding.pool_settings }),
   };
   const source = {
     ...worker,
@@ -958,6 +961,21 @@ test('reconciliation of a completed legacy rollback survives a lost write respon
   assert.equal(journal.version, version + 1);
   assert.deepEqual(state.uploads, []);
   assert.deepEqual(state.commands, []);
+});
+
+test('a refreshed destination binding cannot bypass the displaced route on legacy receipt replay', async (t) => {
+  const { journal, options, state, worker } = await legacyRollback(t, {
+    complete: true,
+    settings: false,
+    sourceSettings: true,
+  });
+  options.binding.pool_settings = { ...worker.pool_settings };
+  await publishQuorumRelease(options);
+  const { version } = journal;
+  options.binding.pool_settings.route_sha256 = hash('different runtime');
+  await assert.rejects(publishQuorumRelease({ ...options, stage: 'recover' }), /ZIP drain source/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.uploads, []);
 });
 
 test('reconciliation requires protected, ordered Blob versions and exact original bytes', async (t) => {
