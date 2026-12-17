@@ -110,6 +110,7 @@ export async function deployAzureFunctions({
   supersede = [],
   checkpoint = async () => {},
   restorePool,
+  verifyDrain,
   verifier,
   preview = false,
 }) {
@@ -189,6 +190,13 @@ export async function deployAzureFunctions({
       verifyDrainRoute(site.target, settings, verifier, origins);
     }
   }
+  async function verifyRestoration(origins) {
+    const drain = await verifyDrain();
+    // A long inventory or status scan can outlive a host change.
+    await stopped();
+    await verifyRoutes(origins);
+    return drain;
+  }
   await stopped();
   const operations = [];
   // Only the tail can still be in flight. Recheck the whole prefix before
@@ -205,10 +213,8 @@ export async function deployAzureFunctions({
     }
   }
   if (restorePool) {
-    const readiness = await restorePool(stopped, verifyRoutes);
+    const readiness = await restorePool(verifyRestoration, verifyRoutes);
     if (preview) return readiness;
-    await stopped();
-    await verifyRoutes();
   }
   if (preview) throw new Error('Expected a Quorum restoration preview');
   for (const site of sites.slice(operations.length)) {
@@ -218,7 +224,12 @@ export async function deployAzureFunctions({
     const result = await request('https://' + host + '/api/publish?type=zip&remoteBuild=false', {
       method: 'POST',
       bytes: site.bytes,
-      beforeSend: () => checkpoint([...operations, { target, operation: null }]),
+      beforeSend: async () => {
+        // Check before the submission marker. Never delay recording an
+        // accepted ID or leave a null marker for a failed drain check.
+        if (restorePool) await verifyRestoration();
+        await checkpoint([...operations, { target, operation: null }]);
+      },
     });
     if (result.status !== 202) throw new Error('OneDeploy rejected ' + target);
     const body = (await result.text()).trim();
@@ -234,8 +245,8 @@ export async function deployAzureFunctions({
     log('Verified ' + target);
   }
   // A site checked early on can change while the other ZIPs are deployed.
-  await stopped();
-  if (restorePool) await verifyRoutes();
+  if (restorePool) await verifyRestoration();
+  else await stopped();
   return operations;
 }
 

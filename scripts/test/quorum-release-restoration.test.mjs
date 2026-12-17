@@ -123,10 +123,11 @@ test('stages the locked modules and applies only the inspected plan with isolate
         return { stdout: JSON.stringify(restorePlan(source, target)) };
       }
       if (args[0] === 'apply') assert.deepEqual(args, ['apply', '-input=false', 'restore.tfplan']);
+      if (args[2] === 'quorum_drain') return { stdout: JSON.stringify(drainBinding(source)) };
       return { stdout: JSON.stringify(target) };
     },
   });
-  assert.deepEqual(commands, ['init', 'plan', 'show', 'reserve', 'apply', 'output']);
+  assert.deepEqual(commands, ['init', 'plan', 'show', 'reserve', 'apply', 'output', 'output']);
   assert.equal(existsSync(directory), false);
 });
 

@@ -616,7 +616,7 @@ function restoration(source, destination) {
       QUORUM_RELEASE_FROM: source.apps.approvedHash,
     },
     getAssertion: async () => 'fixture-oidc',
-    terraformExecutor: async (_, [command]) => {
+    terraformExecutor: async (_, [command, , output]) => {
       state.commands.push(command);
       if (command === 'show') {
         const plan = restorePlan(from, target, state.active);
@@ -629,6 +629,8 @@ function restoration(source, destination) {
         state.active = target;
         state.onApply?.();
       }
+      if (command === 'output' && output === 'quorum_drain')
+        return { stdout: JSON.stringify(state.outputVerifier ?? verifier) };
       return { stdout: JSON.stringify(state.active) };
     },
     fetcher: async (url, request) => {
@@ -755,6 +757,78 @@ test('an old acknowledgement cannot override work appearing during planning or a
   assert.deepEqual(state.uploads, []);
 });
 
+test('queue activity during planning blocks readiness and restore without reserving a switch', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  const { version } = first.journal;
+  for (const stage of ['readiness', 'restore']) {
+    state.messages = undefined;
+    state.onPlan = () => {
+      state.messages = (queue) => (queue.endsWith('-control-03') ? 1 : 0);
+    };
+    await assert.rejects(publishQuorumRelease({ ...options, stage }), /work remains/);
+    assert.equal(first.journal.version, version);
+  }
+  assert.ok(!state.commands.includes('apply'));
+  assert.deepEqual(state.uploads, []);
+});
+
+test('work appearing after reservation prevents apply and allows the same restoration to resume', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  state.messages = (queue) => (first.journal.state.pending && queue.endsWith('-workitems') ? 1 : 0);
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.deepEqual(first.journal.state.pending.operations, []);
+  assert.ok(!state.commands.includes('apply'));
+  assert.deepEqual(state.uploads, []);
+  state.messages = undefined;
+  await publishQuorumRelease(options);
+  assert.equal(state.commands.filter((c) => c === 'apply').length, 1);
+  assert.equal(state.uploads.length, 3);
+});
+
+test('a competing journal write during the post-reservation scan prevents apply', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  state.messages = () => {
+    if (first.journal.state.pending) {
+      first.journal.version++;
+      state.messages = undefined;
+    }
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(options), /changed during verification/);
+  assert.ok(!state.commands.includes('apply'));
+  assert.deepEqual(state.uploads, []);
+});
+
+test('queue work between ZIPs or before the receipt retains accepted IDs for exact recovery', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  for (const boundary of [1, 2, 3]) {
+    state.messages = (queue) =>
+      state.uploads.length === boundary && queue.endsWith('-control-00') ? 2 : 0;
+    await assert.rejects(publishQuorumRelease(options), /work remains/);
+    assert.equal(state.uploads.length, boundary);
+    assert.equal(first.journal.state.pending.operations.length, boundary);
+    assert.ok(
+      first.journal.state.pending.operations.every((entry) => entry.operation === operation),
+    );
+  }
+  state.messages = undefined;
+  await publishQuorumRelease(options);
+  assert.equal(state.commands.filter((c) => c === 'apply').length, 1);
+  assert.equal(state.uploads.length, 3);
+  assert.equal(first.journal.state.pending, null);
+});
+
+test('a changed model route between ZIPs stops deployment before another submission', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  state.messages = () => {
+    if (state.uploads.length) state.hub = 'OtherHub';
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(options), /Unverified restored route/);
+  assert.equal(state.uploads.length, 1);
+  assert.deepEqual(first.journal.state.pending.operations, [{ target: targets[0], operation }]);
+});
+
 test('the stopped hosts and both sides of the plan must agree with the drain verifier', async (t) => {
   const { first, options, state } = await pairedReleases(t);
   state.hub = 'OtherHub';
@@ -780,6 +854,22 @@ test('the stopped hosts and both sides of the plan must agree with the drain ver
   assert.ok(!state.commands.includes('apply'));
   assert.equal(first.journal.state.pending, null);
   assert.deepEqual(state.uploads, []);
+});
+
+test('a changed Terraform drain output after apply blocks uploads and a no-op retry', async (t) => {
+  const { options, state, first } = await pairedReleases(t);
+  state.onApply = () => {
+    state.outputVerifier = { ...drainBinding(options.binding), partition_count: 2 };
+  };
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(publishQuorumRelease(options), /Restored Quorum drain binding differs/);
+    assert.deepEqual(first.journal.state.pending.operations, []);
+    assert.deepEqual(state.uploads, []);
+  }
+  state.outputVerifier = undefined;
+  await publishQuorumRelease(options);
+  assert.equal(state.commands.filter((c) => c === 'apply').length, 1);
+  assert.equal(state.uploads.length, 3);
 });
 
 test('a busy hub after the route switch blocks ZIPs and permits a verified no-switch retry', async (t) => {

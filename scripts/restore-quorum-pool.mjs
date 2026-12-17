@@ -131,6 +131,7 @@ export async function restoreQuorumPool({
       ? await getAssertion()
       : (await readFile(env.AZURE_FEDERATED_TOKEN_FILE, 'utf8')).trim();
     if (!assertion) throw new Error('Expected a federated Terraform assertion');
+    if (args[0] === 'apply') await beforeApply();
     const { stdout } = await execute('terraform', args, {
       cwd,
       timeout: 10 * 60 * 1000,
@@ -174,12 +175,11 @@ export async function restoreQuorumPool({
     )
       throw new Error('Terraform drain verifier changed');
     if (preview) return switchRequired;
-    if (switchRequired) {
-      await beforeApply();
-      await terraform('apply', '-input=false', 'restore.tfplan');
-    }
+    if (switchRequired) await terraform('apply', '-input=false', 'restore.tfplan');
     const result = JSON.parse(await terraform('output', '-json', 'quorum_deployment'));
     if (!equal(result, target)) throw new Error('Restored Quorum deployment binding differs');
+    const live = JSON.parse(await terraform('output', '-json', 'quorum_drain'));
+    if (!equal(live, verifier)) throw new Error('Restored Quorum drain binding differs');
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

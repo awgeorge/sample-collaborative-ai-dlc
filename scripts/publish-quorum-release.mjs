@@ -178,19 +178,19 @@ async function restoreApplications(
   const origins = plan.restoration.retry
     ? [binding.pool_origin, destination.pool_origin]
     : [binding.pool_origin];
+  async function verifyDrain() {
+    await verifySource();
+    await verifyPool();
+    return check();
+  }
   const operations = await deployAzureFunctions({
     ...deployment,
+    verifyDrain,
     verifier,
     preview,
-    async restorePool(stopped, verifyRoutes) {
-      const preflight = async (allowed = origins) => {
-        await stopped();
-        await verifyRoutes(allowed);
-        await verifySource();
-        await verifyPool();
-        return check();
-      };
-      await preflight();
+    async restorePool(preflight, verifyRoutes) {
+      await verifyRoutes(origins);
+      await preflight(origins);
       const switchRequired = await restoreQuorumPool({
         env,
         source: binding,
@@ -202,8 +202,12 @@ async function restoreApplications(
         verifier,
         beforeApply: async () => {
           if (plan.resume?.length) throw new Error('Pool changed after rollback uploads began');
-          await preflight();
+          await preflight(origins);
           await plan.checkpoint([]);
+          // A reservation is durable and resumable. Recheck after the blob
+          // write before allowing a saved plan to change either route.
+          await preflight(origins);
+          await plan.verifyVersion();
         },
       });
       if (preview) {
@@ -219,17 +223,9 @@ async function restoreApplications(
           drain,
         };
       }
-      await verifyPool();
-    },
-    async checkpoint(entries) {
-      // Never delay capturing an accepted operation ID.
-      if (entries.at(-1).operation === null) await check();
-      await plan.checkpoint(entries);
     },
   });
   if (preview) return operations;
-  await verifyPool();
-  await check();
   return plan.complete(operations);
 }
 
