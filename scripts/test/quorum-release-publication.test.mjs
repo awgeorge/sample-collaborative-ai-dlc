@@ -872,12 +872,13 @@ function guardedDeployment(source, destination, stage = 'restore') {
 
 const displacedId = '55555555-5555-5555-5555-555555555555';
 const rollbackId = '66666666-6666-6666-6666-666666666666';
+const retriedId = '77777777-7777-7777-7777-777777777777';
 
 // Version 1 before zip_source: B was only pending when a rollback to A
 // replaced it. The two attempts have distinct, site-scoped operation IDs.
 async function legacyRollback(
   t,
-  { complete = false, settings = true, sourceSettings = settings } = {},
+  { complete = false, settings = true, sourceSettings = settings, forwardCount = 1, retry } = {},
 ) {
   const first = await candidate(t);
   if (!settings) delete first.apps.binding.pool_settings;
@@ -896,9 +897,28 @@ async function legacyRollback(
     revision: second.apps.revision,
     from: current.sha256,
     rollback: false,
-    operations: [{ target: targets[0], operation: displacedId }],
+    operations: targets
+      .slice(0, forwardCount)
+      .map((target) => ({ target, operation: displacedId })),
   };
-  const prior = journal.retain({ ...journal.state, pending: source });
+  const baseline = journal.versionId;
+  function retainAttempt(record, kind) {
+    const prefix = [];
+    for (const entry of record.operations) {
+      const operations = [...prefix, { ...entry, operation: null }];
+      const marker = { ...journal.state, pending: { ...record, operations } };
+      journal.retain(marker);
+      if (retry === kind && entry === record.operations.at(-1)) {
+        const failed = [...prefix, { ...entry, operation: retriedId }];
+        journal.retain({ ...journal.state, pending: { ...record, operations: failed } });
+        journal.retain(marker);
+      }
+      prefix.push(entry);
+      journal.retain({ ...journal.state, pending: { ...record, operations: [...prefix] } });
+    }
+    return journal.versionId;
+  }
+  const prior = retainAttempt(source, 'forward');
   const attempt = {
     ...current,
     from: source.sha256,
@@ -908,11 +928,9 @@ async function legacyRollback(
       operation: rollbackId,
     })),
   };
-  const live = journal.retain({
-    ...journal.state,
-    current: complete ? attempt : current,
-    pending: complete ? null : attempt,
-  });
+  retainAttempt(attempt, 'rollback');
+  if (complete) journal.retain({ ...journal.state, current: attempt, pending: null });
+  const live = journal.versionId;
   const pins = {
     source_version: prior,
     source_sha256: hash(journal.versions.get(prior)),
@@ -926,7 +944,7 @@ async function legacyRollback(
   options.fetcher = async (url, request) => {
     const { pathname } = new URL(url);
     const id = pathname.split('/').at(-1);
-    if (id === displacedId || id === rollbackId) {
+    if ([displacedId, rollbackId, retriedId].includes(id)) {
       assert.equal(request.method, 'GET');
       const site = targets.find(
         (name) => pathname === first.apps.binding.sites[name] + '/deploymentStatus/' + id,
@@ -943,11 +961,11 @@ async function legacyRollback(
     }
     return fetcher(url, request);
   };
-  return { first, second, journal, pins, options, state, worker };
+  return { first, second, journal, pins, options, state, worker, baseline };
 }
 
 test('reconciliation restores only the displaced worker and recovery submits only missing ZIPs', async (t) => {
-  const { first, journal, pins, options, state, worker } = await legacyRollback(t);
+  const { first, journal, pins, options, state, worker, baseline } = await legacyRollback(t);
   const expected = structuredClone(journal.state);
   expected.pending.zip_source = worker;
   const { version } = journal;
@@ -956,7 +974,9 @@ test('reconciliation restores only the displaced worker and recovery submits onl
   assert.equal(result.pending, true);
   assert.equal(journal.version, version + 1);
   assert.deepEqual(journal.state, expected);
-  assert.deepEqual(journal.versionReads, [pins.source_version]);
+  assert.equal(journal.versionReads.length, 4);
+  assert.equal(journal.versionReads[1], pins.source_version);
+  assert.equal(journal.versionReads.at(-1), baseline);
   assert.deepEqual(state.probes, [
     [targets[0], displacedId],
     [targets[0], rollbackId],
@@ -995,11 +1015,8 @@ test('reconciliation of a completed legacy rollback survives a lost write respon
   assert.deepEqual(journal.state, expected);
   const replay = await publishQuorumRelease(options);
   assert.equal(replay.pending, false);
-  assert.deepEqual(journal.versionReads, [
-    pins.source_version,
-    pins.journal_version,
-    pins.source_version,
-  ]);
+  assert.equal(journal.versionReads.filter((id) => id === pins.source_version).length, 2);
+  assert.equal(journal.versionReads.filter((id) => id === pins.journal_version).length, 1);
   await publishQuorumRelease({ ...options, stage: 'recover' });
   assert.equal(journal.version, version + 1);
   assert.deepEqual(state.uploads, []);
@@ -1049,7 +1066,7 @@ test('reconciliation requires protected, ordered Blob versions and exact origina
   journal.versions.set(pins.source_version, Buffer.concat([bytes, Buffer.from('\n')]));
   await assert.rejects(check(pins), /Unapproved Quorum journal/);
   journal.versions.delete(pins.source_version);
-  await assert.rejects(check(pins), { statusCode: 404 });
+  await assert.rejects(check(pins), /Unapproved Quorum journal/);
   assert.equal(journal.version, version);
   assert.deepEqual(state.probes, []);
   assert.deepEqual(state.uploads, []);
@@ -1210,6 +1227,74 @@ test('removal of history during drain invalidates the repair even with an unchan
   await assert.rejects(publishQuorumRelease(options), /history changed/);
   assert.equal(journal.version, version);
   assert.deepEqual(state.uploads, []);
+});
+
+test('a valid older source cannot conceal a later submission to the same release', async (t) => {
+  const { journal, pins, options, state } = await legacyRollback(t, { forwardCount: 2 });
+  const ids = [...journal.versions.keys()];
+  const earlier = ids[ids.indexOf(pins.source_version) - 2];
+  options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify({
+    ...pins,
+    source_version: earlier,
+    source_sha256: hash(journal.versions.get(earlier)),
+  });
+  await assert.rejects(publishQuorumRelease(options), /Unapproved Quorum journal source/);
+  assert.deepEqual(state.probes, []);
+  assert.equal(journal.versionId, pins.journal_version);
+  options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify(pins);
+  await publishQuorumRelease(options);
+  assert.deepEqual(state.probes, [
+    [targets[0], displacedId],
+    [targets[1], displacedId],
+    [targets[0], rollbackId],
+  ]);
+});
+
+test('missing markers, rewritten prefixes and substituted workers invalidate the checkpoint sequence', async (t) => {
+  const { journal, pins, options, state, baseline } = await legacyRollback(t, {
+    complete: true,
+    forwardCount: 2,
+  });
+  const ids = [...journal.versions.keys()];
+  const sourceIndex = ids.indexOf(pins.source_version);
+  const saved = journal.versions;
+  for (const id of [baseline, ids[sourceIndex - 1], ids[sourceIndex + 1], ids.at(-2)]) {
+    journal.versions = new Map(saved);
+    journal.versions.delete(id);
+    await assert.rejects(publishQuorumRelease(options), /Quorum journal|displaced Quorum/);
+  }
+  for (const index of [sourceIndex - 1, sourceIndex + 1, ids.length - 2]) {
+    journal.versions = new Map(saved);
+    const id = ids[index];
+    const changed = JSON.parse(saved.get(id));
+    if (index === sourceIndex - 1) changed.pending.worker_digest = 'sha256:' + hash('other');
+    else changed.pending.operations[0].operation = retriedId;
+    journal.versions.set(id, Buffer.from(JSON.stringify(changed)));
+    await assert.rejects(publishQuorumRelease(options), /Quorum journal checkpoints/);
+  }
+  assert.equal(journal.versionId, pins.journal_version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('only provider-confirmed failures may disappear from the two final operation lists', async (t) => {
+  for (const retry of ['forward', 'rollback']) {
+    const { journal, pins, options, state } = await legacyRollback(t, {
+      complete: true,
+      forwardCount: 2,
+      retry,
+    });
+    await assert.rejects(publishQuorumRelease(options), /Unverified OneDeploy retry/);
+    const target = retry === 'forward' ? targets[1] : targets[2];
+    assert.deepEqual(state.probes, [[target, retriedId]]);
+    state.status = (_, id) => id === retriedId && { status: 'BuildInProgress' };
+    await assert.rejects(publishQuorumRelease(options), /Outstanding OneDeploy/);
+    assert.equal(journal.versionId, pins.journal_version);
+    state.status = (_, id) => id === retriedId && { status: 'RuntimeFailed' };
+    await publishQuorumRelease(options);
+    assert.ok(journal.state.current.zip_source);
+    assert.deepEqual(state.uploads, []);
+  }
 });
 
 test('a racing release invalidates the repair and its original approval even with identical bytes', async (t) => {

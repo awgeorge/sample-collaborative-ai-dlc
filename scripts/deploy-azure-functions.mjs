@@ -114,6 +114,7 @@ export async function deployAzureFunctions({
   verifier,
   preview = false,
   reconcile = false,
+  replacedAttempts = [],
 }) {
   const sites = deploymentSites(binding);
   validateOperations(resume, completed);
@@ -233,6 +234,14 @@ export async function deployAzureFunctions({
     return verified;
   }
   await stopped();
+  for (const attempt of replacedAttempts) {
+    validateOperations(attempt);
+    const site = sites[attempt.length - 1];
+    const operation = attempt.at(-1)?.operation;
+    if (!reconcile || !operation || (await successful(site, operation)))
+      throw new Error('Unverified OneDeploy retry in Quorum journal');
+    await check(site);
+  }
   await verifyHistory(supersede, false);
   const operations = await verifyHistory(resume, completed);
   if (reconcile) {

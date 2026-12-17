@@ -330,6 +330,7 @@ export async function publishQuorumRelease({
     await verifyPool();
     const deployment = {
       reconcile: stage === 'reconcile',
+      replacedAttempts: plan.replacedAttempts,
       completed: plan.completed,
       resume: plan.resume,
       supersede: plan.supersede,

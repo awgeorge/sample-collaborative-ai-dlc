@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { releaseGroup } from './azure-release-identity.mjs';
+import { rollbackHistory, verifyCheckpoints } from './quorum-release-history.mjs';
 import { validateOperations } from './deploy-azure-functions.mjs';
 
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -241,14 +242,14 @@ async function openJournal(binding, credential, httpClient) {
   const live = response
     ? await readJournal(response, scope)
     : { state: { version: 1, scope, current: null, previous: null, pending: null } };
-  async function approvedVersion(version, sha256) {
+  async function readVersion(version) {
     const snapshot =
       version === live.version
         ? live
         : await readJournal(await downloadJournal(blob.withVersion(version)), scope);
-    if (snapshot.version !== version || snapshot.sha256 !== sha256)
+    if (snapshot.version !== version)
       throw new Error('Unapproved Quorum journal version or content');
-    return snapshot.state;
+    return snapshot;
   }
   async function save(next) {
     validateState(next, scope);
@@ -268,7 +269,7 @@ async function openJournal(binding, credential, httpClient) {
     if (properties.etag !== etag) throw new Error('Quorum release changed during verification');
   }
   const listVersions = () => listJournalVersions(container, live.version);
-  return { ...live, approvedVersion, listVersions, save, verifyVersion };
+  return { ...live, readVersion, listVersions, save, verifyVersion };
 }
 
 // Keep the precise source binding across a crash, even when replacing an
@@ -350,7 +351,7 @@ function zipDrainSource({ current, previous }, record, target) {
 // Older ZIP rollbacks could displace the only record of a partially
 // submitted forward release. Restore just its worker on the exact rollback.
 async function reconcileRollback(journal, target, from, pins) {
-  const { state, version, approvedVersion, save, verifyVersion } = journal;
+  const { state, version, readVersion, save, verifyVersion } = journal;
   const replay = version !== pins.journal_version;
   if (
     !isVersion(version) ||
@@ -359,7 +360,10 @@ async function reconcileRollback(journal, target, from, pins) {
   )
     throw new Error('Stale Quorum journal reconciliation');
 
-  const legacy = await approvedVersion(pins.journal_version, pins.journal_sha256);
+  const snapshot = await readVersion(pins.journal_version);
+  if (snapshot.sha256 !== pins.journal_sha256)
+    throw new Error('Unapproved Quorum journal version or content');
+  const legacy = snapshot.state;
   const field = legacy.pending ? 'pending' : 'current';
   const record = legacy[field];
   if (
@@ -373,13 +377,13 @@ async function reconcileRollback(journal, target, from, pins) {
   )
     throw new Error('Expected a legacy ZIP rollback with a missing source');
 
-  const before = await approvedVersion(pins.source_version, pins.source_sha256);
-  const versions = await journal.listVersions();
-  const sourceIndex = versions.findIndex((item) => item.version === pins.source_version);
-  if (versions[replay ? 1 : 0]?.version !== pins.journal_version)
-    throw new Error('Stale Quorum journal reconciliation');
-  if (sourceIndex < 0 || versions.slice(0, sourceIndex + 1).some((item) => item.deleted))
-    throw new Error('Missing or deleted Quorum journal history');
+  const history = await rollbackHistory(journal, snapshot, replay);
+  if (
+    history.source.version !== pins.source_version ||
+    history.source.sha256 !== pins.source_sha256
+  )
+    throw new Error('Unapproved Quorum journal source version or content');
+  const before = history.source.state;
   const source = before.pending;
   if (
     !source ||
@@ -392,23 +396,6 @@ async function reconcileRollback(journal, target, from, pins) {
   )
     throw new Error('Inconsistent displaced Quorum release');
 
-  // A successful ID for an older ZIP at the same site cannot attest to
-  // either of the two later submissions, even if its status still resolves.
-  for (const [index, baseline] of before.current.operations.entries()) {
-    const seen = new Set([
-      baseline.operation.toLowerCase(),
-      before.previous?.operations[index].operation.toLowerCase(),
-    ]);
-    for (const attempt of [source, record]) {
-      const entry = attempt.operations[index];
-      if (!entry) continue;
-      if (!entry.operation) throw new Error('Unresolved OneDeploy submission');
-      const id = entry.operation.toLowerCase();
-      if (seen.has(id)) throw new Error('Reused OneDeploy operation for ' + entry.target);
-      seen.add(id);
-    }
-  }
-
   const repaired = { ...record, zip_source: workerSnapshot(source) };
   const next = { ...legacy, [field]: repaired };
   validateState(next, legacy.scope);
@@ -416,12 +403,12 @@ async function reconcileRollback(journal, target, from, pins) {
     throw new Error('Stale Quorum journal reconciliation');
   return {
     drainSource: zipDrainSource(next, repaired, target),
+    replacedAttempts: verifyCheckpoints(history, record),
     supersede: source.operations,
     resume: record.operations,
     completed: !legacy.pending,
     async complete() {
-      if (!isDeepStrictEqual(versions, await journal.listVersions()))
-        throw new Error('Quorum journal history changed during verification');
+      await history.verify();
       if (replay) await verifyVersion();
       else await save(next);
       return { reconciled: true, from, pending: !!legacy.pending, ...pins };
