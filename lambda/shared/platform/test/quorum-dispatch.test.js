@@ -299,10 +299,11 @@ async function service(f) {
     invokeIsolated,
     now: f.now,
   });
-  const send = (body, access = token) =>
+  const send = (body, access = token, signal) =>
     handle(
       new Request(origin + '/api/quorum/invoke', {
         method: 'POST',
+        signal,
         headers: { Authorization: 'Bearer ' + access, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       }),
@@ -484,4 +485,24 @@ it('runs a signed worker turn through the private host and replays only the stor
   } finally {
     await worker.close();
   }
+});
+
+it('avoids claiming cancelled work and forwards later cancellation to the isolated runner', async () => {
+  const f = await pending();
+  const s = await service(f);
+  const { grant } = await f.actions.reserveQuorumDispatch(f.request, 30000);
+  expect((await s.send(grant, undefined, AbortSignal.abort())).status).toBe(409);
+  expect(s.secrets.get).not.toHaveBeenCalled();
+  expect((await f.receipts())[0].started).toBe(false);
+  const controller = new AbortController();
+  let cancelled;
+  s.invokeIsolated.mockImplementationOnce(async ({ signal }) => {
+    controller.abort();
+    cancelled = signal.aborted;
+    return { ok: false };
+  });
+  expect((await s.send(grant, undefined, controller.signal)).status).toBe(204);
+  expect(cancelled).toBe(true);
+  expect(await s.dispatch()(shot(f.request))).toEqual({ ok: false });
+  expect(s.invokeIsolated).toHaveBeenCalledOnce();
 });

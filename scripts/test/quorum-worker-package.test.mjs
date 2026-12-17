@@ -33,8 +33,11 @@ test('runs the standalone Quorum package with only a fixture executable and a pu
   const { loadQuorumWorker } = await import(pathToFileURL(path.join(dir, 'index.js')));
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
-  await assert.rejects(loadQuorumWorker('invalid'));
-  await assert.rejects(loadQuorumWorker(key), { code: 'ENOENT' });
+  const env = { QUORUM_SESSION_PUBLIC_KEY: key };
+  await assert.rejects(loadQuorumWorker({ QUORUM_SESSION_PUBLIC_KEY: 'invalid' }));
+  for (const name of ['IDENTITY_ENDPOINT', 'MSI_ENDPOINT', 'AZURE_CLIENT_SECRET', 'GITHUB_TOKEN'])
+    await assert.rejects(loadQuorumWorker({ ...env, [name]: 'fixture' }), /credential-free/);
+  await assert.rejects(loadQuorumWorker(env), { code: 'ENOENT' });
   const folder = path.join(dir, cli);
   await mkdir(folder, { recursive: true });
   await writeFile(
@@ -47,7 +50,7 @@ test('runs the standalone Quorum package with only a fixture executable and a pu
   `,
     { mode: 0o700 },
   );
-  const server = await loadQuorumWorker(key);
+  const server = await loadQuorumWorker(env);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));

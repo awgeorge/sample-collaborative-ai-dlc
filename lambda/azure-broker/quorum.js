@@ -26,17 +26,23 @@ export function createQuorumModelApi({
       return reply(404);
     if (!(await verify(request.headers.get('authorization')))) return reply(403);
     try {
+      if (request.signal?.aborted) return reply(409);
       const grant = await readHttpJson(request, 4 * 1024 * 1024);
       const lease = await issueLease(grant);
       // Recheck the actor and atomically consume the claim after redeeming
       // the secret, before any model invocation can start.
+      if (request.signal?.aborted) return reply(409);
       await activities.startQuorumInvocation(grant);
       const timeoutMs = lease.expiresAt - now();
       if (timeoutMs <= 0) return reply(409);
+      // Some Functions adapters expose no disconnect signal. The lease
+      // deadline remains mandatory on every host.
+      const deadline = AbortSignal.timeout(timeoutMs);
+      const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
       const result = await invokeIsolated({
         lease,
         timeoutMs,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
         model: grant.model,
         prompt: grant.prompt,
         idempotencyKey: grant.idempotencyKey,
