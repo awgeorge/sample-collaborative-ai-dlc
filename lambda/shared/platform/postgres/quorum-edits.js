@@ -23,6 +23,7 @@ import { isPinnedQuorumModel } from '../quorum-model.js';
 import { quorumSignal } from '../quorum-signals.js';
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
+import { admitQuorumEdit } from './quorum-drain.js';
 import { createQuorumDispatchActivities } from './quorum-dispatch.js';
 import { readQuorumDocuments } from './quorum-documents.js';
 import { checkEditWindow, dueQuorumEdits } from './quorum-state.js';
@@ -282,6 +283,7 @@ export function createQuorumEdits({
         );
       return transaction(pool, async (db) => {
         const editor = await lockEditor(db, scope, actor);
+        await admitQuorumEdit(db);
         const { meta } = editor;
         await checkEditWindow(db, meta, { editing: true });
         if (meta.intentId !== scope.intentId) throw conditionalFailure();

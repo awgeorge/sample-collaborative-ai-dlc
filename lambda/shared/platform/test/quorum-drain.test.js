@@ -1,0 +1,89 @@
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createDatabase, migrateDatabase, transaction } from '../postgres/database.js';
+import { admitQuorumEdit, withQuorumDrain } from '../postgres/quorum-drain.js';
+import { createPostgresPlatform } from '../postgres/index.js';
+import { humanArtifactScope } from './artifact-fixture.js';
+
+const database = 'drain_' + randomUUID().replaceAll('-', '');
+let admin, pool, platform;
+beforeAll(async () => {
+  const url = new URL(process.env.PLATFORM_TEST_DATABASE);
+  admin = createDatabase({ provider: 'local', connectionString: url.href });
+  await admin.query(`CREATE DATABASE "${database}"`);
+  url.pathname = '/' + database;
+  pool = createDatabase({ provider: 'local', connectionString: url.href });
+  await migrateDatabase(pool);
+  await pool.query(
+    await readFile(new URL('../../../../infra/azure/quorum-drain.sql', import.meta.url), 'utf8'),
+  );
+  platform = await createPostgresPlatform({
+    provider: 'local',
+    pool,
+    binding: {
+      provider: 'local',
+      adapterVersion: 1,
+      schemaVersion: 1,
+      workflowHost: 'test',
+      workflowVersion: '1',
+      runtimeProfile: 'offline',
+    },
+  });
+});
+afterAll(async () => {
+  await pool?.end();
+  await admin?.query(`DROP DATABASE "${database}"`);
+  await admin?.end();
+});
+
+it('excludes concurrent admission in either order, including a release that fails', async () => {
+  const f = await humanArtifactScope(platform);
+  const request = () =>
+    platform.knowledge.requestQuorumEdit(f.scope, {
+      actor: f.actor,
+      artifactId: f.source.id,
+      changeDescription: 'test',
+    });
+  await transaction(pool, async (db) => {
+    await admitQuorumEdit(db);
+    await expect(withQuorumDrain(pool, async () => {})).rejects.toThrow(/Concurrent/);
+  });
+  await expect(
+    withQuorumDrain(pool, async () => {
+      await expect(request()).rejects.toMatchObject({ code: 'QUORUM_DRAINING' });
+      await expect(withQuorumDrain(pool, async () => {})).rejects.toThrow(/Concurrent/);
+      throw new Error('aborted release');
+    }),
+  ).rejects.toThrow(/aborted release/);
+  await expect(request()).resolves.toMatchObject({ state: 'PLANNING' });
+  const [signal] = await platform.outbox.claim({ executionId: f.scope.intentId, quorumOnly: true });
+  await withQuorumDrain(pool, async (counts) => {
+    expect(await counts()).toEqual({ edits: 1, signals: 1, dispatches: 0 });
+    await platform.controllerActivities.closeQuorumEdit({
+      ...signal.payload,
+      fromState: 'PLANNING',
+    });
+    expect(await counts()).toEqual({ edits: 0, signals: 1, dispatches: 0 });
+    await platform.outbox.acknowledge(signal);
+    expect(await counts()).toEqual({ edits: 0, signals: 0, dispatches: 0 });
+  });
+});
+
+it('counts parked, overdue, unknown and legacy work and even expired dispatches, excluding imported history and other signals', async () => {
+  await pool.query(`INSERT INTO executions(execution_id,project_id,status,started_at,data) VALUES
+    ('real','project','DONE','past','{}'), ('archive','project','DONE','past','{"migration":{"historical":true}}');
+    INSERT INTO process_records(execution_id,record_key,data) VALUES
+    ('real','QEDIT#1','{"state":"AWAITING_APPROVAL"}'),
+    ('real','QEDIT#2','{"state":"APPLYING","updatedAt":"2000-01-01"}'),
+    ('real','QEDIT#3','{}'),
+    ('real','QEDIT#4','{"state":"SUCCEEDED"}'),
+    ('archive','QEDIT#5','{"state":"PLANNING"}');
+    INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES
+    ('a','real','run','quorum-edit-decided','{}'), ('b','real','run','other','{}');
+    INSERT INTO quorum_dispatches(execution_id,record_key,dispatch_key,request_hash,claim_hash,expires_at,started)
+    VALUES ('real','QEDIT#4','k','h','h',now()-interval '1 day',true)`);
+  await withQuorumDrain(pool, async (counts) => {
+    expect(await counts()).toEqual({ edits: 3, signals: 1, dispatches: 1 });
+  });
+});
