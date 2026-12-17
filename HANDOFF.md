@@ -102,9 +102,9 @@ revision. The published checkout contains migrations through
   The application deployer checkpoints OneDeploy IDs in a private versioned
   blob. Manual recovery and rollback verify the approved source and target.
   The protected readiness stage checks a retained pool rollback against
-  PostgreSQL, the task hub, both pools and a saved Terraform plan. Restore
-  repeats those checks and can resume after an interrupted switch or ZIP
-  deployment.
+  PostgreSQL, task hub instances and queues, both pools and a saved
+  Terraform plan. Restore repeats those checks and can resume after an
+  interrupted switch or ZIP deployment.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -222,8 +222,10 @@ retained candidates and interrupted submissions. The
 covers retained worker selection and the separate `quorum-pool-restore`
 environment. The [drain and readiness guide](docs/development/azure-platform.md#quorum-drain-verification-and-rollback-readiness)
 covers the optional verifier identity, reporting view and protected
-`QUORUM_DRAIN_BINDING`. A manual hash acknowledgement no longer authorizes
-a pool restore. Preview leaves the release journal and deployment untouched.
+`QUORUM_DRAIN_BINDING`. Existing verifier setups need queue service Reader
+access and a refreshed binding with `partition_count`. Rollback requires
+the exact queue inventory and zero messages before and after the instance
+scan. Preview leaves the release journal and deployment untouched.
 Pool creation, egress changes and cleanup remain independent.
 Keep `QUORUM_RELEASES_ENABLED` and `QUORUM_POOL_RESTORE_ENABLED` unset.
 The manual workflow has no deployment authority in this code-only scope.
@@ -248,6 +250,17 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum queue verification and rollback hardening through `2ef0ad98`
+passed 174 focused runtime tests, 163 release and packaging tests and
+21 Terraform mock plans on 2026-12-17. An in-memory Azurite queue
+check covered two empty scans and blocked delayed control and visible
+work-item messages. ARM inventory, federation, the Instances table and
+sessions were simulated. Local tests reproduced work arriving after a
+reservation, route drift between ZIPs and mismatched partial switches.
+All four Azure builds, formatting and secret checks passed. Lint and
+dependency checks had 93 and 37 warnings respectively with zero errors.
+Live Azure grants and provider behavior remain unqualified.
 
 Quorum drain verification through `019ff5b2` passed 166 focused runtime
 tests, 152 release and packaging tests and 20 Terraform mock plans on

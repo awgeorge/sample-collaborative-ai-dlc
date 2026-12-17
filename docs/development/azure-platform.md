@@ -1570,12 +1570,23 @@ an independently drained and restored route.
 infrastructure update with the dedicated hub already initialized. These
 steps are independent of the release workflow.
 
+Keep the jobs account's queue service dedicated to this Quorum hub.
+`quorum_host.partition_count` accepts 1–16 control partitions. The
+default of four preserves the existing controller settings and journal
+fingerprints. Terraform sets the Functions
+[partition count](https://learn.microsoft.com/en-us/azure/azure-functions/durable-functions/durable-functions-host-json-settings)
+override for other counts. Choose the count when creating the hub.
+Changing it requires a new hub and a separately planned migration.
+
 1. Configure `quorum_drain_verifier` with a dedicated federated application
    `client_id` and service principal `object_id`. Terraform grants Storage
-   Table Data Reader on the hub's Instances table and Azure ContainerApps
-   Session Executor on each configured pool. The latter can operate
-   sessions. Restrict this identity to the protected runner. Verification
-   only [lists sessions](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#list-all-sessions-in-a-pool).
+   Table Data Reader on the hub's Instances table and Reader on the jobs
+   account's `queueServices/default` resource. This supplies
+   [queue metadata access](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)
+   without message permissions. The verifier also gets Azure ContainerApps
+   Session Executor on each configured pool. That role can operate sessions.
+   Restrict this identity to the protected runner. Verification only
+   [lists sessions](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#list-all-sessions-in-a-pool).
 2. In the dedicated `aidlc` database, have the schema owner install
    `infra/azure/quorum-drain.sql` after migration 020. Map the verifier's
    Entra principal to the `database_user` in the `quorum_drain` output.
@@ -1586,10 +1597,16 @@ steps are independent of the release workflow.
 3. Protect `quorum-pool-restore` with independent review and authorize its
    OIDC subject for both the application deployer and verifier. Keep
    `AZURE_CLIENT_ID` set to the deployer. The ephemeral runner needs private
-   access to PostgreSQL, Table Storage, both pools, the existing
+   access to PostgreSQL, Table and Queue Storage, both pools, the existing
    [Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
    provider resources and application settings. Keep state, plans, settings
    and credentials out of logs and artifacts.
+
+For an existing verifier, review the queue service assignment and refresh
+`QUORUM_DRAIN_BINDING` from the updated `quorum_drain` output before
+running either stage. Older bindings lack `partition_count` and fail
+verification. The protected Terraform inputs must identify the same hub,
+partition count and verifier client. Separate tracking stores are unsupported.
 
 **Approved inputs.** Keep both repository switches unset until authorized.
 `readiness` requires `QUORUM_RELEASES_ENABLED=true`. Only `restore` also
@@ -1630,6 +1647,16 @@ The following evidence must be clear before and after planning.
   has status `Completed`, `Failed`, `Canceled` or `Terminated`. The scan
   requests only `RuntimeStatus` and follows continuation keys for up to
   100 pages. Keep the hub dedicated to Quorum.
+- The [queue inventory](https://learn.microsoft.com/en-us/rest/api/storagerp/queue/list?view=rest-storagerp-2025-06-01)
+  must contain one `<hub>-workitems` queue and one `<hub>-control-NN`
+  queue per partition. The hub name is lowercase and numbering starts
+  at `00`. Missing, duplicate, extra or foreign queues and incomplete
+  inventories block the run.
+  The verifier reads [queue metadata](https://learn.microsoft.com/en-us/rest/api/storageservices/get-queue-metadata)
+  with `HEAD` before and after the instance and session scans. Each
+  `x-ms-approximate-messages-count` must be zero. A positive count can
+  overstate work. Wait for the original route to drain and retry. Never
+  peek, dequeue or clear messages to make a release pass.
 - Both source and destination session listings confirm zero sessions.
   Unavailable, unauthorized or incomplete evidence blocks the run. The
   checks report aggregate counts and occupancy flags without payloads or
@@ -1643,21 +1670,27 @@ change only the pool origin on the stopped model and API sites. Drift
 or unrelated writes halt the run. The preview checks the journal ETag
 again and returns `ready`, both hashes, the destination, `switchRequired`
 and drain evidence. It never applies the plan, reserves the journal or
-uploads packages. This is a point-in-time observation. The Instances table
-can lag the runtime, and the check does not inspect internal storage queues.
+uploads packages. The drain evidence includes `queuesChecked` and `queued`.
+With the default hub, a successful check reports five queues and zero
+messages. This is a point-in-time observation across independent services.
+Keep the sites stopped and exclude competing infrastructure changes.
 
 **Restore.** A preview grants no authority to apply. Dispatch `restore`
 with the same protected inputs for fresh verification. The runner reserves
-the rollback just before applying the inspected plan, verifies the output
-and reads back both routes. It repeats the drain checks before each new
-ZIP submission and before the final receipt. Accepted operation IDs are
-checkpointed immediately. Loss of the verifier connection halts further
-verification. A failure after the switch can leave a pending restoration.
+the rollback and rechecks the drain, stopped hosts, routes and journal
+version before applying the inspected plan. It verifies the deployment
+and drain outputs, then checks both pools, drain evidence and live routes
+before each ZIP submission and the final receipt. Accepted operation IDs
+are checkpointed immediately. A failed check after reservation leaves a
+pending restoration. A failed pre-submission check creates no ambiguous
+operation marker.
 
 **Retry the same `restore` dispatch** with the same source binding and
 approvals after interruption. A pending restoration with an empty operation
 list means the switch was reserved before the first ZIP. A retry can
 finish a partial switch or verify an already restored configuration.
+Each host's starting pool must match its own entry in the saved plan
+and stay unchanged through the pre-apply checks.
 An ambiguous ZIP submission still requires operator reconciliation.
 After success, persist A's `quorum.active_worker_digest` in the authoritative
 deployment inputs and refresh the application environment's binding before
@@ -1665,11 +1698,11 @@ the next release. The workflow updates Terraform state and leaves the
 independent configuration store untouched.
 
 Local checks use fixture OCI files, the registry and Blob SDKs with
-in-memory transports, disposable PostgreSQL, mocked ARM, Table, session
-and SCM requests, Terraform mock plans and a simulated restore executor.
-Live state access, provider updates,
-image builds, scans, OIDC trust, private registry publication, pool image
-pulls and deployment behavior still need qualification.
+in-memory transports, disposable PostgreSQL, mocked ARM, Table, Queue,
+session and SCM requests, Terraform mock plans and a simulated restore
+executor. Live state access, provider updates, queue permissions, image
+builds, scans, OIDC trust, private registry publication, pool image pulls
+and deployment behavior still need qualification.
 
 ```bash
 node scripts/run-tooling-tests.mjs scripts/test/quorum-release-*.test.mjs scripts/test/azure-functions-*.test.mjs scripts/test/quorum-worker-package.test.mjs
