@@ -1,0 +1,16 @@
+# Build from the generated linux/amd64 context only.
+FROM node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+WORKDIR /opt/intent
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-fund --no-audit \
+    && test -x node_modules/@github/copilot-linux-x64/copilot \
+    && npm cache clean --force
+COPY index.js runtime-version ./
+COPY mcp/gateway-proxy.js mcp/stdio-relay.js ./mcp/
+COPY prompts/mcp-execution-annex.md prompts/invoke-dialect-annex.md ./prompts/
+ENV RUNTIME_MCP_CREDENTIALS=gateway_only
+USER node
+EXPOSE 8080
+ENTRYPOINT ["node", "/opt/intent/index.js"]

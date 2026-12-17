@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { packageIntentWorker } from '../package-intent-worker.mjs';
+
+test('the isolated worker starts from a reproducible standalone context with only the pinned CLI', async (t) => {
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), 'intent build '));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const dir = path.join(root, 'worker');
+  const version = await packageIntentWorker(dir);
+  assert.match(version, /^[a-f0-9]{64}$/);
+  assert.equal(await packageIntentWorker(path.join(root, 'other')), version);
+  const read = (file) => readFile(path.join(dir, file), 'utf8');
+  const cli = '@github/copilot-linux-x64';
+  const lock = JSON.parse(await read('package-lock.json'));
+  assert.deepEqual(Object.keys(lock.packages), ['', 'node_modules/' + cli]);
+  const reviewed = JSON.parse(
+    await readFile(new URL('../../package-lock.json', import.meta.url), 'utf8'),
+  ).packages;
+  const binary = lock.packages['node_modules/' + cli];
+  assert.equal(binary.version, reviewed[''].devDependencies['@github/copilot']);
+  assert.equal(binary.integrity, reviewed['node_modules/' + cli].integrity);
+  assert.equal(binary.optional, undefined);
+  const docker = await read('Dockerfile');
+  assert.match(docker, /FROM node:.+@sha256:[0-9a-f]{64}/);
+  assert.match(docker, /USER node\nEXPOSE 8080/);
+  assert.doesNotMatch(docker, /COPY \. |ADD |--mount=type=secret/);
+  assert.match(await read('.dockerignore'), /^\*\n/);
+  const { loadIntentWorker } = await import(pathToFileURL(path.join(dir, 'index.js')));
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const env = {
+    INTENT_GATEWAY_ORIGIN: 'https://data.azurewebsites.net',
+    INTENT_BROKER_ORIGIN: 'https://tokens.azurewebsites.net',
+    INTENT_SESSION_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    RUNTIME_MCP_CREDENTIALS: 'gateway_only',
+  };
+  await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+  const folder = path.join(dir, 'node_modules', cli);
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, 'copilot'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  for (const change of [
+    { INTENT_SESSION_PUBLIC_KEY: env.INTENT_SESSION_PUBLIC_KEY + '!' },
+    { INTENT_GATEWAY_ORIGIN: 'http://gateway.azurewebsites.net' },
+    { INTENT_GATEWAY_ORIGIN: 'https://gateway.azurewebsites.net/other' },
+    { INTENT_BROKER_ORIGIN: env.INTENT_GATEWAY_ORIGIN },
+    { INTENT_BROKER_ORIGIN: 'https://user@tokens.azurewebsites.net' },
+    { RUNTIME_MCP_CREDENTIALS: 'allow' },
+    { IDENTITY_ENDPOINT: 'injected' },
+    { AZURE_CLIENT_ID: 'injected' },
+    { COPILOT_PROVIDER_BASE_URL: 'injected' },
+    { AWS_ACCESS_KEY_ID: 'injected' },
+    { GITHUB_TOKEN: 'injected' },
+    { ENGINE_DATA_FUNCTION: 'injected' },
+  ])
+    await assert.rejects(loadIntentWorker({ ...env, ...change }));
+  const server = await loadIntentWorker(env);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  assert.equal((await fetch(origin + '/health')).status, 204);
+  const response = await fetch(origin + '/intent/challenge', { method: 'POST' });
+  const { challenge, ...profile } = await response.json();
+  assert.match(challenge, /^[a-f0-9]{64}$/);
+  assert.deepEqual(profile, {
+    runtimeVersion: version,
+    engineEndpoint: env.INTENT_GATEWAY_ORIGIN + '/api/intent/engine',
+    mcpEndpoint: env.INTENT_GATEWAY_ORIGIN + '/api/intent/mcp',
+    copilotEndpoint: env.INTENT_BROKER_ORIGIN + '/api/intent/copilot',
+  });
+  // Discovery stays local. This exercises the bundled SDK in a child whose
+  // module search path cannot see the development dependency tree.
+  const client = new Client({ name: 'test', version: '1' });
+  t.after(() => client.close());
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(dir, 'mcp/gateway-proxy.js')],
+      cwd: dir,
+      env: {
+        AIDLC_INTENT_GATEWAY: 'copilot',
+        AIDLC_MCP_GATEWAY_URL: profile.mcpEndpoint,
+        AIDLC_MCP_GATEWAY_GRANT: 'fixture',
+        V2_EXECUTION_ID: 'intent',
+        V2_INTENT_ID: 'intent',
+        V2_PROJECT_ID: 'project',
+        V2_STAGE_ID: 'plan',
+        V2_STAGE_INSTANCE_ID: 'plan0',
+        V2_MCP_ROLE: 'author',
+      },
+    }),
+  );
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).toSorted(), [
+    'ask_question',
+    'create_artifact',
+    'send_output',
+  ]);
+  await rm(path.join(dir, 'prompts', 'mcp-execution-annex.md'));
+  await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+});
