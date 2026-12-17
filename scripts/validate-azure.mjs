@@ -1,19 +1,64 @@
+import assert from 'node:assert/strict';
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { azureQuorumConfiguration } from '../lambda/azure-api/config.js';
+import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
+
+function verifyQuorumPlan(plan) {
+  const controller = plan.output_changes.quorum_controller_settings.after;
+  const host = plan.resource_changes.find(
+    (resource) =>
+      resource.type === 'azurerm_function_app_flex_consumption' && resource.name === 'quorum',
+  ).change.after;
+  assert.equal(azureQuorumConfiguration(controller), undefined);
+  assert.equal(host.app_settings.AZURE_QUORUM_ENABLED, 'false');
+  // Exercise both parsers on copies of the mocked settings. There is no
+  // Functions registration, network client or enabled deployment here.
+  const api = azureQuorumConfiguration({ ...controller, AZURE_QUORUM_ENABLED: 'true' });
+  const model = quorumModelConfiguration(
+    {
+      ...host.app_settings,
+      AZURE_QUORUM_ENABLED: 'true',
+      QUORUM_MODEL_ORIGIN: 'https://' + host.default_hostname,
+    },
+    {
+      name: host.app_settings.QUORUM_HUB_NAME,
+      account: host.app_settings.QUORUM_STORAGE_ACCOUNT,
+    },
+  );
+  assert.ok(model.session);
+  assert.deepEqual(
+    api,
+    model,
+    'Controller and private Quorum host must resolve the same dispatch route',
+  );
+}
+
 const source = fileURLToPath(new URL('../infra/azure/', import.meta.url));
 const temporary = await mkdtemp(path.join(tmpdir(), 'aidlc-azure-validate-'));
-const run = (args) =>
+const run = (args, onEvent) =>
   new Promise((resolve, reject) => {
     const child = spawn('terraform', [`-chdir=${temporary}`, ...args], {
-      stdio: 'inherit',
+      stdio: onEvent ? ['ignore', 'pipe', 'inherit'] : 'inherit',
       shell: false,
     });
+    if (onEvent) {
+      const lines = createInterface({ input: child.stdout });
+      lines.on('line', (line) => {
+        try {
+          onEvent(JSON.parse(line));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    }
     child.once('error', reject);
-    child.once('exit', (code) =>
+    child.once('close', (code) =>
       code === 0 ? resolve() : reject(new Error(`Terraform validation exited with ${code}`)),
     );
   });
@@ -21,6 +66,7 @@ try {
   for (const name of [
     'main.tf',
     'quorum.tf',
+    'quorum-host.tf',
     'variables.tf',
     'outputs.tf',
     'versions.tf',
@@ -34,7 +80,18 @@ try {
   );
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
-  await run(['test', '-filter=tests/foundation.tftest.hcl', '-no-color']);
+  let hostPlan;
+  await run(['test', '-filter=tests/foundation.tftest.hcl', '-json', '-verbose'], (event) => {
+    if (event.test_plan) {
+      if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
+    } else {
+      console.log(event['@message']);
+      if (event.diagnostic?.detail) console.error(event.diagnostic.detail);
+    }
+  });
+  assert.ok(hostPlan, 'Missing mocked Quorum host plan');
+  verifyQuorumPlan(hostPlan);
+  console.log('Quorum host and controller configurations match.');
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }
