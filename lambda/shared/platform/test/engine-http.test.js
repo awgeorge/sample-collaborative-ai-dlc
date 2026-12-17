@@ -1277,6 +1277,8 @@ it('keeps controller writes out of the worker store without blocking stage evide
     'v2.learning.recorded',
     'v2.quorum_edit.decided',
     'v2.quorum_edit.succeeded',
+    'v2.units.skeleton_approved',
+    'v2.units.skeleton_revision_requested',
     'v2.units.batch_approved',
     'v2.units.batch_revision_requested',
   ]) {

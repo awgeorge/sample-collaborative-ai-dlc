@@ -2813,10 +2813,7 @@ export const runParallelSection = async (segment, toolkit) => {
   // the accept-as-is escape hatch appears. Never a terminal reject.
   if (!skeletonAlreadyApproved && !skeletonCeremonyOff) {
     for (let revision = 0; laneState.get(skeleton) === 'MERGED';) {
-      const options =
-        revision >= 3
-          ? ['approve', 'request-changes', 'accept-as-is']
-          : ['approve', 'request-changes'];
+      const options = batchGateOptions(revision);
       const skeletonGate = await awaitEngineGate(ctx, toolkit, {
         name: revision ? `skeleton-${sk}-v${revision}` : `skeleton-${sk}`,
         unitSlug: skeleton,

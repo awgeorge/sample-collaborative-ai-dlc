@@ -215,6 +215,8 @@ export const createStoreGateway = ({
           'v2.gate.override',
           'v2.stage.validated',
           'v2.learning.recorded',
+          'v2.units.skeleton_approved',
+          'v2.units.skeleton_revision_requested',
           'v2.units.batch_approved',
           'v2.units.batch_revision_requested',
         ].includes(args[0].type))

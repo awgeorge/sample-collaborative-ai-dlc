@@ -96,6 +96,7 @@ export function createHumanTaskRepository({
         'kind',
         'validation',
         'batch',
+        'skeleton',
         'prompt',
         'options',
         'questions',
@@ -114,7 +115,8 @@ export function createHumanTaskRepository({
       const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
       if (
         !HUMAN_TASK_KINDS.includes(input.kind) ||
-        (input.batch !== undefined && input.validation !== undefined) ||
+        [input.batch, input.skeleton, input.validation].filter((value) => value !== undefined)
+          .length > 1 ||
         (input.validation !== undefined &&
           (input.kind !== 'validation' ||
             Boolean(input.laneGate) !== (input.unitSlug != null) ||
@@ -148,8 +150,11 @@ export function createHumanTaskRepository({
           item.validationRequestHash = validationRequestHash(definition(item), input.validation);
           if (!saved) Object.assign(item, await prepareValidation(db, input, stage));
         }
-        if (input.batch !== undefined) {
-          item.batchRequestHash = validationRequestHash(definition(item), input.batch);
+        if (input.batch !== undefined || input.skeleton !== undefined) {
+          item.batchRequestHash = validationRequestHash(
+            definition(item),
+            input.skeleton === undefined ? input.batch : { skeleton: input.skeleton },
+          );
           if (!saved) Object.assign(item, await prepareBatch(db, meta, input));
         }
         if (!saved) await insertGate(db, meta, item, !item.laneGate);

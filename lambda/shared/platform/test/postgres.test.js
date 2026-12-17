@@ -859,6 +859,76 @@ describe('parallel batch review', () => {
     return { gate, id, merge, unitPlan, open, answer, resume };
   }
 
+  const sectionStages = [{ parallelSection: 0, policy: { skeleton: 'on' } }];
+  const openSkeleton = (f, fields = {}, unitSlug = 'api') =>
+    platform.controllerActivities.openEngineGate({
+      ...f.gate,
+      kind: 'approval',
+      unitSlug,
+      skeleton: { unitPlan: f.unitPlan, sectionStages, ...fields },
+    });
+
+  it('reviews the merged walking skeleton alone and consumes the exact section once', async () => {
+    const f = await prepare();
+    await f.merge('api', ['first']);
+    await expect(openSkeleton(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('api');
+    await expect(openSkeleton(f, {}, 'ui')).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    for (const stages of [
+      [],
+      [{ parallelSection: 1 }],
+      [{ parallelSection: 0, policy: { skeleton: 'off' } }],
+    ])
+      await expect(openSkeleton(f, { sectionStages: stages })).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+    await Promise.all([openSkeleton(f), openSkeleton(f)]);
+    expect(await platform.execution.getExecution(f.id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: f.gate.humanTaskId,
+    });
+    expect(await f.answer('accept-as-is')).toBeNull();
+    await f.merge('ui');
+    expect(await f.answer('approve')).toBeTruthy();
+    await expect(f.resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await expect(f.resume({ unitSlug: 'api', sectionIndex: 1 })).rejects.toMatchObject({
+      code: 'CONDITION_FAILED',
+    });
+    await Promise.all([f.resume({ unitSlug: 'api' }), f.resume({ unitSlug: 'api' })]);
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      {
+        eventType: 'v2.units.skeleton_approved',
+        unitSlug: 'api',
+        sectionIndex: 0,
+        detail: { choice: 'approve', decidedBy: 'reviewer' },
+      },
+    ]);
+    expect(await openSkeleton(f)).toEqual({ humanTaskId: f.gate.humanTaskId });
+    await expect(openSkeleton(f, { revision: 1 })).rejects.toMatchObject({
+      code: 'CONDITION_FAILED',
+    });
+    expect(await platform.execution.listReceipts(f.id)).toEqual([]);
+  });
+
+  it('rechecks the solo integration on resume even at the revision limit', async () => {
+    const f = await prepare();
+    await openSkeleton(f, { revision: 3 });
+    expect(await f.answer('accept-as-is')).toBeTruthy();
+    await f.merge('api', ['first']);
+    await expect(f.resume({ unitSlug: 'api' })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect(await platform.execution.listEvents(f.id)).toEqual([]);
+  });
+
+  it('keeps a requested skeleton revision distinct from approval', async () => {
+    const f = await prepare();
+    await openSkeleton(f);
+    await f.answer({ decision: 'request-changes', feedback: 'Revise the design' });
+    await f.resume({ unitSlug: 'api' });
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      { eventType: 'v2.units.skeleton_revision_requested' },
+    ]);
+  });
+
   it('checks both repositories for every lane in the current wave and consumes one decision', async () => {
     const f = await prepare();
     await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
