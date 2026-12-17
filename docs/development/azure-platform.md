@@ -1500,17 +1500,42 @@ The standalone `--publish-stopped` command bypasses this history. Keep it
 off journal-managed sites.
 
 **Choose the source and target.** Keep the apps stopped and dispatch
-disabled. Review both hashes in the protected `quorum-applications`
-environment. Hashes below are SHA-256 values of the original `release.json`
-files. Supply the target's original prepare run as `candidate_run_id`.
+disabled. Review both hashes in the protected environment for that stage.
+Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
+`rollback` and `recover`. Hashes below are SHA-256 values of the original
+`release.json` files. Supply the target's original prepare run as
+`candidate_run_id`.
 
 | Situation                             | Stage          | `QUORUM_RELEASE_FROM` | `QUORUM_APPROVED_SHA256` |
 | ------------------------------------- | -------------- | --------------------- | ------------------------ |
 | First publication of A                | `applications` | `initial`             | A                        |
+| Resume first publication of A         | `recover`      | `initial`             | A                        |
 | Update A to B                         | `applications` | A                     | B                        |
 | Resume interrupted update to B        | `recover`      | A                     | B                        |
 | Restore A after partial or complete B | `rollback`     | B                     | A                        |
 | Resume interrupted rollback to A      | `recover`      | B                     | A                        |
+
+**ZIP-only verification.** Configure `quorum-zip-recovery` with independent
+review and default-branch restrictions. Authorize its OIDC subject for the
+application deployer and the dedicated verifier. Complete the
+[verifier bootstrap](#quorum-drain-verification-and-rollback-readiness)
+first. Use the application deployer for `AZURE_CLIENT_ID`, the destination's
+`quorum_deployment` output for `QUORUM_RELEASE_BINDING` and that foundation's
+`quorum_drain` output for `QUORUM_DRAIN_BINDING`. The standalone publisher
+requires the same approvals and a federated token file. These stages use
+`QUORUM_RELEASES_ENABLED` and have no Terraform step or pool restore opt-in.
+
+The journal identifies the outgoing worker by `QUORUM_RELEASE_FROM`.
+Keep it and the destination pool available for ARM checks and session
+listings. The initial release has only one pool. Each distinct pool must
+be empty. When both records have `pool_settings`, their runtime route
+fingerprints must agree. The stopped API and model must already point to
+the destination. The runner holds the PostgreSQL admission lock, checks
+the database, task hub instances, queues, sessions and stopped routes
+before each new ZIP submission and verifies them again before the final
+receipt. Recovery with all uploads complete and read-only receipt replay
+also require fresh evidence. Failure before a submission preserves the
+prior checkpoint and all accepted operation IDs.
 
 **Recover.** Inspect the journal and the runner's operation IDs first.
 An interrupted worker publication can repeat the digest check in the
@@ -1520,6 +1545,7 @@ attempt is pending, `recover` checks the exact recorded operations and
 skips successful uploads. Only a confirmed `BuildFailed`, `BuildAborted`
 or `RuntimeFailed` on the last operation permits another submission for
 that site. A lost final receipt can be verified again without writes.
+Use `restore` to resume or recheck a Terraform pool restoration.
 
 A null operation ID means the runner checkpointed a submission but could
 not durably confirm its result. Missing, mismatched, timed-out or unknown
@@ -1534,11 +1560,22 @@ complete release. After a complete update, it is the previous verified
 release. Drain work on the original route first. For the ZIP-only
 `rollback` stage, separately restore the target's approved worker digest,
 egress policy and pool origin and refresh the binding. Retain the untagged
-manifest in ACR. The release verifies that manifest and the live pool,
-reconciles any pending operation and
-republishes all three original ZIPs in order. It never changes the pool,
-starts sites, rewinds data or transfers running histories to AWS. Keep the
-original hub and provider available for existing work.
+manifest in ACR. The release verifies that manifest and both live pools,
+reconciles any pending operation and republishes all three original ZIPs
+in order. It never changes the pool, starts sites, rewinds data or transfers
+running histories to AWS. Keep the original hub and provider available
+for existing work.
+
+**Journal compatibility.** A ZIP rollback that replaces a partial update
+preserves the displaced worker in `zip_source` on the pending attempt and
+receipt. This contains the source hash, worker digest, pool origin and any
+recorded pool settings. Use the updated release tools together because
+older journal readers reject the extra field. Records predating
+`pool_settings` can still use ZIP recovery if the required workers can be
+identified and verified. An older interrupted rollback that lost the
+displaced worker and has no matching retained release fails closed.
+Reconcile the source against versioned journal history under change control
+before retrying. Never substitute an arbitrary pool URL.
 
 If the Actions artifact has expired, the standalone publisher can use an
 independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
@@ -1552,21 +1589,22 @@ worker and rolls back the three ZIPs in one dispatch. It requires two
 different workers with matching egress, runtime settings and signing key.
 Each release must have a journal record with `pool_settings`, including
 its session limit and the fingerprints of the runtime and public key.
-Earlier records remain usable for the ZIP-only path. Missing pools, a
-changed hub or network policy, and unjournaled releases need a separately
-reviewed infrastructure change. Restore cannot create or delete a pool,
-change roles or disable the foundation lock.
+Earlier records may qualify for ZIP-only recovery as described above.
+Missing pools, a changed hub or network policy, and unjournaled releases
+need a separately reviewed infrastructure change. Restore cannot create
+or delete a pool, change roles or disable the foundation lock.
 
 ### Quorum drain verification and rollback readiness
 
 Use `readiness` to check whether a retained worker and its three ZIPs can
-be restored. Both `readiness` and `restore` run the same checks. Neither
-stage stops sites, finishes edits, cancels sessions or clears queues.
+be restored with a Terraform switch. Both `readiness` and `restore` run
+the same checks. The [ZIP-only stages](#quorum-release-recovery-and-rollback)
+use the same drain evidence on an already configured destination. None of
+these stages stops sites, finishes edits, cancels sessions or clears queues.
 Let work finish on the original route, then keep all three sites stopped
-and dispatch disabled. The separate ZIP-only `rollback` path still requires
-an independently drained and restored route.
+and dispatch disabled.
 
-**Verifier bootstrap.** Before either dispatch, arrange a reviewed
+**Verifier bootstrap.** Before a guarded dispatch, arrange a reviewed
 infrastructure update with the dedicated hub already initialized. These
 steps are independent of the release workflow.
 
@@ -1594,8 +1632,10 @@ Changing it requires a new hub and a separately planned migration.
    `public.aidlc_schema` and `public.quorum_drain_status` only. The view
    exposes three counts. Keeping it outside the migration history preserves
    the checksums and version count expected by retained ZIPs.
-3. Protect `quorum-pool-restore` with independent review and authorize its
-   OIDC subject for both the application deployer and verifier. Keep
+3. Protect `quorum-pool-restore` for the Terraform stages and
+   `quorum-zip-recovery` for ZIP-only operations. Require independent
+   review and authorize the OIDC subject of each environment in use for
+   both the application deployer and verifier. Keep
    `AZURE_CLIENT_ID` set to the deployer. The ephemeral runner needs private
    access to PostgreSQL, Table and Queue Storage, both pools, the existing
    [Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
@@ -1604,9 +1644,10 @@ Changing it requires a new hub and a separately planned migration.
 
 For an existing verifier, review the queue service assignment and refresh
 `QUORUM_DRAIN_BINDING` from the updated `quorum_drain` output before
-running either stage. Older bindings lack `partition_count` and fail
-verification. The protected Terraform inputs must identify the same hub,
-partition count and verifier client. Separate tracking stores are unsupported.
+running any of these stages. Older bindings lack `partition_count` and
+fail verification. For `readiness` and `restore`, the protected Terraform
+inputs must identify the same hub, partition count and verifier client.
+Separate tracking stores are unsupported.
 
 **Approved inputs.** Keep both repository switches unset until authorized.
 `readiness` requires `QUORUM_RELEASES_ENABLED=true`. Only `restore` also

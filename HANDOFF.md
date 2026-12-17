@@ -100,7 +100,9 @@ revision. The published checkout contains migrations through
   workflow binds an OCI worker and three ZIPs to one release manifest,
   with separate image publisher and application deployment identities.
   The application deployer checkpoints OneDeploy IDs in a private versioned
-  blob. Manual recovery and rollback verify the approved source and target.
+  blob. ZIP-only recovery and rollback verify both workers and drain
+  evidence before uploads and final receipts. A partial rollback keeps
+  the displaced pool identity for retry.
   The protected readiness stage checks a retained pool rollback against
   PostgreSQL, task hub instances and queues, both pools and a saved
   Terraform plan. Restore repeats those checks and can resume after an
@@ -217,7 +219,11 @@ and staged release. The worker digest must be pinned by a separately
 approved infrastructure change before the applications stage. The
 [recovery and rollback guide](docs/development/azure-platform.md#quorum-release-recovery-and-rollback)
 covers the new `journal_url` binding, protected `QUORUM_RELEASE_FROM` value,
-retained candidates and interrupted submissions. The
+retained candidates and interrupted submissions. ZIP-only `recover` and
+`rollback` require the protected `quorum-zip-recovery` environment,
+destination binding and drain verifier. Updated journal readers understand
+`zip_source` on rollbacks over partial updates. Missing source history
+requires reconciliation. The
 [pool restoration guide](docs/development/azure-platform.md#quorum-worker-pool-restoration)
 covers retained worker selection and the separate `quorum-pool-restore`
 environment. The [drain and readiness guide](docs/development/azure-platform.md#quorum-drain-verification-and-rollback-readiness)
@@ -250,6 +256,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum ZIP-only rollback and recovery through `0f94adb3` passed 169
+local release and packaging tests on 2026-12-17. The simulated release
+covered a busy displaced pool, queued work between uploads, stale
+checkpoints, initial recovery and replay with no uploads remaining.
+Actionlint and formatting passed. Lint and dependency checks reported 93
+and 37 warnings with zero errors. The new protected environment, OIDC
+trust, private connectivity and live deployments remain unqualified.
 
 Quorum queue verification and rollback hardening through `2ef0ad98`
 passed 174 focused runtime tests, 163 release and packaging tests and
