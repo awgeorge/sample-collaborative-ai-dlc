@@ -93,9 +93,10 @@ revision. The published checkout contains migrations through
   private model endpoint checks per-user Copilot consent and stores temporary
   dispatch receipts. The opt-in Copilot runner signs one turn for a
   disposable worker and attempts session cleanup on every exit. Local
-  tests simulate the pool and model. Optional Terraform defines the pool,
-  a stopped private Function App, token-only vault, identities and task hub.
-  The packaged bootstrap and controller agree on the mocked deployment route.
+  tests simulate the pool and model. Optional Terraform defines restricted
+  egress, three stopped private Function Apps, a token-only vault, identities
+  and task hub. Local checks cover the packaged hosts, approved ZIP digests
+  and simulated OneDeploy success and failure paths.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -130,8 +131,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
-  capture, autonomous stage approvals, durable gate answer delivery and
-  restricted Quorum egress and application deployment.
+  capture, autonomous stage approvals and durable gate answer delivery.
+- Worker image publication and full release automation.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -143,8 +144,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
 **Implemented components still needing actual configuration/qualification:**
 
 Entra browser/API identity, per-user OAuth/Copilot entitlement, Key Vault,
-Blob/Web PubSub, Quorum container isolation and egress, infrastructure and managed service
-integration. Local tests and mocked Terraform plans do not establish this.
+Blob/Web PubSub, Quorum container isolation and egress, private Functions
+publication, infrastructure and managed service integration. Local tests
+and mocked Terraform plans do not establish this.
 
 The runtime isolation proof is particularly important: pool-wide management
 credentials must not reach agent workers, worker identity/egress must meet the
@@ -192,9 +194,11 @@ covers the signed session protocol, pinned pool and key, worker packaging
 and offline CLI regression check. The
 [Quorum pool and bootstrap guide](docs/development/azure-platform.md#quorum-pool-and-hosted-bootstrap)
 covers the optional Terraform inputs and separate controller, consent and
-database outputs. Worker egress and hosted dispatch stay disabled. Drain
-active edits before changing pools or vaults. Existing connections require
-fresh consent when switching to the token-only vault.
+database outputs. [Restricted egress](docs/development/azure-platform.md#restricted-quorum-egress)
+defaults off. [Functions packaging and deployment](docs/development/azure-platform.md#quorum-functions-packages-and-deployment)
+keeps publication separate from builds. All sites and hosted dispatch stay
+disabled. Drain active edits before changing pools, egress or vaults.
+Existing connections require fresh consent when switching to the token-only vault.
 Preserve v1 activity order and keep the
 original hub and route available until active edits drain. Worker grants are
 unchanged. Hosted deployment, inference and recovery checks remain deferred.
@@ -219,6 +223,16 @@ unchanged. Hosted deployment, inference and recovery checks remain deferred.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum egress and application wiring through `5d946322` passed 12
+Terraform mock plans, 21 packaging and deployment tests, and 367 focused
+tests across 24 files on 2026-12-17. The runtime checks used Node 22,
+a temporary Vitest configuration and disposable loopback PostgreSQL 17.7.
+Repeat offline builds produced matching ZIP digests. Lint and dependency
+checks reported 93 and 37 warnings respectively with zero errors. No
+image, application or infrastructure was published or deployed. Confirm
+session routing and stopped-site publication in a separately approved
+environment before relying on either.
 
 Quorum pool and private bootstrap changes through `42aad3ba` passed 367
 focused tests across 24 files on 2026-12-17 with Node 22, a temporary

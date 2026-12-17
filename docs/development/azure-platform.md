@@ -1248,12 +1248,12 @@ session termination, the Linux image and per-user entitlement.
 
 ### Quorum pool and hosted bootstrap
 
-The optional Terraform in `infra/azure/quorum.tf` and
-`infra/azure/quorum-host.tf` describes a private qualification environment.
-Both inputs default to null. The base foundation creates no Quorum resources.
-Even with both inputs set, the Function App is stopped, dispatch settings
-are false and workers have no outbound access. The plan cannot run
-Copilot inference.
+The optional Terraform in `infra/azure/quorum*.tf` describes a private
+qualification environment. The inputs `quorum`, `quorum_host` and
+`quorum_applications` default to null. The base foundation creates no
+Quorum resources. All configured Function Apps stay stopped. The controller
+and model have `AZURE_QUORUM_ENABLED=false`. Egress defaults to disabled.
+Terraform does not publish code or start inference.
 
 **Pool.** The `quorum` input takes an immutable `worker_digest` in
 `sha256:<64 lowercase hex digits>` form and a positive integer
@@ -1285,17 +1285,100 @@ the broker writes user tokens.
 | `quorum_consent_settings`    | Consent broker settings for the dedicated token vault and OAuth client      |
 | `quorum_database_principal`  | Name and object ID for explicit Entra database bootstrap                    |
 
-Use `npm run test:azure-infra` for a temporary local backend and mocked
-plans. The check parses the planned SPKI key and compares both JavaScript
-route configurations using copies of the settings. It makes no deployment.
+**API and consent.** The optional `quorum_applications` input requires
+`quorum_host`, a bare HTTPS `application_origin`, `oauth_secret_name` and
+a pinned Key Vault `oauth_secret_version`. Supply no secret value. The
+broker uses the frontend's `/auth/copilot/callback` page. Each app has
+a private endpoint, integration subnet, Flex plan, deployment container
+and host account. The API runs as control and the consent app as broker.
+They consume the same settings as the outputs above. The additional
+`quorum_deployment` output identifies the tenant, subscription, deployment
+client, prefix and three site resource IDs. It is null for model-only plans.
 
-**Outstanding work.** Image publication, application deployment, tenant
-app roles, database grants, restricted outbound routing and live pool
-qualification remain separate. The exported settings do not deploy the
-API or consent app. Drain active edits under their original route before
-changing the worker digest, key version, hub or token vault. Preserve the
-old services until recovery is complete. No new schema migration is needed
-beyond 020.
+### Restricted Quorum egress
+
+The [session setting](https://learn.microsoft.com/en-us/azure/container-apps/session-pool)
+is binary. The default `quorum.copilot_egress = "disabled"` retains
+`EgressDisabled` and the original digest-based pool name. Any other supported
+selection adds a dedicated, billable Standard Azure Firewall and static
+outbound IP. The session template depends on the pool subnet's security
+group and [firewall route](https://learn.microsoft.com/en-us/azure/container-apps/use-azure-firewall).
+The image and destination sets determine the new pool origin. There is no
+arbitrary URL input or unrestricted profile.
+
+| Selection    | Copilot HTTPS destination          |
+| ------------ | ---------------------------------- |
+| `standard`   | `api.githubcopilot.com`            |
+| `business`   | `api.business.githubcopilot.com`   |
+| `enterprise` | `api.enterprise.githubcopilot.com` |
+| `individual` | `api.individual.githubcopilot.com` |
+
+Each selection also permits `api.github.com` for the user and token
+exchange. Compare the pinned CLI and entitlement with the
+[GitHub allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)
+during qualification. An unexpected endpoint should fail closed.
+
+The pool and its managed infrastructure share a subnet. Its HTTPS rules
+also permit the Microsoft registry, AKS and identity endpoints listed in
+`quorum-egress.tf`. The security group denies IMDS and other private
+destinations except same-subnet traffic and the private registry's HTTPS
+addresses. The default route uses the firewall with BGP propagation off.
+Each configured Functions subnet gets the same route with separate rules
+for Entra discovery and the Functions extension CDN. Only the consent
+subnet gets both `github.com` and `api.github.com` for OAuth.
+
+This policy filters hostnames. It cannot restrict paths on `api.github.com`
+or distinguish infrastructure from session traffic on the same subnet.
+Before any use, prove that the target region actually routes custom sessions
+through the appliance. Check denied external destinations, DNS, private
+services, metadata, image pulls and CLI traffic inside a disposable session.
+Leave dispatch disabled if any bypass or unexpected fallback is possible.
+
+### Quorum Functions packages and deployment
+
+`npm run package:azure-functions` builds three
+[Flex Consumption packages](https://learn.microsoft.com/en-us/azure/azure-functions/deployment-zip-push)
+in fresh directories. It installs only the selected runtime graph from
+the root lockfile with lifecycle scripts disabled. Each of `azure-quorum`,
+`azure-broker` and `azure-api` gets a `released-package.zip` under
+`lambda/dist/quorum/`. The sibling `sha256.json` lists the package digests.
+Keep the independently approved copy of the digest list separate from
+the candidate packages. Building or testing never publishes a ZIP.
+
+Use `npm run test:azure-infra` for a temporary local backend and mock plans.
+It parses the planned public key, checks target identities and evaluates
+the application settings with the JavaScript configuration parsers.
+The local package and release checks require Node 22, npm and unzip.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/azure-functions-package.test.mjs scripts/test/azure-functions-deployment.test.mjs
+```
+
+**Separate deployment boundary.** Only a separately authorized private
+runner with SCM DNS and network access can use
+`scripts/deploy-azure-functions.mjs`. The explicit `--publish-stopped` mode
+takes the JSON value of `quorum_deployment` and the approved digest list
+as file arguments, in that order. The runner must set
+`AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+`AZURE_FEDERATED_TOKEN_FILE`. It needs site and deployment status read
+access and permission to publish to the three apps.
+
+The command verifies all three ZIPs before authentication and checks
+the private, stopped sites and identities before publishing. It sends
+the verified bytes to each site's OneDeploy endpoint with remote builds
+off, in model, consent and API order. It checks the
+[exact operation](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/get-production-site-deployment-status?view=rest-appservice-2025-05-01)
+and verifies that the site remains stopped. A partial or ambiguous release
+halts. Reconcile submitted operation IDs before retrying. There is no
+automatic rollback, activation or database migration.
+
+**Outstanding work.** Worker image publication, tenant app roles,
+database grants, private DNS and networking, stopped-site OneDeploy
+behavior and session isolation need separate setup or live qualification.
+Drain active edits under the original route before changing the worker
+digest, egress profile, key version, hub or token vault. Preserve the old
+services and network policy until recovery is complete. No new schema
+migration is needed beyond 020.
 
 ### Offline index backfill
 
@@ -1362,11 +1445,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers and mocked private host plans, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum pool isolation and the separate Terraform foundation                                                                                                                                                                                                                                                                                                       |
-| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, controlled Quorum egress and application deployment, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                              |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated private Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                             |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, worker image publication, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                             |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
