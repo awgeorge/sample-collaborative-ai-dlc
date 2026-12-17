@@ -893,6 +893,22 @@ and replaced waits fail the condition. Lane gates preserve the execution's
 other waits. A parked question keeps its stage and conversation intact until
 the worker resumes. Consuming an answer grants no stage approval.
 
+After consuming a sequential validation, the host calls
+`controllerActivities.recordStageApproval` with the captured `projectId`,
+`intentId`, `executionId`, `orchestratorRunId`, `stageInstanceId`, `attempt`
+and `humanTaskId`. It reads the saved decision and reviewer, checks the
+successful dispatch and verifies that the evidence still matches the offer.
+A revision or loop-back returns its decision without writing approval records.
+An unevaluated gate cannot issue an approval.
+
+The stage approval, any sensor override and their timeline events commit
+together. The receipt records the reviewed artifact fingerprints for this
+stage, including unattributed legacy heads, and the learning disposition.
+Retries preserve the first receipt even after later edits. A different
+decision for the same attempt conflicts. Sensor override evidence includes
+the reviewer, bounded reason, affected sensor IDs, results and diagnostics.
+Workers and browser clients cannot invoke this activity.
+
 The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
 once-per-workflow validation gate. After recording the stage approval, the
 trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,

@@ -8,6 +8,7 @@ import {
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
+import { recordStageApproval } from './stage-approval-activity.js';
 import {
   offeredValidationChoice,
   prepareValidation,
@@ -261,6 +262,38 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
             ],
           );
         return saved;
+      });
+    },
+    async recordStageApproval(input) {
+      requireFields(input, [...required, 'stageInstanceId', 'attempt']);
+      const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
+      requireIdentifier(stageInstanceId, 'stageInstanceId');
+      return transaction(pool, async (db) => {
+        const meta = await lockController(db, input);
+        const gate = await read(executionId, `HUMAN#${humanTaskId}`, db);
+        if (
+          meta.status !== 'RUNNING' ||
+          meta.pendingHumanTaskId ||
+          gate?.kind !== 'validation' ||
+          !gate.validationEvidenceHash ||
+          !gate.validationOwnerHash ||
+          !gate.callbackConsumedAt ||
+          !isHumanTaskAnswerStatus(gate.status) ||
+          gate.humanTaskId !== humanTaskId ||
+          gate.executionId !== executionId ||
+          gate.orchestratorRunId !== orchestratorRunId ||
+          gate.stageInstanceId !== stageInstanceId ||
+          gate.stageCallbackId != null ||
+          gate.laneGate ||
+          gate.unitSlug != null ||
+          !Number.isSafeInteger(attempt) ||
+          attempt < 0 ||
+          gate.stageAttempt !== attempt
+        )
+          throw conditionalFailure('Expected a consumed sequential validation gate');
+        const stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
+        if (!matchesAttempt(stage, gate)) throw conditionalFailure('Gate stage attempt changed');
+        return recordStageApproval(db, input, gate, stage, { read, put, clock, ids });
       });
     },
     async resumeHumanTask(input) {

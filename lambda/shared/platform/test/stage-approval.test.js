@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
+import { createPostgresExecutionRepository } from '../postgres/execution.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 
 let pool, platform;
@@ -219,4 +220,247 @@ it('uses the saved checkpoint receipts and actual artifact heads alongside advis
     'sensor_gate_advisory',
   ]);
   expect(gate.options).toEqual(['request-changes', 'override-and-approve']);
+});
+
+const approve = (f, overrides = {}) =>
+  platform.controllerActivities.recordStageApproval({ ...f.input, ...overrides });
+const artifact = (f, id, stageInstanceId, content = 'First draft') =>
+  platform.knowledge.createArtifact(f.scope, {
+    id,
+    artifactType: id,
+    content,
+    provenance: { executionId: f.input.executionId, stageInstanceId },
+  });
+
+it('freezes only reviewed stage inputs once, then records the learning from that receipt', async () => {
+  const f = await fixture();
+  const { executionId, stageInstanceId, humanTaskId } = f.input;
+  await artifact(f, 'design', stageInstanceId);
+  await artifact(f, 'plan', 'another-stage');
+  const [head] = (await platform.knowledge.readCurrentArtifactHeadHashes(f.scope)).filter(
+    (item) => item.stageInstanceId === stageInstanceId,
+  );
+  await f.sensor({ result: 'PASS' });
+  await f.open({ outputArtifacts: ['design'] });
+  await f.answer({ decision: 'approve', learnings: 'Keep a revision history.' });
+  expect(platform.execution.recordStageApproval).toBeUndefined();
+  await expect(approve(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await f.resume();
+  await expect(platform.controllerActivities.recordGateLearning(f.input)).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  const results = await Promise.all([approve(f), approve(f)]);
+  expect(results[0]).toEqual({ ok: true, choice: 'approve' });
+  expect(results[1]).toEqual(results[0]);
+  const receipts = await platform.execution.listReceipts(executionId);
+  expect(receipts).toMatchObject([
+    {
+      kind: 'stage-approval',
+      stageInstanceId,
+      attempt: 1,
+      humanTaskId,
+      choice: 'approve',
+      decidedBy: 'reviewer',
+      decidedByName: 'Ada',
+      boundDigest: (await f.gate()).validationEvidenceHash,
+      detail: {
+        approvedInputs: [{ logicalKey: head.logicalKey, snapshotHash: head.snapshotHash }],
+        approvedInputsScope: { stageInstanceId, sectionIndex: null, unitSlug: null },
+        observedInputsOutOfScope: 1,
+        learnings: 'offered',
+      },
+    },
+  ]);
+  expect(await platform.execution.listEvents(executionId)).toMatchObject([
+    { eventType: 'v2.stage.validated', stageInstanceId },
+  ]);
+  await artifact(f, 'design', stageInstanceId, 'Edited after approval');
+  expect(await approve(f)).toEqual(results[0]);
+  expect(await platform.execution.listReceipts(executionId)).toEqual(receipts);
+  expect(await platform.controllerActivities.recordGateLearning(f.input)).toMatchObject({
+    ok: true,
+  });
+  expect(await platform.knowledge.getLearningRules(f.scope)).toMatchObject([
+    {
+      content: 'Keep a revision history.',
+      recorded_by: 'reviewer',
+    },
+  ]);
+});
+
+it('writes one sensor receipt, approval and audit for a mixed override', async () => {
+  const f = await fixture();
+  await f.sensor();
+  await f.open({ policy: { planApproval: 'required' } });
+  const reason = 'Approved after inspection';
+  await f.answer({ decision: 'override-and-approve', reason: '  ' + reason + '  ' });
+  await f.resume();
+  const { executionId, humanTaskId } = f.input;
+  const results = await Promise.all([approve(f), approve(f)]);
+  expect(results[0]).toEqual({ ok: true, choice: 'override-and-approve' });
+  expect(results[1]).toEqual(results[0]);
+  const rows = await platform.execution.listReceipts(executionId);
+  expect(rows).toHaveLength(2);
+  const common = {
+    attempt: 1,
+    decidedBy: 'reviewer',
+    decidedByName: 'Ada',
+    humanTaskId,
+    choice: 'override-and-approve',
+  };
+  const sensorDetail = {
+    reason,
+    blockingSensorOverride: true,
+    sensorIds: ['lint'],
+    sensors: [{ sensorId: 'lint', result: 'FAIL', reason: 'Check imports' }],
+  };
+  expect(rows.find((row) => row.kind === 'stage-approval')).toMatchObject({
+    ...common,
+    detail: { findingCodes: ['plan_approval_missing'], reason, learnings: 'none' },
+  });
+  expect(rows.find((row) => row.kind === 'sensor-override')).toMatchObject({
+    ...common,
+    detail: { ...sensorDetail, findingCodes: ['sensor_gate_blocking'] },
+  });
+  const events = await platform.execution.listEvents(executionId);
+  expect(events).toHaveLength(2);
+  expect(events.find((event) => event.eventType === 'v2.gate.override')).toMatchObject({
+    actor: 'Ada',
+    detail: {
+      ...sensorDetail,
+      findingCodes: ['plan_approval_missing', 'sensor_gate_blocking'],
+      receiptKinds: ['stage-approval', 'sensor-override'],
+    },
+  });
+});
+
+it('returns a revision without authorizing the stage', async () => {
+  const f = await fixture();
+  await f.sensor();
+  await f.open();
+  await f.answer('request-changes', { status: 'rejected' });
+  await f.resume();
+  expect(await approve(f)).toEqual({ ok: false, reason: 'request-changes' });
+  expect(await platform.execution.listReceipts(f.input.executionId)).toEqual([]);
+  expect(await platform.execution.listEvents(f.input.executionId)).toEqual([]);
+});
+
+it('rolls back the entire override when the final audit write fails and retries from the saved answer', async () => {
+  const f = await fixture();
+  await f.sensor();
+  await f.open();
+  await f.answer({ decision: 'override-and-approve', reason: 'Reviewed the warning' });
+  await f.resume();
+  const original = await f.gate();
+  const { executionId } = f.input;
+  const faulty = createPostgresExecutionRepository(
+    {
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: async (sql, params) => {
+            if (params?.[2]?.eventType === 'v2.stage.validated')
+              throw new Error('Audit write unavailable');
+            return client.query(sql, params);
+          },
+          release: (discard) => client.release(discard),
+        };
+      },
+    },
+    { binding: platform.binding },
+  );
+  await expect(faulty.recordStageApproval(f.input)).rejects.toThrow('Audit write unavailable');
+  expect(await platform.execution.listReceipts(executionId)).toEqual([]);
+  expect(await platform.execution.listEvents(executionId)).toEqual([]);
+  expect(await f.gate()).toEqual(original);
+  expect(await approve(f)).toEqual({ ok: true, choice: 'override-and-approve' });
+  expect(await platform.execution.listReceipts(executionId)).toHaveLength(2);
+  expect(await platform.execution.listEvents(executionId)).toHaveLength(2);
+});
+
+it('cannot upgrade an earlier unevaluated gate into an approval', async () => {
+  const f = await fixture();
+  await platform.controllerActivities.openEngineGate({
+    ...f.input,
+    kind: 'validation',
+    options: ['approve', 'request-changes'],
+  });
+  await f.answer('approve');
+  await f.resume();
+  await expect(approve(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await platform.execution.listReceipts(f.input.executionId)).toEqual([]);
+});
+
+it.each(['sensor', 'artifact', 'callback', 'withdrawal', 'replacement run', 'cancellation'])(
+  'refuses a stale approval after a change to %s',
+  async (change) => {
+    const f = await fixture();
+    const { executionId, stageInstanceId } = f.input;
+    await f.sensor({ result: 'PASS' });
+    await f.open();
+    await f.answer('approve');
+    await f.resume();
+    if (change === 'sensor') await f.sensor();
+    if (change === 'artifact') await artifact(f, 'design', stageInstanceId);
+    if (change === 'callback')
+      await platform.execution.claimStageAttempt({
+        executionId,
+        ownership: { ...f.ownership, stageCallbackId: randomUUID() },
+      });
+    if (change === 'withdrawal')
+      await platform.execution.appendEvent({
+        executionId,
+        stageInstanceId,
+        type: 'v2.plan.changes_requested',
+        actor: 'reviewer',
+      });
+    if (change === 'replacement run')
+      await platform.execution.updateExecution({ executionId, orchestratorRunId: 'replacement' });
+    if (change === 'cancellation')
+      await platform.execution.updateExecution({ executionId, status: 'CANCELLED' });
+    await expect(approve(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect(await platform.execution.listReceipts(executionId)).toEqual([]);
+  },
+);
+
+it('rejects substituted authority and a conflicting existing receipt', async () => {
+  const f = await fixture();
+  await f.sensor({ result: 'PASS' });
+  await f.open();
+  await f.answer('approve');
+  await f.resume();
+  for (const field of [
+    'choice',
+    'decidedBy',
+    'detail',
+    'findings',
+    'producedHeads',
+    'sensorVerdicts',
+  ])
+    await expect(approve(f, { [field]: 'forged' })).rejects.toMatchObject({
+      code: 'UNSUPPORTED_FIELD',
+    });
+  for (const field of [
+    'projectId',
+    'intentId',
+    'humanTaskId',
+    'stageInstanceId',
+    'orchestratorRunId',
+    'attempt',
+  ])
+    await expect(
+      approve(f, { [field]: field === 'attempt' ? 2 : 'different' }),
+    ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  const prior = await platform.execution.putReceipt({
+    executionId: f.input.executionId,
+    kind: 'stage-approval',
+    stageInstanceId: f.input.stageInstanceId,
+    humanTaskId: 'earlier',
+    attempt: 1,
+    choice: 'approve',
+    decidedBy: 'reviewer',
+  });
+  await expect(approve(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await platform.execution.listReceipts(f.input.executionId)).toEqual([prior]);
+  expect(await platform.execution.listEvents(f.input.executionId)).toEqual([]);
 });

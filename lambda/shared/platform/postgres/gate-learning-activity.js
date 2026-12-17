@@ -28,6 +28,7 @@ function requireApproval(input, gate, receipt) {
     receipt.kind !== 'stage-approval' ||
     receipt.stageInstanceId !== stageInstanceId ||
     receipt.attempt !== attempt ||
+    (gate.validationEvidenceHash && receipt.boundDigest !== gate.validationEvidenceHash) ||
     !Array.isArray(gate.options) ||
     !gate.options.includes(receipt.choice) ||
     !['approve', 'override-and-approve', GRANT_AUTONOMY_OPTION].includes(receipt.choice) ||
