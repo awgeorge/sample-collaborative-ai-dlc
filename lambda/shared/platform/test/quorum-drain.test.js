@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createDatabase, migrateDatabase, transaction } from '../postgres/database.js';
 import { admitQuorumEdit, withQuorumDrain } from '../postgres/quorum-drain.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -8,7 +8,7 @@ import { humanArtifactScope } from './artifact-fixture.js';
 
 const database = 'drain_' + randomUUID().replaceAll('-', '');
 let admin, pool, platform;
-beforeAll(async () => {
+beforeEach(async () => {
   const url = new URL(process.env.PLATFORM_TEST_DATABASE);
   admin = createDatabase({ provider: 'local', connectionString: url.href });
   await admin.query(`CREATE DATABASE "${database}"`);
@@ -31,7 +31,7 @@ beforeAll(async () => {
     },
   });
 });
-afterAll(async () => {
+afterEach(async () => {
   await pool?.end();
   await admin?.query(`DROP DATABASE "${database}"`);
   await admin?.end();
@@ -86,4 +86,18 @@ it('counts parked, overdue, unknown and legacy work and even expired dispatches,
   await withQuorumDrain(pool, async (counts) => {
     expect(await counts()).toEqual({ edits: 3, signals: 1, dispatches: 1 });
   });
+});
+
+it('stops verification on a missing view or a lost lock connection without reconnecting', async () => {
+  const db = await pool.connect();
+  await withQuorumDrain({ connect: async () => db }, async (counts) => {
+    expect(await counts()).toEqual({ edits: 0, signals: 0, dispatches: 0 });
+    await db.end();
+    await expect(counts()).rejects.toThrow();
+  });
+  await pool.query('DROP VIEW public.quorum_drain_status');
+  await expect(withQuorumDrain(pool, (counts) => counts())).rejects.toMatchObject({
+    code: '42P01',
+  });
+  await transaction(pool, admitQuorumEdit);
 });
