@@ -84,7 +84,14 @@ const contentBody = (content, artifactType) => {
 
 export function createPostgresArtifactRepository(
   pool,
-  { binding, clock = () => new Date().toISOString(), ids = randomUUID, library, roles } = {},
+  {
+    binding,
+    clock = () => new Date().toISOString(),
+    ids = randomUUID,
+    library,
+    roles,
+    quorum,
+  } = {},
 ) {
   const derivations = createArtifactDerivations({ clock });
   const entries = readArtifactEntries;
@@ -454,6 +461,7 @@ export function createPostgresArtifactRepository(
   return Object.freeze({
     ...createQuorumEdits({
       pool,
+      quorum,
       binding,
       clock,
       ids,

@@ -11,7 +11,7 @@ import { transaction } from './database.js';
  * Durable signals are retried with the same message id. Receivers must dedupe
  * that id; leases are not an exactly-once delivery guarantee.
  */
-export function createWorkflowOutbox(pool, binding) {
+export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
   return {
     async claim({ leaseSeconds = 30, limit = 20, executionId, quorumOnly = false } = {}) {
       if (executionId !== undefined) requireIdentifier(executionId, 'executionId');
@@ -40,6 +40,7 @@ export function createWorkflowOutbox(pool, binding) {
                  AND e.execution_id=w.payload->>'intentId'
                  AND q.record_key='QEDIT#'||(w.payload->>'editId')
                  AND q.data->>'workflowRunId'=w.run_id
+                 AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $6::text
              )
            ))
            AND ($4::text IS NULL OR execution_id=$4)
@@ -53,6 +54,7 @@ export function createWorkflowOutbox(pool, binding) {
               leaseSeconds,
               executionId,
               quorumOnly ? validatePlatformBinding(binding) : null,
+              quorumRoute,
             ],
           )
         ).rows.map((row) => ({

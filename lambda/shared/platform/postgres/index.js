@@ -22,6 +22,7 @@ export async function createPostgresPlatform({
   ids,
   blobs,
   businessRoles,
+  quorum,
 } = {}) {
   if (!['azure', 'local'].includes(provider) || !binding || binding.provider !== provider)
     throw new PlatformError(
@@ -29,6 +30,8 @@ export async function createPostgresPlatform({
       'PostgreSQL requires an explicit matching platform binding',
     );
   const pinned = validatePlatformBinding(binding);
+  if (quorum && (!quorum.oauthClientId || !quorum.route))
+    throw new PlatformError('INVALID_QUORUM_PROFILE', 'Incomplete Quorum dispatch profile', 503);
   if (!providedPool && !database?.connectionString)
     throw new PlatformError(
       'PLATFORM_CONFIGURATION_REQUIRED',
@@ -67,6 +70,7 @@ export async function createPostgresPlatform({
       clock,
       ids,
       binding: pinned,
+      quorum,
       library,
       roles,
     },
@@ -157,7 +161,7 @@ export async function createPostgresPlatform({
     library,
     releases: library?.releases,
     blobs,
-    outbox: createWorkflowOutbox(pool, pinned),
+    outbox: createWorkflowOutbox(pool, pinned, quorum?.route),
     grants: createPostgresGrantRetirement(pool),
     close: () => (providedPool ? Promise.resolve() : pool.end()),
   };

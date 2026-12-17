@@ -15,7 +15,7 @@ export const artifact = (id, stage, content = '# Original\n') => ({
   content,
   provenance: { stageInstanceId: stage },
 });
-export const humanArtifactScope = async (platform) => {
+export const humanArtifactScope = async (platform, model = {}) => {
   const scope = await artifactScope(platform);
   const owner = await platform.identities.resolve({
     issuer: 'https://edit.example.invalid',
@@ -45,6 +45,7 @@ export const humanArtifactScope = async (platform) => {
     override: false,
   });
   await platform.execution.createExecution({
+    ...model,
     executionId: scope.intentId,
     ...scope,
     status: 'WAITING',

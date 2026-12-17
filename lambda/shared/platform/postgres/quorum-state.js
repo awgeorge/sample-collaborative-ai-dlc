@@ -30,7 +30,7 @@ export async function checkEditWindow(db, meta, { editing = false } = {}) {
 
 // Recovery after a missed wake-up. This is only a shortlist. The activity
 // rechecks the binding, edit, phase and clock under the execution lock.
-export async function dueQuorumEdits(pool, binding, now, options = {}) {
+export async function dueQuorumEdits(pool, binding, now, options = {}, route = null) {
   requireFields(options, ['limit', 'projectId']);
   const { limit = 20, projectId = null } = options;
   if (projectId !== null) requireIdentifier(projectId, 'projectId');
@@ -50,9 +50,10 @@ export async function dueQuorumEdits(pool, binding, now, options = {}) {
         AND e.data->'platform'=$1::jsonb AND e.data->>'intentId'=e.execution_id
         AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
         AND ($2::text IS NULL OR e.project_id=$2)
+        AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $5::text
         AND q.data->>'updatedAt' <= ($3::jsonb->>(q.data->>'state'))
       ORDER BY q.data->>'updatedAt',q.execution_id,q.record_key LIMIT $4`,
-    [validatePlatformBinding(binding), projectId, cutoffs, limit],
+    [validatePlatformBinding(binding), projectId, cutoffs, limit, route],
   );
   return rows;
 }

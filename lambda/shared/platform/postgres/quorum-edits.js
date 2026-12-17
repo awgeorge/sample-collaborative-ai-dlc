@@ -17,6 +17,8 @@ import {
   requireFields,
   requireIdentifier,
 } from '../contracts.js';
+import { connectedCopilotBinding } from '../copilot-authorization.js';
+import { quorumCliModels } from '../../quorum-models.js';
 import { quorumSignal } from '../quorum-signals.js';
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
@@ -40,7 +42,7 @@ function requireOpenPhase(edit, now) {
     throw new PlatformError('QUORUM_DEADLINE_PASSED', 'Quorum phase timed out', 409);
 }
 
-async function readEdit(db, scope, editId) {
+async function readEdit(db, scope, editId, route) {
   const key = quorumEditKey(scope.intentId, requireIdentifier(editId, 'editId'));
   const edit = (
     await db.query('SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2', [
@@ -50,7 +52,40 @@ async function readEdit(db, scope, editId) {
   ).rows[0]?.data;
   if (!edit || edit.executionId !== scope.intentId || edit.editId !== editId || !edit.workflowRunId)
     throw new PlatformError('QUORUM_EDIT_NOT_FOUND', 'Quorum edit not found', 404);
+  if (edit.dispatchRoute !== route) throw conditionalFailure('Quorum dispatch profile changed');
   return edit;
+}
+
+// Capture only a digest of the public account binding. A new token for the
+// same account and generation is valid. Reconnecting after revocation is not.
+async function captureDispatch(db, profile, meta, userId, now) {
+  if (!profile) return {};
+  const model = quorumCliModels(meta)?.copilot;
+  if (
+    meta.agentCli !== 'copilot' ||
+    typeof model !== 'string' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(model) ||
+    model === 'auto'
+  )
+    throw new PlatformError(
+      'QUORUM_MODEL_REQUIRED',
+      'Select a pinned Copilot model for Quorum',
+      409,
+    );
+  const { rows } = await db.query(
+    "SELECT data - 'secretReference' AS data FROM copilot_user_connections WHERE user_id=$1 FOR SHARE",
+    [userId],
+  );
+  const account = connectedCopilotBinding(rows[0]?.data, Date.parse(now));
+  if (
+    account.oauthClientId !== profile.oauthClientId ||
+    account.userId !== userId ||
+    !account.connectionId ||
+    !account.githubUserId ||
+    !Number.isSafeInteger(account.revision)
+  )
+    throw new PlatformError('COPILOT_RECONNECT_REQUIRED', 'Reconnect your Copilot account', 403);
+  return { dispatchRoute: profile.route, dispatchModel: model, dispatchBinding: digest(account) };
 }
 
 async function transition(db, edit, state, fields, now) {
@@ -90,6 +125,7 @@ async function notifyWorkflow(db, { projectId, intentId }, { editId, workflowRun
 
 export function createQuorumEdits({
   pool,
+  quorum,
   binding,
   clock,
   ids,
@@ -138,7 +174,7 @@ export function createQuorumEdits({
     return transaction(pool, async (db) => {
       const meta = await lockScope(db, input);
       if (!meta || meta.intentId !== input.intentId) throw conditionalFailure();
-      const edit = await readEdit(db, input, input.editId);
+      const edit = await readEdit(db, input, input.editId, quorum?.route);
       if (edit.workflowRunId !== input.runId) throw conditionalFailure('Quorum workflow changed');
       return run(db, meta, edit);
     });
@@ -184,7 +220,7 @@ export function createQuorumEdits({
   // Re-read the decision and all document versions under those locks.
   const withEditor = (input, phase, run, replay) =>
     transaction(pool, async (db) => {
-      const hint = await readEdit(db, input, input.editId);
+      const hint = await readEdit(db, input, input.editId, quorum?.route);
       if (hint.workflowRunId !== input.runId) throw conditionalFailure('Quorum workflow changed');
       const actorField = phase === 'PLANNING' ? 'requestedBy' : 'decidedBy';
       if (hint.state !== phase && !replay) {
@@ -195,7 +231,7 @@ export function createQuorumEdits({
       const userId = hint[actorField];
       if (!userId) throw conditionalFailure();
       const editor = await lockEditor(db, input, { userId });
-      const edit = await readEdit(db, input, input.editId);
+      const edit = await readEdit(db, input, input.editId, quorum?.route);
       if (
         edit.workflowRunId !== input.runId ||
         edit[actorField] !== userId ||
@@ -210,6 +246,12 @@ export function createQuorumEdits({
         editor,
         [edit.artifactId, ...(edit.approvedArtifactIds ?? [])].map((id) => state.targets.get(id)),
       );
+      const dispatch = await captureDispatch(db, quorum, editor.meta, userId, clock());
+      if (
+        dispatch.dispatchBinding !== edit.dispatchBinding ||
+        dispatch.dispatchModel !== edit.dispatchModel
+      )
+        throw conditionalFailure('Quorum authorization changed');
       return run(db, edit, state, editor.meta);
     });
   return {
@@ -266,6 +308,7 @@ export function createQuorumEdits({
             requestedByName: actor.displayName,
             now,
           }),
+          ...(await captureDispatch(db, quorum, meta, actor.userId, now)),
           workflowRunId: ids(),
           intentRunId: meta.orchestratorRunId ?? null,
           intentStatus: meta.status,
@@ -295,7 +338,7 @@ export function createQuorumEdits({
         );
       return transaction(pool, async (db) => {
         const editor = await lockEditor(db, scope, actor);
-        const edit = await readEdit(db, scope, editId);
+        const edit = await readEdit(db, scope, editId, quorum?.route);
         if (edit.state !== 'AWAITING_APPROVAL')
           throw conditionalFailure('Quorum is not awaiting approval');
         requireOpenPhase(edit, clock());
@@ -319,11 +362,22 @@ export function createQuorumEdits({
           await authorizeHeads(db, editor, [head]);
         }
         const now = clock();
+        const dispatch = approve
+          ? await captureDispatch(db, quorum, editor.meta, actor.userId, now)
+          : {};
+        if (
+          approve &&
+          (dispatch.dispatchModel !== edit.dispatchModel ||
+            (actor.userId === edit.requestedBy &&
+              dispatch.dispatchBinding !== edit.dispatchBinding))
+        )
+          throw conditionalFailure('Quorum authorization changed');
         const result = await transition(
           db,
           edit,
           approve ? 'APPLYING' : 'REJECTED',
           {
+            ...dispatch,
             approvedArtifactIds: approved,
             decidedBy: actor.userId,
             decidedByName: actor.displayName ?? null,
@@ -348,7 +402,7 @@ export function createQuorumEdits({
     quorumActivities: {
       checkQuorumDeadline,
       async expireDueQuorumEdits(options) {
-        const due = await dueQuorumEdits(pool, binding, clock(), options);
+        const due = await dueQuorumEdits(pool, binding, clock(), options, quorum?.route);
         let expired = 0;
         for (const scope of due) if ((await checkQuorumDeadline(scope)).expired) expired += 1;
         return { checked: due.length, expired };
@@ -367,28 +421,35 @@ export function createQuorumEdits({
           tierModels: meta.tierModels ?? null,
         }));
       },
-      recordQuorumPlan: (input) =>
-        activity(input, ['plan'], async (db, meta, edit) => {
-          if (!Array.isArray(input.plan?.items))
-            throw new PlatformError('INVALID_PLAN', 'Expected plan items');
-          const planHash = digest(input.plan);
-          if (edit.planHash === planHash) return mapQuorumEdit(edit);
-          if (edit.state !== 'PLANNING') throw conditionalFailure('Quorum planning is closed');
-          requireOpenPhase(edit, clock());
-          const { closure } = await reviewed(db, input, meta, edit);
-          const plan = sanitizePlan({ parsed: input.plan, downstream: closure });
-          const now = clock();
-          const result = await transition(db, edit, 'AWAITING_APPROVAL', { plan, planHash }, now);
-          await changed(
-            db,
-            input,
-            { userId: 'quorum' },
-            'v2.quorum_edit.plan_ready',
-            `Quorum proposed a plan for ${plan.items.length} downstream document(s)`,
-            now,
-          );
-          return result;
-        }),
+      async recordQuorumPlan(input) {
+        requireFields(input, [...activityFields, 'plan']);
+        requireIdentifier(input.runId, 'runId');
+        if (!Array.isArray(input.plan?.items))
+          throw new PlatformError('INVALID_PLAN', 'Expected plan items');
+        const planHash = digest(input.plan);
+        return withEditor(
+          input,
+          'PLANNING',
+          async (db, edit, { closure }) => {
+            const plan = sanitizePlan({ parsed: input.plan, downstream: closure });
+            const now = clock();
+            const result = await transition(db, edit, 'AWAITING_APPROVAL', { plan, planHash }, now);
+            await changed(
+              db,
+              input,
+              { userId: 'quorum' },
+              'v2.quorum_edit.plan_ready',
+              `Quorum proposed a plan for ${plan.items.length} downstream document(s)`,
+              now,
+            );
+            return result;
+          },
+          (edit) => {
+            if (edit.planHash === planHash) return mapQuorumEdit(edit);
+            throw conditionalFailure('Quorum planning is closed');
+          },
+        );
+      },
       async applyQuorumEdit(input) {
         requireFields(input, [...activityFields, 'rewrites']);
         requireIdentifier(input.runId, 'runId');

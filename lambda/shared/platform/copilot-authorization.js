@@ -20,6 +20,16 @@ const publicBinding = (connection) => ({
   oauthClientId: connection.oauthClientId,
 });
 
+export function connectedCopilotBinding(connection, now) {
+  if (
+    !connection ||
+    connection.status !== 'connected' ||
+    (connection.expiresAt && connection.expiresAt <= now)
+  )
+    throw reconnect();
+  return publicBinding(connection);
+}
+
 /**
  * Per-user GitHub OAuth is independent of Entra and source-control OAuth.
  * Only an explicit application-owned OAuth client is accepted. No ambient
@@ -239,13 +249,7 @@ export function createCopilotAuthorization({
     },
     async binding(userId) {
       const current = await repository.get(requireIdentifier(userId, 'userId'));
-      if (
-        !current ||
-        current.status !== 'connected' ||
-        (current.expiresAt && current.expiresAt <= now())
-      )
-        throw reconnect();
-      return publicBinding(current);
+      return connectedCopilotBinding(current, now());
     },
     async lease(invocationGrant) {
       if (typeof authorizeInvocation !== 'function')

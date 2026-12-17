@@ -18,7 +18,7 @@ const item = (result) => result.rows[0]?.data ?? null;
 
 export function createPostgresKnowledgeRepository(
   pool,
-  { clock = () => new Date().toISOString(), ids, binding, library, roles } = {},
+  { clock = () => new Date().toISOString(), ids, binding, library, roles, quorum } = {},
 ) {
   return Object.freeze({
     async createProject({ projectId, name, description = '', settings = {} }) {
@@ -127,7 +127,7 @@ export function createPostgresKnowledgeRepository(
         ),
       );
     },
-    ...createPostgresArtifactRepository(pool, { clock, ids, binding, library, roles }),
+    ...createPostgresArtifactRepository(pool, { clock, ids, binding, library, roles, quorum }),
     ...createPostgresProjectKnowledge(pool, { clock, binding }),
     ...createPostgresCodeFiles(pool, { clock, ids, binding }),
     ...createPostgresInfluences(pool, { clock, binding }),
