@@ -33,6 +33,23 @@ const validHumanAnswer = (answeredBy, answer) =>
   answeredBy.trim().length > 0 &&
   gateAnswerBytes(answer) <= GATE_ANSWER_MAX_BYTES;
 
+// A worker question can resume a conversation. It cannot carry a
+// controller override, a loop-back or a grant, even as a nested response.
+const controllerChoices = [LOOP_BACK_OPTION, 'override-and-approve', 'grant-autonomy'];
+export function validQuestionAnswer({ status, answer, answeredBy }) {
+  return (
+    status === 'answered' &&
+    answer != null &&
+    validHumanAnswer(answeredBy, answer) &&
+    !parseChoice(answer, controllerChoices) &&
+    ![answer?.perQuestion, answer?.answers].some(
+      (entries) =>
+        Array.isArray(entries) &&
+        entries.some((entry) => parseChoice(entry?.answer ?? entry, controllerChoices)),
+    )
+  );
+}
+
 // Changing how many human reviews remain requires an explicit choice.
 // A feedback field cannot grant autonomy or contradict that choice.
 export function offeredSectionMode(gate, { status, answer, answeredBy } = gate) {

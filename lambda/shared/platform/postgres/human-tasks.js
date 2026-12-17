@@ -6,8 +6,11 @@ import {
   HUMAN_TASK_KINDS,
   isHumanTaskAnswerStatus,
 } from '../../v2-process-keys.js';
-import { gateAnswerBytes, GATE_ANSWER_MAX_BYTES, parseChoice } from '../../gate-answer.js';
-import { offeredSectionMode, offeredValidationChoice } from '../../validation-approval.js';
+import {
+  offeredSectionMode,
+  offeredValidationChoice,
+  validQuestionAnswer,
+} from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { forbidden, lockReviewer, requireStageDecision } from './stage-decisions.js';
@@ -262,17 +265,7 @@ export function createHumanTaskRepository({
               gate.kind === 'question' &&
               !!gate.stageCallbackId &&
               gate.stageCallbackId === run.callback;
-            if (
-              gateAnswerBytes(input.answer) > GATE_ANSWER_MAX_BYTES ||
-              (question &&
-                (input.status !== 'answered' ||
-                  input.answer == null ||
-                  parseChoice(input.answer, [
-                    'loop-back',
-                    'override-and-approve',
-                    'grant-autonomy',
-                  ])))
-            )
+            if (question && !validQuestionAnswer(input))
               throw new PlatformError(
                 'INVALID_GATE_ANSWER',
                 'Expected a bounded answer for this task',

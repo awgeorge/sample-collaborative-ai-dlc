@@ -461,6 +461,10 @@ it('routes a trusted start, question, completion and approval through the regist
   const input = { answer: { freeText: 'private answer' } };
   expect((await h.post(path, input, 'viewer')).status).toBe(403);
   expect((await h.post(path, { answer: { decision: 'override-and-approve' } })).status).toBe(400);
+  expect(
+    (await h.post(path, { answer: { perQuestion: [{ answer: 'Override-and-approve' }] } })).status,
+  ).toBe(400);
+  expect((await h.post(path, { answer: { answers: ['grant-autonomy'] } })).status).toBe(400);
   expect((await h.post(path, { answer: 'a'.repeat(66000) })).status).toBe(400);
   expect((await h.post('artifacts/source/quorum-edit', {})).status).toBe(501);
   const response = await h.post(path, input);
