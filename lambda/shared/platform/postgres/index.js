@@ -157,7 +157,7 @@ export async function createPostgresPlatform({
     library,
     releases: library?.releases,
     blobs,
-    outbox: createWorkflowOutbox(pool),
+    outbox: createWorkflowOutbox(pool, pinned),
     grants: createPostgresGrantRetirement(pool),
     close: () => (providedPool ? Promise.resolve() : pool.end()),
   };

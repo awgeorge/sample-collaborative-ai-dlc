@@ -28,7 +28,7 @@ beforeAll(async () => {
 });
 afterAll(async () => pool?.end());
 
-async function client(signal) {
+async function client(signal, quorumOnly = false) {
   const f = await humanArtifactScope(platform);
   const { intentId, projectId } = f.scope;
   const identity = {
@@ -43,7 +43,7 @@ async function client(signal) {
   const origin = 'https://test.example.invalid';
   const handle = createAzureApi({
     platform: { ...platform, identity },
-    workflow: signal ? { signal } : undefined,
+    workflow: signal ? { signal, quorumOnly } : undefined,
     origin,
     log,
   });
@@ -701,3 +701,63 @@ it.each(['gated', 'autonomous'])(
     expect(event.detail.unitSlugs).toEqual(['api']);
   },
 );
+
+it('a Quorum-only listener cannot answer or lease human gates and only claims its own host version', async () => {
+  const signal = vi.fn(async () => ({ accepted: true }));
+  const f = await client(signal, true);
+  const executionId = f.scope.intentId;
+  const orchestratorRunId = 'review-run';
+  await platform.execution.updateExecution({ executionId, status: 'RUNNING', orchestratorRunId });
+  const task = {
+    ...f.scope,
+    executionId,
+    orchestratorRunId,
+    humanTaskId: 'review',
+    sectionIndex: 0,
+  };
+  const units = [{ slug: 'api' }];
+  const unitPlan = await platform.execution.putUnitPlan({ executionId, units, batches: [['api']] });
+  await platform.execution.syncUnitRows({ executionId, units, sectionIndexes: [0] });
+  await platform.execution.updateUnitState({
+    executionId,
+    slug: 'api',
+    sectionIndex: 0,
+    state: 'MERGED',
+  });
+  await platform.controllerActivities.openEngineGate({
+    ...task,
+    kind: 'approval',
+    batch: { unitPlan, batchIndex: 0 },
+  });
+  expect((await f.post('gates/review/answer', { answer: 'approve' })).status).toBe(501);
+  expect((await platform.execution.getHumanTask(executionId, 'review')).status).toBe('pending');
+  await platform.execution.answerHumanTask({
+    executionId,
+    humanTaskId: 'review',
+    status: 'approved',
+    answeredBy: f.actor.userId,
+  });
+  await platform.controllerActivities.resumeHumanTask(task);
+  await platform.execution.updateExecution({ executionId, status: 'SUCCEEDED' });
+  expect((await f.start()).status).toBe(202);
+  expect(signal.mock.calls.map(([message]) => message.name)).toEqual(['quorum-edit-requested']);
+  expect(await platform.outbox.claim({ executionId })).toMatchObject([
+    { name: 'human-task-answered' },
+  ]);
+
+  const other = await createPostgresPlatform({
+    pool,
+    provider: 'local',
+    binding: { ...platform.binding, workflowVersion: 'other-version' },
+  });
+  const isolated = await humanArtifactScope(other);
+  await other.knowledge.requestQuorumEdit(isolated.scope, {
+    actor: isolated.actor,
+    artifactId: isolated.source.logicalKey,
+    changeDescription: 'Separate host',
+  });
+  const claim = (host) =>
+    host.outbox.claim({ executionId: isolated.scope.intentId, quorumOnly: true });
+  expect(await claim(platform)).toEqual([]);
+  expect(await claim(other)).toMatchObject([{ name: 'quorum-edit-requested' }]);
+});

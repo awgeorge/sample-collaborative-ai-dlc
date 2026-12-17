@@ -6,7 +6,10 @@ export async function deliverWorkflowSignals({ outbox, workflow, executionId: ta
   if (typeof workflow?.signal !== 'function')
     throw new PlatformError('WORKFLOW_UNAVAILABLE', 'Workflow transport is not configured', 501);
 
-  const batch = await outbox.claim({ executionId: target });
+  const batch = await outbox.claim({
+    executionId: target,
+    ...(workflow.quorumOnly ? { quorumOnly: true } : {}),
+  });
   const results = await Promise.allSettled(
     batch.map(async ({ id, executionId, runId, name, payload, leaseId }) => {
       if (payload?.runId !== runId) return false;
