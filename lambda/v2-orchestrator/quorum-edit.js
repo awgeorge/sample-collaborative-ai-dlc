@@ -24,6 +24,7 @@
 // durable identities.
 
 import { randomUUID } from 'node:crypto';
+import { QUORUM_PHASE_HOURS } from '../shared/quorum-edit-timing.js';
 import { resolveRuntimeTarget } from '../shared/runtime-target.js';
 import { credentialProviderForCli } from '../shared/agent-credentials.js';
 import { commandDefinition } from '../shared/agent-command-registry.js';
@@ -36,12 +37,12 @@ const nowIso = () => new Date().toISOString();
 // The plan phase is one bounded LLM call over a small artifact set; the apply
 // phase is N bounded calls. Generous ceilings, tight heartbeats (the container
 // job beats every ~60s, so a dead container surfaces in minutes).
-const PLAN_CALLBACK_TIMEOUT = { hours: 1 };
-const APPLY_CALLBACK_TIMEOUT = { hours: 4 };
+const PLAN_CALLBACK_TIMEOUT = { hours: QUORUM_PHASE_HOURS.PLANNING };
+const APPLY_CALLBACK_TIMEOUT = { hours: QUORUM_PHASE_HOURS.APPLYING };
 const CALLBACK_HEARTBEAT_TIMEOUT = { minutes: 15 };
 // The human decision has no heartbeat — a parked approval can legitimately
 // sit for days (mirrors human gates).
-const DECISION_CALLBACK_TIMEOUT = { hours: 72 };
+const DECISION_CALLBACK_TIMEOUT = { hours: QUORUM_PHASE_HOURS.AWAITING_APPROVAL };
 
 // Dedicated AgentCore session per intent for quorum edits — never the stage
 // session (a parked stage conversation must not be disturbed) and ≥33 chars.

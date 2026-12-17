@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { artifactLogicalKeyFromRow } from '../../artifact-identity.js';
 import { isExecutionActive } from '../../artifact-impact.js';
 import { mapQuorumEdit } from '../../intent-detail-dto.js';
+import { QUORUM_PHASE_HOURS } from '../../quorum-edit-timing.js';
 import { sanitizePlan } from '../../quorum-edit.js';
 import {
   buildQuorumEditRow,
@@ -24,6 +25,19 @@ import { checkEditWindow } from './quorum-state.js';
 const digest = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const activityFields = ['projectId', 'intentId', 'editId', 'runId'];
 const terminal = new Set(['REJECTED', 'FAILED', 'SUCCEEDED', 'CANCELLED']);
+
+// Only phase transitions change updatedAt. Reconstructing from the saved
+// timestamp also covers edits started before the timer activity existed.
+function deadline(edit) {
+  const due = Date.parse(edit.updatedAt) + QUORUM_PHASE_HOURS[edit.state] * 3600_000;
+  if (!Number.isFinite(due)) throw conditionalFailure('Invalid Quorum phase or timestamp');
+  return due;
+}
+
+function requireOpenPhase(edit, now) {
+  if (Date.parse(now) >= deadline(edit))
+    throw new PlatformError('QUORUM_DEADLINE_PASSED', 'Quorum phase timed out', 409);
+}
 
 async function readEdit(db, scope, editId) {
   const key = quorumEditKey(scope.intentId, requireIdentifier(editId, 'editId'));
@@ -130,6 +144,43 @@ export function createQuorumEdits({
       return run(db, meta, edit);
     });
   };
+  const close = async (db, scope, edit, now, failureReason) => {
+    const cancelled = edit.state === 'AWAITING_APPROVAL';
+    const result = await transition(
+      db,
+      edit,
+      cancelled ? 'CANCELLED' : 'FAILED',
+      { closedFrom: edit.state, failureReason },
+      now,
+    );
+    await changed(
+      db,
+      scope,
+      { userId: 'quorum' },
+      cancelled ? 'v2.quorum_edit.cancelled' : 'v2.quorum_edit.failed',
+      cancelled ? 'Quorum review timed out' : 'Quorum edit failed',
+      now,
+    );
+    return result;
+  };
+  // A timer is just a wake-up. Derive the current phase under lock, so
+  // neither an early timer nor an old phase can cancel a fresh review.
+  const checkQuorumDeadline = (input) =>
+    activity(input, [], async (db, _meta, edit) => {
+      const { state } = edit;
+      if (terminal.has(state)) return { state, deadlineAt: null, expired: false };
+      const due = deadline(edit);
+      const now = clock();
+      if (Date.parse(now) < due)
+        return { state, deadlineAt: new Date(due).toISOString(), expired: false };
+      const reason = {
+        PLANNING: 'plan_timeout',
+        AWAITING_APPROVAL: 'decision_timeout',
+        APPLYING: 'apply_timeout',
+      }[state];
+      const result = await close(db, input, edit, now, reason);
+      return { state: result.state, deadlineAt: null, expired: true };
+    });
   // Discover the actor before taking locks in membership -> execution order.
   // Re-read the decision and all document versions under those locks.
   const withEditor = (input, phase, run, replay) =>
@@ -153,6 +204,7 @@ export function createQuorumEdits({
       )
         throw conditionalFailure();
       if (edit.state !== phase) return replay ? replay(edit) : null;
+      requireOpenPhase(edit, clock());
       const state = await reviewed(db, input, editor.meta, edit);
       await authorizeHeads(
         db,
@@ -247,6 +299,7 @@ export function createQuorumEdits({
         const edit = await readEdit(db, scope, editId);
         if (edit.state !== 'AWAITING_APPROVAL')
           throw conditionalFailure('Quorum is not awaiting approval');
+        requireOpenPhase(edit, clock());
         const approve = decision === 'approve';
         const selected = new Set(
           approvedArtifactIds ?? edit.plan.items.map((item) => item.artifactId),
@@ -294,6 +347,7 @@ export function createQuorumEdits({
       });
     },
     quorumActivities: {
+      checkQuorumDeadline,
       readQuorumEdit: (input) =>
         activity(input, [], async (_db, _meta, edit) => mapQuorumEdit(edit)),
       async readQuorumWork(input) {
@@ -315,6 +369,7 @@ export function createQuorumEdits({
           const planHash = digest(input.plan);
           if (edit.planHash === planHash) return mapQuorumEdit(edit);
           if (edit.state !== 'PLANNING') throw conditionalFailure('Quorum planning is closed');
+          requireOpenPhase(edit, clock());
           const { closure } = await reviewed(db, input, meta, edit);
           const plan = sanitizePlan({ parsed: input.plan, downstream: closure });
           const now = clock();
@@ -366,31 +421,15 @@ export function createQuorumEdits({
             throw conditionalFailure();
           if (edit.closedFrom === from) return mapQuorumEdit(edit);
           if (edit.state !== from) throw conditionalFailure('Quorum phase changed');
-          const timeout = from === 'AWAITING_APPROVAL';
           const now = clock();
-          const result = await transition(
-            db,
-            edit,
-            timeout ? 'CANCELLED' : 'FAILED',
-            {
-              closedFrom: from,
-              failureReason: timeout
-                ? 'decision_timeout'
-                : from === 'PLANNING'
-                  ? 'plan_failed'
-                  : 'apply_failed',
-            },
-            now,
-          );
-          await changed(
-            db,
-            input,
-            { userId: 'quorum' },
-            timeout ? 'v2.quorum_edit.cancelled' : 'v2.quorum_edit.failed',
-            timeout ? 'Quorum review timed out' : 'Quorum edit failed',
-            now,
-          );
-          return result;
+          if (from === 'AWAITING_APPROVAL' && Date.parse(now) < deadline(edit))
+            throw conditionalFailure('Quorum review is still open');
+          const reason = {
+            PLANNING: 'plan_failed',
+            AWAITING_APPROVAL: 'decision_timeout',
+            APPLYING: 'apply_failed',
+          }[from];
+          return close(db, input, edit, now, reason);
         }),
     },
   };

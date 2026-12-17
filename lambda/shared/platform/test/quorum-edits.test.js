@@ -161,7 +161,10 @@ it.each(['PLANNING', 'AWAITING_APPROVAL', 'APPLYING'])(
     const f = await pending();
     if (state !== 'PLANNING') await f.review();
     if (state === 'APPLYING') await f.decide();
-    const end = await f.close(state);
+    const actions = atTime(Date.parse((await f.read()).updatedAt) + 72 * 3600_000).quorumActivities;
+    if (state === 'AWAITING_APPROVAL')
+      await expect(f.close(state)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    const end = await actions.closeQuorumEdit({ ...f.input, fromState: state });
     expect(end.state).toBe(state === 'AWAITING_APPROVAL' ? 'CANCELLED' : 'FAILED');
     expect(await f.close(state)).toEqual(end);
     await expect(f.decide()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
@@ -609,4 +612,78 @@ it('never supplies a truncated document for a whole-document rewrite', async () 
   const applying = await work(f, 'APPLYING');
   expect(applying.artifact.content).toBeNull();
   expect(applying.updates[0].artifact.content).toBeNull();
+});
+
+function atTime(instant) {
+  return createPostgresArtifactRepository(pool, {
+    binding: platform.binding,
+    clock: () => new Date(instant).toISOString(),
+  });
+}
+
+it.each([
+  ['PLANNING', 1, 'FAILED', 'plan_timeout'],
+  ['AWAITING_APPROVAL', 72, 'CANCELLED', 'decision_timeout'],
+  ['APPLYING', 4, 'FAILED', 'apply_timeout'],
+])(
+  'recovers an abandoned %s phase exactly at its persisted deadline',
+  async (phase, hours, state, failureReason) => {
+    const f = await pending();
+    if (phase !== 'PLANNING') await f.review();
+    if (phase === 'APPLYING') await f.decide();
+    const start = Date.parse((await f.read()).updatedAt);
+    const due = start + hours * 3600_000;
+    const early = atTime(due - 1).quorumActivities;
+    expect(await early.checkQuorumDeadline(f.input)).toMatchObject({
+      state: phase,
+      deadlineAt: new Date(due).toISOString(),
+    });
+    const late = atTime(due);
+    const actions = late.quorumActivities;
+    if (phase === 'PLANNING')
+      await expect(
+        actions.recordQuorumPlan({ ...f.input, plan: planFor(f) }),
+      ).rejects.toMatchObject({ code: 'QUORUM_DEADLINE_PASSED' });
+    if (phase === 'AWAITING_APPROVAL')
+      await expect(
+        late.decideQuorumEdit(f.scope, {
+          actor: f.actor,
+          editId: f.edit.editId,
+          decision: 'approve',
+        }),
+      ).rejects.toMatchObject({ code: 'QUORUM_DEADLINE_PASSED' });
+    if (phase === 'APPLYING')
+      await expect(
+        actions.applyQuorumEdit({ ...f.input, rewrites: [candidate(f.source)] }),
+      ).rejects.toMatchObject({ code: 'QUORUM_DEADLINE_PASSED' });
+    const checks = await Promise.all([
+      actions.checkQuorumDeadline(f.input),
+      actions.checkQuorumDeadline(f.input),
+    ]);
+    expect(checks.map((c) => c.expired).toSorted()).toEqual([false, true]);
+    expect(await f.read()).toMatchObject({ state, failureReason });
+    expect((await readDocument(f, f.source)).revision).toBe(1);
+    expect(
+      (await platform.execution.listEvents(f.scope.intentId)).filter((row) =>
+        ['v2.quorum_edit.failed', 'v2.quorum_edit.cancelled'].includes(row.eventType),
+      ),
+    ).toHaveLength(1);
+    expect((await request(f)).state).toBe('PLANNING');
+    expect((await actions.checkQuorumDeadline(f.input)).state).toBe(state);
+  },
+);
+
+it('a delayed planning timer observes the full decision window after the phase changes', async () => {
+  const f = await pending();
+  const start = Date.parse(f.edit.createdAt);
+  const planned = await atTime(start + 3500_000).quorumActivities.recordQuorumPlan({
+    ...f.input,
+    plan: planFor(f),
+  });
+  const check = await atTime(start + 3600_000).quorumActivities.checkQuorumDeadline(f.input);
+  expect(check).toMatchObject({
+    state: 'AWAITING_APPROVAL',
+    expired: false,
+    deadlineAt: new Date(Date.parse(planned.updatedAt) + 72 * 3600_000).toISOString(),
+  });
 });
