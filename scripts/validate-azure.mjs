@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createPublicKey } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
@@ -10,6 +11,17 @@ import { azureQuorumConfiguration } from '../lambda/azure-api/config.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
 function verifyQuorumPlan(plan) {
+  const deployment = plan.resource_changes.find(
+    (resource) =>
+      resource.type === 'azurerm_resource_group_template_deployment' && resource.name === 'quorum',
+  ).change.after;
+  const { publicKey } = JSON.parse(deployment.parameters_content);
+  const key = createPublicKey({
+    key: Buffer.from(publicKey.value, 'base64'),
+    type: 'spki',
+    format: 'der',
+  });
+  assert.equal(key.asymmetricKeyDetails.namedCurve, 'prime256v1');
   const controller = plan.output_changes.quorum_controller_settings.after;
   const host = plan.resource_changes.find(
     (resource) =>

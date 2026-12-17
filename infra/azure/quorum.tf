@@ -180,6 +180,12 @@ resource "azurerm_resource_group_template_deployment" "quorum" {
       }
     }
   })
+  lifecycle {
+    postcondition {
+      condition     = trimsuffix(jsondecode(self.output_content).endpoint.value, "/") == "https://${local.quorum_pool_name}.${azurerm_container_app_environment.quorum[each.key].default_domain}"
+      error_message = "The session endpoint must match the image-specific pool and its private DNS domain."
+    }
+  }
   depends_on = [azurerm_role_assignment.quorum_pull, azurerm_private_endpoint.services]
 }
 

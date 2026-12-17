@@ -166,6 +166,31 @@ run "quorum_private_host" {
     }
   }
   override_resource {
+    target          = azurerm_container_app_environment.quorum["private"]
+    override_during = plan
+    values = {
+      id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.App/managedEnvironments/aidlctest-quorum"
+      default_domain    = "fixture.region.azurecontainerapps.io"
+      static_ip_address = "10.240.4.10"
+    }
+  }
+  override_resource {
+    target          = azurerm_user_assigned_identity.quorum_pull["private"]
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-quorum-pull"
+      principal_id = "99999999-0000-0000-0000-000000000004"
+    }
+  }
+  override_resource {
+    target          = azurerm_container_registry.runtime
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ContainerRegistry/registries/aidlctestimages"
+      login_server = "aidlctestimages.azurecr.io"
+    }
+  }
+  override_resource {
     target          = azurerm_user_assigned_identity.control
     override_during = plan
     values = {
@@ -207,6 +232,7 @@ run "quorum_private_host" {
     override_during = plan
     values = {
       id                      = "https://aidlctest-broker.vault.azure.net/keys/quorum-sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      public_key_pem          = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2uulZhsLYrvFMkxAjaR0HqfzLff4\nZWN57bAZWzwbA/WSfBdPsB5nkuUtU+/lXJdZmT8Y1dswpahATbK6ah3uPA==\n-----END PUBLIC KEY-----\n"
       resource_versionless_id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker/keys/quorum-sessions"
     }
   }
@@ -221,7 +247,7 @@ run "quorum_private_host" {
   override_resource {
     target          = azurerm_resource_group_template_deployment.quorum["private"]
     override_during = plan
-    values          = { output_content = "{\"endpoint\":{\"value\":\"https://quorum.fixture.region.azurecontainerapps.io/\"}}" }
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestquorum4ade06f924a4931043b4c62b7214f2469606d1fb.fixture.region.azurecontainerapps.io/\"}}" }
   }
   override_resource {
     target          = azurerm_function_app_flex_consumption.quorum["private"]
@@ -246,7 +272,7 @@ run "quorum_private_host" {
     condition = (
       output.quorum_controller_settings["AZURE_QUORUM_ENABLED"] == "false" &&
       output.quorum_controller_settings["QUORUM_MODEL_ORIGIN"] == "https://aidlctest-quorum.region.azurewebsites.net" &&
-      output.quorum_controller_settings["QUORUM_SESSION_POOL_ORIGIN"] == "https://quorum.fixture.region.azurecontainerapps.io" &&
+      output.quorum_controller_settings["QUORUM_SESSION_POOL_ORIGIN"] == "https://aidlctestquorum4ade06f924a4931043b4c62b7214f2469606d1fb.fixture.region.azurecontainerapps.io" &&
       output.quorum_controller_settings["AzureFunctionsJobHost__extensions__durableTask__hubName"] == azurerm_function_app_flex_consumption.quorum["private"].app_settings["QUORUM_HUB_NAME"] &&
       !contains(keys(output.quorum_controller_settings), "AZURE_COPILOT_TOKEN_VAULT_URL")
     )
@@ -277,4 +303,26 @@ run "quorum_private_host" {
     )
     error_message = "The host needs private dependencies with read-only access to user tokens and artifact bodies."
   }
+}
+
+run "quorum_rejects_another_pool" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+  }
+  override_resource {
+    target          = azurerm_container_app_environment.quorum["private"]
+    override_during = plan
+    values = {
+      id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.App/managedEnvironments/aidlctest-quorum"
+      default_domain    = "fixture.region.azurecontainerapps.io"
+      static_ip_address = "10.240.4.10"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.quorum["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://other.fixture.region.azurecontainerapps.io\"}}" }
+  }
+  expect_failures = [azurerm_resource_group_template_deployment.quorum]
 }
