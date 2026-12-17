@@ -55,3 +55,18 @@ export function restoreEnvironment(source, target) {
     }),
   };
 }
+
+export function drainBinding(source) {
+  const { prefix, subscription_id, tenant_id } = source;
+  return {
+    prefix,
+    subscription_id,
+    tenant_id,
+    client_id: '99999999-7777-0000-0000-000000000001',
+    hub_name: 'QuorumEditV1',
+    storage_account: prefix + 'qjobs',
+    database_host: prefix + '-postgres.postgres.database.azure.com',
+    database_name: 'aidlc',
+    database_user: prefix + '-quorum-drain',
+  };
+}
