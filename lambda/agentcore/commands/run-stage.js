@@ -1042,6 +1042,7 @@ const runSensorsWithGraph = async ({
         sensorId: v.sensorId,
         kind: v.kind,
         severity: v.severity,
+        ...(v.plane ? { plane: v.plane, applicability: v.applicability } : {}),
         result: v.result,
         held: v.held,
         detail: v.detail,

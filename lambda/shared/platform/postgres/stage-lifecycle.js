@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   buildMetricRow,
   buildReceiptRow,
@@ -8,6 +9,12 @@ import {
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { PlatformError, requireIdentifier, conditionalFailure } from '../contracts.js';
+
+// Bind evidence to a dispatch without exposing callback credentials on sensor rows.
+export const stageOwnerHash = ({ orchestratorRunId, stageInstanceId, stageCallbackId }) =>
+  createHash('sha256')
+    .update(canonicalJson({ orchestratorRunId, stageInstanceId, stageCallbackId }))
+    .digest('hex');
 
 /** Stage recovery/accounting uses the same execution lock as stage transitions. */
 export function createStageLifecycleRepository({ pool, clock, read, put, lock }) {

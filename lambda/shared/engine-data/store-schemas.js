@@ -332,6 +332,8 @@ export const STORE_OPS = Object.freeze({
         sensorId: id,
         kind: text,
         severity: text,
+        plane: z.enum(['write', 'gate']).optional(),
+        applicability: z.enum(['APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN']).optional(),
         result: id,
         held: z.boolean().optional(),
         detail: json,

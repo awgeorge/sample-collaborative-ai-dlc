@@ -18,7 +18,7 @@ import { canonicalJson } from '../../workflow-checkpoint.js';
 import { inventoryScopes, authScopeKey } from '../../agent-auth-inventory.js';
 import { transaction } from './database.js';
 import { createHumanTaskRepository } from './human-tasks.js';
-import { createStageLifecycleRepository } from './stage-lifecycle.js';
+import { createStageLifecycleRepository, stageOwnerHash } from './stage-lifecycle.js';
 import { createUnitRepository } from './unit-repository.js';
 import { requireSpaceAccess } from './access.js';
 import { validateBusinessDraft } from '../../business-draft.js';
@@ -411,7 +411,20 @@ export function createPostgresExecutionRepository(
     appendEvent: appendRecord(buildEventRow, 'eventId'),
     recordMetric: appendRecord(buildMetricRow, 'metricId'),
     recordGraphRead: appendRecord(buildGraphReadRow, 'readId'),
-    recordSensorRun: appendRecord(buildSensorRow, 'sensorRunId'),
+    async recordSensorRun({ ownership, plane, applicability, ...input }) {
+      if (ownership && input.stageInstanceId !== ownership.stageInstanceId)
+        throw conditionalFailure('Sensor stage scope mismatch');
+      const item = buildSensorRow({ ...input, sensorRunId: ids(), now: clock() });
+      return transaction(pool, async (db) => {
+        const meta = await lock(db, input.executionId);
+        if (ownership) {
+          const stage = await ownedStage(db, meta, ownership);
+          item.attempt = stage.attempt ?? 0;
+          item.ownerHash = stageOwnerHash(ownership);
+        }
+        return put(db, { ...item, plane, applicability }, true);
+      });
+    },
     async appendOutput({ ownership, ...input }) {
       return transaction(pool, async (db) => {
         const meta = await lock(db, input.executionId, ownership);

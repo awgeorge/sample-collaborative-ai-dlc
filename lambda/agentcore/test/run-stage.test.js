@@ -9930,7 +9930,11 @@ describe('runStage — the stage budget at the post-agent sensor pass', () => {
         stageBudgetMs: -1,
         spawned,
       });
-      expect(run).toMatchObject({ result: policy ? 'BLOCKED' : 'PASS', held: false });
+      expect(run).toMatchObject({
+        result: policy ? 'BLOCKED' : 'PASS',
+        held: false,
+        plane: 'gate',
+      });
       expect(spawned).toHaveLength(policy ? 0 : 1);
       if (policy) expect(run.detail.stageBudgetExhausted).toBe(true);
       else expect(run.detail).not.toHaveProperty('stageBudgetExhausted');

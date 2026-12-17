@@ -123,6 +123,53 @@ it('uses the existing signed engine-data operation contracts over PostgreSQL wit
   ).toMatchObject({ ok: true, result: { content: 'observed output' } });
 });
 
+it('binds gate sensor evidence to the signed callback and the stored attempt', async () => {
+  const f = await fixture();
+  const gateway = f.gateway();
+  const write = () =>
+    gateway({
+      op: 'store.recordSensorRun',
+      grant: f.grant,
+      args: [
+        {
+          executionId: f.executionId,
+          stageInstanceId: f.instanceId,
+          sensorId: 'type-check',
+          kind: 'script',
+          severity: 'blocking',
+          result: 'INCONCLUSIVE',
+          plane: 'gate',
+          applicability: 'UNKNOWN',
+          attempt: 42,
+          ownerHash: 'forged',
+        },
+      ],
+    });
+  expect(await write()).toMatchObject({
+    ok: true,
+    result: {
+      plane: 'gate',
+      applicability: 'UNKNOWN',
+      attempt: 0,
+      ownerHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    },
+  });
+  await platform.execution.updateStageState({
+    executionId: f.executionId,
+    stageInstanceId: f.instanceId,
+    state: 'SUCCEEDED',
+  });
+  await platform.execution.claimStageAttempt({
+    executionId: f.executionId,
+    ownership: { ...f.ownership, stageCallbackId: 'replacement' },
+  });
+  expect(await write()).toMatchObject({ error: { code: 'CONDITION_FAILED' } });
+  const runs = await platform.execution.listSensorRuns(f.executionId);
+  expect(runs).toHaveLength(1);
+  expect(runs[0]).not.toHaveProperty('stageCallbackId');
+  expect(runs[0]).not.toHaveProperty('orchestratorRunId');
+});
+
 it('fences a late output atomically when cancellation lands after gateway authorization', async () => {
   const f = await fixture();
   const gateway = f.gateway({

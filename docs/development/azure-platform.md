@@ -833,6 +833,12 @@ new callback through the trusted repository with the captured previous
 `ifStageCallbackId`. The stage save preserves the signed callback and
 the stored attempt number. A worker cannot reset the attempt after rewind.
 
+For a release-pinned sensor pass the runner forwards the check's execution
+plane (`write` or `gate`) and applicability. PostgreSQL stamps owned verdicts
+with the current attempt number and a hash of the dispatch identity under
+the execution lock. The stored sensor row carries no raw callback token.
+Earlier sensor rows remain readable. The AWS sensor record format is unchanged.
+
 An owned worker progress update can repeat the current status and pending
 task. It cannot replace the execution's wait. Competing linear parks commit
 only one gate. A worker with a signed unit must include that unit on its
