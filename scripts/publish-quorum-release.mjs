@@ -1,0 +1,191 @@
+import { ContainerRegistryContentClient } from '@azure/container-registry';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
+import { federatedCredential, management, releaseGroup } from './azure-release-identity.mjs';
+import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
+import { verifyQuorumRelease } from './package-quorum-release.mjs';
+
+const repository = 'quorum-worker';
+
+export function registryTarget(binding) {
+  const group = releaseGroup(binding);
+  const name = binding.prefix + 'images';
+  const id = group + '/providers/Microsoft.ContainerRegistry/registries/' + name;
+  const hostname = name + '.azurecr.io';
+  if (binding.registry_id?.toLowerCase() !== id.toLowerCase() || binding.login_server !== hostname)
+    throw new Error('Unexpected Quorum registry binding');
+  return { id, hostname };
+}
+
+export function poolTarget(binding, digest) {
+  const group = releaseGroup(binding);
+  if (
+    binding.worker_digest !== digest ||
+    !/^sha256:[a-f0-9]{64}$/.test(digest) ||
+    !isQuorumPoolOrigin(binding.pool_origin)
+  )
+    throw new Error('Deployment requires the approved worker digest and private pool');
+  const prefix = binding.prefix + 'quorum';
+  const name = new URL(binding.pool_origin).hostname.split('.')[0];
+  if (!name.startsWith(prefix) || !/^[a-f0-9]{40}$/.test(name.slice(prefix.length)))
+    throw new Error('Unexpected Quorum pool name');
+  return group + '/providers/Microsoft.App/sessionPools/' + name;
+}
+
+async function readResource(id, version, { credential, fetcher, signal }) {
+  const { token } = await credential.getToken(management + '/.default', { abortSignal: signal });
+  const response = await fetcher(management + id + '?api-version=' + version, {
+    method: 'GET',
+    redirect: 'error',
+    signal,
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (!response.ok) throw new Error('Unable to read release resource');
+  const resource = await response.json();
+  if (
+    resource.id?.toLowerCase() !== id.toLowerCase() ||
+    resource.properties?.provisioningState !== 'Succeeded'
+  )
+    throw new Error('Release resource is missing or not ready');
+  return resource.properties;
+}
+
+async function checkPool(binding, id, image, request) {
+  const pool = await readResource(id, '2026-01-01', request);
+  const containers = pool.customContainerTemplate?.containers;
+  const environment =
+    releaseGroup(binding) +
+    '/providers/Microsoft.App/managedEnvironments/' +
+    binding.prefix +
+    '-quorum';
+  if (
+    pool.environmentId?.toLowerCase() !== environment.toLowerCase() ||
+    pool.containerType !== 'CustomContainer' ||
+    pool.poolManagementEndpoint?.replace(/\/$/, '') !== binding.pool_origin ||
+    containers?.length !== 1 ||
+    containers[0].name !== 'quorum' ||
+    containers[0].image !== image
+  )
+    throw new Error('Live session pool does not match the approved release');
+}
+
+async function ensureImage(client, { manifest, blobs }, publish, abortSignal) {
+  const options = { abortSignal };
+  let remote;
+  try {
+    remote = await client.getManifest(manifest.digest, options);
+  } catch (error) {
+    // A failed read is not permission to overwrite a worker. Only a missing
+    // digest during the dedicated publisher stage permits a new upload.
+    if (!publish || error.statusCode !== 404) throw error;
+  }
+  if (!remote && publish) {
+    for (const { bytes, digest } of blobs) {
+      const result = await client.uploadBlob(bytes, options);
+      if (result.digest !== digest || result.sizeInBytes !== bytes.length)
+        throw new Error('Registry returned an unexpected worker blob');
+    }
+    // Buffer input with no tag preserves the exact reviewed OCI bytes.
+    const result = await client.setManifest(manifest.bytes, options);
+    if (result.digest !== manifest.digest)
+      throw new Error('Registry returned an unexpected worker digest');
+    remote = await client.getManifest(manifest.digest, options);
+  }
+  if (remote.digest !== manifest.digest || !manifest.bytes.equals(remote.content))
+    throw new Error('Registry manifest verification failed');
+}
+
+export async function publishQuorumRelease({
+  stage,
+  directory,
+  binding,
+  revision,
+  approvedHash,
+  env = process.env,
+  credential,
+  fetcher = fetch,
+  registryTransport,
+  wait,
+  log = console.log,
+}) {
+  if (!['worker', 'applications'].includes(stage)) throw new Error('Unknown Quorum release stage');
+  const publish = stage === 'worker';
+  const { id, hostname } = registryTarget(binding);
+  const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
+  const reference = hostname + '/' + repository + '@' + release.worker_digest;
+  let pool;
+  if (publish) {
+    if (binding.sites !== undefined) throw new Error('Expected a dedicated image publisher');
+  } else {
+    deploymentSites(binding);
+    pool = poolTarget(binding, release.worker_digest);
+  }
+  const request = {
+    credential: credential ?? federatedCredential(binding, env),
+    fetcher,
+    signal: AbortSignal.timeout(15 * 60 * 1000),
+  };
+  const registry = await readResource(id, '2025-11-01', request);
+  if (
+    registry.loginServer !== hostname ||
+    registry.adminUserEnabled !== false ||
+    registry.anonymousPullEnabled !== false ||
+    registry.publicNetworkAccess !== 'Disabled'
+  )
+    throw new Error('Expected the private, passwordless Quorum registry');
+  const client = new ContainerRegistryContentClient(
+    'https://' + hostname,
+    repository,
+    request.credential,
+    {
+      httpClient: registryTransport,
+      redirectOptions: { allowCrossOriginRedirects: false },
+    },
+  );
+  await ensureImage(client, image, publish, request.signal);
+  if (!publish) {
+    await checkPool(binding, pool, reference, request);
+    await deployAzureFunctions({
+      binding,
+      directory,
+      digests: release.functions,
+      credential: request.credential,
+      fetcher,
+      wait,
+      log,
+    });
+    await checkPool(binding, pool, reference, { ...request, signal: AbortSignal.timeout(30000) });
+  }
+  return {
+    stage,
+    revision,
+    sha256: approvedHash,
+    image: reference,
+    worker_digest: release.worker_digest,
+  };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [stage, directory, ...extra] = process.argv.slice(2);
+  if (!['worker', 'applications'].includes(stage) || !directory || extra.length)
+    throw new Error(
+      'Usage: publish-quorum-release.mjs <worker|applications> <candidate-directory>',
+    );
+  try {
+    const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const receipt = await publishQuorumRelease({
+      stage,
+      directory,
+      revision,
+      binding: JSON.parse(process.env.QUORUM_RELEASE_BINDING),
+      approvedHash: process.env.QUORUM_APPROVED_SHA256,
+    });
+    console.log(JSON.stringify(receipt));
+  } catch {
+    console.error(
+      'Quorum release halted. Reconcile the registry digest and any submitted operations before retrying.',
+    );
+    process.exitCode = 1;
+  }
+}

@@ -1,26 +1,18 @@
-import { WorkloadIdentityCredential } from '@azure/identity';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { functionTargets, releaseDirectory } from './package-azure-functions.mjs';
+import { federatedCredential, management, releaseGroup, uuid } from './azure-release-identity.mjs';
 
-const management = 'https://management.azure.com';
-const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const readJson = async (file) => JSON.parse(await readFile(file, 'utf8'));
 
 export function deploymentSites(binding) {
-  const { prefix, subscription_id, tenant_id, client_id, sites } = binding;
-  if (
-    ![subscription_id, tenant_id, client_id].every(
-      (id) => typeof id === 'string' && uuid.test(id),
-    ) ||
-    !/^[a-z][a-z0-9]{5,15}$/.test(prefix) ||
-    Object.keys(sites).length !== functionTargets.length
-  )
+  const group = releaseGroup(binding);
+  const { prefix, sites } = binding;
+  if (Object.keys(sites).length !== functionTargets.length)
     throw new Error('Invalid Quorum deployment binding');
-  const group = '/subscriptions/' + subscription_id + '/resourceGroups/' + prefix + '-platform';
   return functionTargets.map((target) => {
     const suffix = target.slice('azure-'.length);
     const id = group + '/providers/Microsoft.Web/sites/' + prefix + '-' + suffix;
@@ -33,23 +25,6 @@ export function deploymentSites(binding) {
       '-' +
       (suffix === 'api' ? 'control' : suffix);
     return { target, id, identity };
-  });
-}
-
-function federatedCredential(binding, env) {
-  if (
-    env.AZURE_SUBSCRIPTION_ID !== binding.subscription_id ||
-    env.AZURE_TENANT_ID !== binding.tenant_id ||
-    env.AZURE_CLIENT_ID !== binding.client_id ||
-    !env.AZURE_FEDERATED_TOKEN_FILE ||
-    env.AZURE_KUBERNETES_TOKEN_PROXY
-  )
-    throw new Error('Expected the deployment workload identity and explicit subscription');
-  return new WorkloadIdentityCredential({
-    tenantId: binding.tenant_id,
-    clientId: binding.client_id,
-    federatedTokenFilePath: env.AZURE_FEDERATED_TOKEN_FILE,
-    authorityHost: 'https://login.microsoftonline.com',
   });
 }
 
