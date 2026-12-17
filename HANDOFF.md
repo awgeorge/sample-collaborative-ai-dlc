@@ -79,6 +79,9 @@ or start services.
   retaining legacy AWS interpretation and avoiding fallback to AWS.
 - PostgreSQL execution ownership/attempt fences, human-answer persistence,
   outbox/receipt/usage/conversation records, membership/audits and scoped data.
+- Trusted PostgreSQL activities for opening engine gates, resuming saved answers
+  and recording approved learnings. A local workflow relay retries delivery to
+  the original run through an injected transport.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -112,7 +115,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
   workspace checkpoint/recovery and end-to-end hosted agent execution.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Canonical gate-answer/Quorum paths and durable signal integration.
+- Canonical gate-answer and Quorum APIs, approval policy integration and the
+  Durable Functions signal sender and listener.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -133,14 +137,20 @@ intended boundary, and checkpoint/resume must survive worker destruction.
 
 ## Controller write authority
 
-The owner chose trusted workflow activities on 2026-12-17. Keep execution-mode
-worker grants unchanged. A controller passes the run ID it captured when it
-scheduled an activity. Looking up the current run ID and using it as authority
-would let a stale activity act for a replacement run.
+The owner chose trusted workflow activities on 2026-12-17. The controller
+passes the run ID it captured when scheduling the activity. Using the run
+currently on the execution would let stale work act for its replacement.
+Signed grant formats and AWS behavior are unchanged. The PostgreSQL store
+restricts execution grants to reads. A worker can establish or repeat its own
+stage claim. The controller must claim a replacement callback before
+dispatching a new worker for a parked stage.
 
-The first local activity records a reviewer's learning from an approved stage.
-See [the activity contract](docs/development/azure-platform.md#trusted-controller-activities).
-Other controller writes and the Durable Functions host remain unfinished.
+The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
+describes the gate lifecycle and recovery checks. Consuming an answer returns
+the stored decision for evaluation. The learning activity requires a matching
+human stage approval receipt. The tests supply that receipt directly.
+The next integration step is to apply the shared decision and sensor rules
+before issuing a receipt in a trusted activity. Hosted execution remains disabled.
 
 ## Confirmed decisions and constraints
 
@@ -163,12 +173,17 @@ Other controller writes and the Durable Functions host remain unfinished.
 
 ## Validation evidence and economical restart
 
-The controller activity passed 249 focused tests across 12 files on 2026-12-17.
-The same tests passed again against the same disposable PostgreSQL 17.7
-database. The run used Node 24 and a temporary Vitest configuration because
-Docker was unavailable. It covered the PostgreSQL activity, signed worker
-requests, grants, approval handling and the AWS learning command. It did
-not exercise a hosted workflow, DynamoDB Local, Gremlin or Azurite.
+On 2026-12-17 the local controller work through `1aea6a7c` passed 642 focused
+tests across 24 files twice against the same disposable PostgreSQL 17.7
+database. These runs covered signed worker requests, concurrent parks, stale
+answers, delivery retries, approval evidence, learning history and local AWS
+durable replay. The Azure API, broker and Yjs packages built locally.
+Formatting, secret scanning and strict documentation checks passed. Lint
+reported 93 warnings and dependency checks reported 36 warnings, with no errors.
+
+Docker was unavailable. The focused runs used Node 24 and a temporary Vitest
+configuration without container setup. The full backend and frontend suites,
+DynamoDB Local, Gremlin, Azurite and hosted workflows were outside these runs.
 
 Latest reports before the stop:
 

@@ -12,7 +12,7 @@
 
 **Handoff:** [HANDOFF.md](HANDOFF.md) summarizes the published checkpoint, remaining work, validation caveats and the controller write decision. Read it and the [implementation guide](docs/development/azure-platform.md) before continuing; this plan is the target architecture, not a completion claim.
 
-**Controller authority.** Trusted workflow activities perform controller writes using the run ID captured when scheduled. The write must check ownership atomically. Worker grants stay unchanged. See [controller write authority](HANDOFF.md#controller-write-authority).
+**Controller authority.** Trusted workflow activities perform controller writes using the run ID captured when scheduled. The write must check ownership atomically. Signed worker grant formats stay unchanged. The PostgreSQL worker store reserves execution-wide decisions for the controller. See [controller write authority](HANDOFF.md#controller-write-authority).
 
 ## 1. Recommended approach
 
