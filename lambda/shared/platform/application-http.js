@@ -10,6 +10,7 @@ import { createStageResponsibilityReader } from './stage-responsibility-http.js'
 import { createCatalogHttp } from './catalog-http.js';
 import { createReleaseHttp, releaseHttpError } from './release-http.js';
 import { createAdminUsersHttp } from './admin-users-http.js';
+import { createWorkflowHttp } from './workflow-http.js';
 import { createArtifactHttp } from './artifact-http.js';
 import { createIntentReadHttp, storedIntentCapabilities } from './intent-read-http.js';
 
@@ -31,6 +32,8 @@ const unavailable = () => {
 /** Existing dashboard REST shapes, only for implemented domains. */
 export function createApplicationHttp({
   platform,
+  workflow,
+  log = console,
   clock = () => new Date().toISOString(),
   ids = randomUUID,
 }) {
@@ -77,6 +80,7 @@ export function createApplicationHttp({
   const catalog = createCatalogHttp({ platform, access });
   const releases = createReleaseHttp({ platform });
   const adminUsers = createAdminUsersHttp({ platform });
+  const workflowActions = createWorkflowHttp({ platform, workflow, log });
   const artifactActions = createArtifactHttp({ platform });
   const intentRead = createIntentReadHttp({ platform, clock });
   return async (request, user, route) => {
@@ -249,6 +253,19 @@ export function createApplicationHttp({
       );
       if (!state) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
       return result(state);
+    }
+    const workflowAction =
+      method === 'POST' &&
+      /^(?:artifacts\/([^/]+)\/quorum-edit|quorum-edits\/([^/]+)\/decision)$/.exec(part);
+    if (workflowAction) {
+      if (!workflowActions) return unavailable();
+      await readIntent(projectId, intentId, user);
+      return workflowActions(
+        request,
+        user,
+        { projectId, intentId },
+        workflowAction.slice(1).map((value) => value && segment(value)),
+      );
     }
     const artifactRoute = /^artifacts\/([^/]+)\/versions(?:\/([^/]+))?$/.exec(part);
     const artifactAction = /^artifacts\/([^/]+)\/(content|verify|impact)$/.exec(part);

@@ -6,8 +6,8 @@ import { createApplicationHttp } from '../shared/platform/application-http.js';
  * Only migrated routes are registered. Missing platform domains fail explicitly;
  * this host must not return an empty/success-shaped dashboard or start a run.
  */
-export function createAzureApi({ platform, origin, log = console }) {
-  const application = createApplicationHttp({ platform });
+export function createAzureApi({ platform, origin, workflow, log = console }) {
+  const application = createApplicationHttp({ platform, workflow, log });
   return authenticatedHttp({
     identity: platform.identity,
     origin,
