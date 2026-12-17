@@ -158,6 +158,8 @@ it.each([
   'malformed',
   'missing result',
   'unexpected tool',
+  'denied tool',
+  'unknown completion',
   'wrong model',
   'duplicate result',
   'secret',
@@ -176,6 +178,20 @@ it.each([
   if (mode === 'unexpected tool')
     sink.write(
       line({ type: 'tool.execution_start', data: { toolCallId: '1', toolName: 'shell' } }),
+    );
+  if (mode === 'denied tool')
+    sink.write(
+      line({
+        type: 'tool.execution_start',
+        data: { toolCallId: '1', toolName: 'aidlc-send_output' },
+      }),
+    );
+  if (['denied tool', 'unknown completion'].includes(mode))
+    sink.write(
+      line({
+        type: 'tool.execution_complete',
+        data: { toolCallId: '1', success: mode !== 'denied tool' },
+      }),
     );
   if (mode === 'wrong model')
     sink.write(line({ type: 'assistant.usage', data: { model: 'other' } }));

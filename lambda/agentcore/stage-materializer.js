@@ -750,8 +750,10 @@ const localMcpDisabled = (message) =>
 // local server. A missing grant fails closed: falling back to the local server
 // would silently restore direct data access the deployment opted out of.
 export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
+  const copilot = env.AIDLC_INTENT_GATEWAY === 'copilot';
   if (!env.AIDLC_MCP_GATEWAY_URL) {
-    if (env.ENGINE_DATA_FUNCTION) throw localMcpDisabled('Engine data requires the MCP Gateway');
+    if (copilot || env.ENGINE_DATA_FUNCTION)
+      throw localMcpDisabled('Engine data requires the MCP Gateway');
     return { entry: mcpEntry, trustedEnv };
   }
   if (!grant) {
@@ -761,12 +763,15 @@ export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
   }
   return {
     entry: GATEWAY_PROXY_ENTRY,
+    // The governed proxy needs only the private CA and the scoped launch
+    // context. Do not inherit credentials or provider overrides from the host.
+    ...(copilot ? { runtimeEnv: { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } } : {}),
     trustedEnv: {
       ...trustedEnv,
       AIDLC_MCP_GATEWAY_URL: env.AIDLC_MCP_GATEWAY_URL,
       AIDLC_MCP_GATEWAY_TARGET: env.AIDLC_MCP_GATEWAY_TARGET ?? 'aidlc',
       AIDLC_MCP_GATEWAY_GRANT: grant,
-      ...(env.AIDLC_INTENT_GATEWAY === 'copilot' ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
+      ...(copilot ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
     },
   };
 };

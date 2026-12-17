@@ -82,7 +82,9 @@ export const createCopilotOutputSink = ({
       if (event.type === 'tool.execution_start') {
         const name = data.mcpToolName ?? data.toolName?.replace(/^aidlc-/, '');
         if (
+          typeof data.toolCallId !== 'string' ||
           !data.toolCallId ||
+          calls.has(data.toolCallId) ||
           !governed.tools.includes(name) ||
           (data.mcpServerName && data.mcpServerName !== 'aidlc')
         )
@@ -103,6 +105,7 @@ export const createCopilotOutputSink = ({
       calls.set(data.toolCallId, data);
     } else if (event.type === 'tool.execution_complete') {
       const call = calls.get(data.toolCallId);
+      if (governed && (!call || data.success === false)) return reject();
       if (!call) return;
       calls.delete(data.toolCallId);
       const name = call.mcpToolName || call.toolName || 'tool';
