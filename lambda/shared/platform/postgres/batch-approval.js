@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
+import { selectCurrentArtifactHeads } from '../../artifact-identity.js';
 import { unitCompletion } from '../../unit-completion.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { batchGateOptions } from '../../workflow-decisions.js';
 import { buildEventRow } from '../../v2-process-keys.js';
 import { offeredValidationChoice } from '../../validation-approval.js';
 import { conditionalFailure, requireFields } from '../contracts.js';
+import { readArtifactEntries } from './artifact-rows.js';
 
 const digest = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const index = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -12,6 +14,7 @@ const index = (value) => Number.isSafeInteger(value) && value >= 0;
 // The caller holds the execution lock. Check the current wave and all earlier
 // waves, without making a later, legitimately pending unit block this review.
 async function batchEvidence(db, meta, sectionIndex, batchIndex) {
+  if (meta.executionId !== meta.intentId) return null;
   const { rows } = await db.query(
     `SELECT data FROM process_records WHERE execution_id=$1 AND
      (record_key='UNITPLAN' OR ((record_key LIKE 'UNIT#%' OR record_key LIKE 'UNITPR#%')
@@ -47,10 +50,24 @@ async function batchEvidence(db, meta, sectionIndex, batchIndex) {
     units.some((row) => row.state === 'MERGED' && !Array.isArray(row.integrationResults))
   )
     return null;
+  // A parked review allows human and Quorum edits. Bind the current
+  // revisions, content hashes and stale markers under the same execution
+  // lock as those writers, without loading document bodies.
+  const heads = selectCurrentArtifactHeads(
+    (await readArtifactEntries(db, meta)).map((row) => row.view),
+    meta.intentId,
+  ).filter((head) => head.section_index === sectionIndex && through.has(head.unit_slug));
   return {
     unitSlugs: waves[batchIndex],
     planHash: digest(plan),
-    evidenceHash: digest({ plan, units, unitPrs, repos: meta.repos, prStrategy: meta.prStrategy }),
+    evidenceHash: digest({
+      plan,
+      units,
+      unitPrs,
+      repos: meta.repos,
+      prStrategy: meta.prStrategy,
+      ...(heads.length ? { heads } : {}),
+    }),
   };
 }
 

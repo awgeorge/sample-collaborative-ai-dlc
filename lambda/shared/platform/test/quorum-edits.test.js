@@ -446,3 +446,62 @@ it('checks pinned decision permissions for every approved downstream document', 
   expect(await signals(f)).toHaveLength(0);
   expect(await decide([])).toMatchObject({ state: 'APPLYING', approvedArtifactIds: [] });
 });
+
+it.each([
+  ['the reviewed lane', 'api', 0, false],
+  ['a later wave', 'web', 0, true],
+  ['another section', 'api', 1, true],
+])(
+  'binds batch approval to document revisions in scope when Quorum changes %s',
+  async (_, unitSlug, sectionIndex, valid) => {
+    const f = await humanArtifactScope(platform);
+    const executionId = f.scope.intentId;
+    const orchestratorRunId = 'review-run';
+    await platform.execution.updateExecution({ executionId, status: 'RUNNING', orchestratorRunId });
+    const source = await platform.knowledge.createArtifact(f.scope, {
+      ...artifact('lane', 'design'),
+      provenance: { stageInstanceId: 'design', unitSlug, sectionIndex },
+    });
+    const units = [{ slug: 'api' }, { slug: 'web', dependsOn: ['api'] }];
+    const batches = [['api'], ['web']];
+    const unitPlan = await platform.execution.putUnitPlan({ executionId, units, batches });
+    await platform.execution.syncUnitRows({ executionId, units, batches, sectionIndexes: [0] });
+    await platform.execution.updateUnitState({
+      executionId,
+      sectionIndex: 0,
+      slug: 'api',
+      state: 'MERGED',
+    });
+    const task = {
+      ...f.scope,
+      executionId,
+      orchestratorRunId,
+      sectionIndex: 0,
+      humanTaskId: 'batch',
+    };
+    await platform.controllerActivities.openEngineGate({
+      ...task,
+      kind: 'approval',
+      batch: { batchIndex: 0, unitPlan },
+    });
+    const edit = await pending({ ...f, source });
+    await edit.review();
+    await edit.decide();
+    await platform.controllerActivities.applyQuorumEdit({
+      ...edit.input,
+      rewrites: [{ artifactId: source.logicalKey, content: '# Revised design' }],
+    });
+    const answer = (decision) =>
+      platform.execution.answerHumanTask({
+        executionId,
+        humanTaskId: task.humanTaskId,
+        answeredBy: f.actor.userId,
+        status: 'answered',
+        answer: decision,
+      });
+    expect(Boolean(await answer('approve'))).toBe(valid);
+    if (!valid) expect(await answer('request-changes')).toBeTruthy();
+    const { gate } = await platform.controllerActivities.resumeHumanTask(task);
+    expect(gate.answer).toBe(valid ? 'approve' : 'request-changes');
+  },
+);
