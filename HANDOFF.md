@@ -91,7 +91,9 @@ revision. The published checkout contains migrations through
   approved documents together. The opt-in Durable Functions listener checks
   its task hub, schedules all three phase deadlines and retries signals. The
   private model endpoint checks per-user Copilot consent and stores temporary
-  dispatch receipts. Local tests simulate inference.
+  dispatch receipts. The opt-in Copilot runner signs one turn for a
+  disposable worker and attempts session cleanup on every exit. Local
+  tests simulate the pool and model.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -127,7 +129,7 @@ not delete an Entra identity; stored PR history is not live delivery integration
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
   capture, autonomous stage approvals, durable gate answer delivery and
-  isolated Copilot runner integration for the private Quorum host.
+  Quorum pool provisioning and hosted bootstrap wiring.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -139,7 +141,7 @@ not delete an Entra identity; stored PR history is not live delivery integration
 **Implemented components still needing actual configuration/qualification:**
 
 Entra browser/API identity, per-user OAuth/Copilot entitlement, Key Vault,
-Blob/Web PubSub and network behavior, infrastructure and managed service
+Blob/Web PubSub, Quorum container isolation and egress, infrastructure and managed service
 integration. Local tests and mocked Terraform plans do not establish this.
 
 The runtime isolation proof is particularly important: pool-wide management
@@ -182,8 +184,10 @@ describes the dispatcher, stable retry keys and deadline checks.
 The [Durable Functions listener](docs/development/azure-platform.md#durable-functions-listener-for-quorum)
 consumes only Quorum messages. The [dispatcher and task hub guide](docs/development/azure-platform.md#quorum-model-dispatch-and-task-hub)
 covers migration 020, managed identity settings, consent, recovery and the
-separate private host package. Dispatch defaults off. The private bootstrap
-must supply an isolated runner. Preserve v1 activity order and keep the
+separate private host package. Dispatch defaults off. The
+[isolated Copilot runner guide](docs/development/azure-platform.md#isolated-copilot-runner-for-quorum)
+covers the signed session protocol, pinned pool and key, worker packaging
+and offline CLI regression check. Preserve v1 activity order and keep the
 original hub and route available until active edits drain. Worker grants are
 unchanged. Hosted deployment, inference and recovery checks remain deferred.
 
@@ -207,6 +211,23 @@ unchanged. Hosted deployment, inference and recovery checks remain deferred.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+The Quorum runner through `6e834ab5` passed 364 focused tests across 24
+files on 2026-12-17 with Node 22, a temporary Vitest configuration and
+disposable loopback PostgreSQL 17.7. A signed loopback worker exercised
+the private host and receipt replay. All 15 focused tooling tests passed,
+including the standalone package and an offline native CLI against fixed
+loopback replies. The pinned CLI offered 17 default tools for an empty
+tool list. Limiting the list to the independently disabled `ask_user`
+tool produced a single request with no tools. Keep that regression test
+when upgrading the CLI.
+
+The Azure API, broker, private model, worker context and Yjs builds passed.
+A clean offline install checked the three Functions packages and their
+route separation. The Linux x64 worker image was not built on this Mac
+because Docker was unavailable. The worker package test used a fixture
+executable. Azure session routing, credential isolation, controlled egress,
+shutdown and real Copilot entitlement remain unverified.
 
 Quorum model dispatch and task hub changes through `fc797e5c` passed 348
 focused tests across 24 files twice on 2026-12-17. Both runs used Node 22,

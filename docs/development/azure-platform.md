@@ -1148,7 +1148,8 @@ for the same dedicated hub and account.
 
 **Private host.** The separate `build:quorum` output under
 `lambda/azure-broker/.build-quorum` exports `registerQuorumModelHost`.
-The isolated runtime bootstrap must supply `invokeIsolated` explicitly.
+Registration requires either an injected `invokeIsolated` function or the
+explicit session-pool option below.
 Importing the package registers no routes. The browser consent package has
 no model route. The private app uses the same platform and model settings
 and a distinct `AZURE_QUORUM_CLIENT_ID` for PostgreSQL, Blob and versioned
@@ -1160,10 +1161,77 @@ Only `POST /api/quorum/invoke` accepts the control identity’s app-only
 Entra v2 token for the private audience. Require the
 [`idtyp` claim](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)
 with value `app`, the configured tenant and caller, and the `Quorum.Invoke`
-application role. The isolated runner must honor the abort signal, timeout
-and credential expiry. It receives only the lease, prompt, model, attempt
-key and time limits. Hosted runner isolation, operator-managed identity and
-storage configuration, and restart and recovery qualification remain open.
+application role. The controller keeps the dispatch key and claim in the
+trusted services. Cancellation propagates when the host exposes a disconnect
+signal. The lease deadline applies on every host.
+
+### Isolated Copilot runner for Quorum
+
+Hosted execution remains disabled. The private bootstrap can select
+`registerQuorumModelHost({ useSessionPool: true })` only with a matching
+[custom container session pool](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container).
+The API and private host both pin the following settings into the dispatch
+route. Existing injected runners omit both settings and preserve their
+original route hash. Drain those edits before switching pools or key versions.
+
+- `QUORUM_SESSION_POOL_ORIGIN` is the exact HTTPS management origin
+  `https://<pool>.<environment>.<region>.azurecontainerapps.io`. Only the
+  private identity needs the
+  [session executor role](https://learn.microsoft.com/en-us/azure/container-apps/sessions-usage)
+  on that dedicated pool.
+- `QUORUM_SESSION_SIGNING_KEY_ID` is a versioned Key Vault P-256 key URL.
+  Give the private identity signing access only to this separate key.
+  The workflow grant signing key stays with the control identity.
+- Only the worker takes `QUORUM_SESSION_PUBLIC_KEY`, the matching public key
+  encoded as base64 SPKI DER. It listens on port 8080 with `GET /health`.
+  It rejects known managed identity endpoints and ambient Azure or GitHub
+  credentials at startup. Keep the worker free of identities, persistent
+  volumes, repository mounts and platform secrets.
+
+For each consumed claim the host creates a random session identifier. It
+first sends an empty `POST /quorum/challenge`. The worker refuses forwarded
+authorization headers. The host signs a proof covering the fresh challenge
+and a digest of the exact request body. Only `POST /quorum/run` carries the
+user lease, model and prompt. The worker consumes its single opportunity
+before reading the body and verifies the proof before parsing. A restarted
+worker has a different challenge. The host never retries a turn. It attempts
+[session termination](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#stop-a-session)
+even after a lost response, with a separate five-second timeout. Failed
+teardown discards the answer. Configure pool expiry as a backstop.
+
+The worker starts the pinned CLI in an empty directory with a fresh home
+and passes the prompt over stdin. The CLI receives the user's GitHub token
+only in its child environment. Expiry bounds local use of the token,
+without revoking it upstream. The worker kills the process group on expiry,
+cancellation, overflow or exit and removes the temporary home. It accepts
+one complete assistant message with a successful result and process exit.
+The prompt limit is 2 MiB, the CLI output limit is 8 MiB and the answer
+limit is 256 KiB. Tool events, active MCP servers and provider errors fail
+the turn. The credit setting is a soft limit.
+
+**Local checks.** `node scripts/package-quorum-worker.mjs` creates a
+Linux x64 build context in `lambda/agentcore/.build/quorum-worker` with
+a non-root Dockerfile and the native CLI pinned by the root lockfile.
+The command builds no image. Run the package test and the explicit
+offline CLI check from the repository root on macOS or glibc Linux.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/quorum-worker-package.test.mjs scripts/test/quorum-copilot-offline.mjs
+```
+
+The second test uses the installed CLI, an empty login home, offline mode
+and a loopback server returning fixed JSON. On the pinned version an empty
+[`--available-tools` list](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+restores the default tools. The worker restricts the list to `ask_user`
+and disables that tool independently. Recheck the actual request after CLI
+upgrades.
+
+**Qualification still required.** The probe detects some forwarding errors
+but cannot establish that pool credentials are inaccessible. Keep hosted
+execution disabled until a separately authorized test verifies header
+stripping, metadata isolation, restricted Copilot egress, log redaction,
+session termination, the Linux image and per-user entitlement. Pool
+provisioning and deployed bootstrap wiring remain open.
 
 ### Offline index backfill
 
@@ -1230,11 +1298,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts and deadline scheduling, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                                                                                          |
-| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, isolated Quorum runtime and outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                   |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, Quorum SDK replay, model dispatch receipts, deadline scheduling and signed one-turn workers, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum pool isolation and the separate Terraform foundation                                                                                                                                                                                                                                                                            |
+| Missing implementation, not merely an unrun cloud check          | Durable intent execution and isolated hosted-worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, Quorum pool provisioning and hosted bootstrap, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                         |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
