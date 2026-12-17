@@ -19,11 +19,12 @@ export const publicationStages = [
   'applications',
   'recover',
   'rollback',
+  'history',
   'reconcile',
   'restore',
   'readiness',
 ];
-const zipStage = (stage) => ['recover', 'rollback', 'reconcile'].includes(stage);
+const zipStage = (stage) => ['recover', 'rollback', 'history', 'reconcile'].includes(stage);
 export const historicalStage = (stage) =>
   zipStage(stage) || stage === 'restore' || stage === 'readiness';
 const repository = 'quorum-worker';
@@ -329,7 +330,7 @@ export async function publishQuorumRelease({
       });
     await verifyPool();
     const deployment = {
-      reconcile: stage === 'reconcile',
+      reconcile: stage === 'history' || stage === 'reconcile',
       replacedAttempts: plan.replacedAttempts,
       completed: plan.completed,
       resume: plan.resume,
@@ -410,7 +411,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [stage, directory, ...extra] = process.argv.slice(2);
   if (!publicationStages.includes(stage) || !directory || extra.length)
     throw new Error(
-      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback|reconcile|restore|readiness> <candidate-directory>',
+      'Usage: publish-quorum-release.mjs <' +
+        publicationStages.join('|') +
+        '> <candidate-directory>',
     );
   try {
     const revision = historicalStage(stage)

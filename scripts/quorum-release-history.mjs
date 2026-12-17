@@ -26,6 +26,7 @@ export async function rollbackHistory(journal, legacy, replay) {
   const boundary = checkpoints.findLastIndex(({ state }) => !state.pending.rollback);
   if (boundary < 0) throw new Error('Missing displaced Quorum release');
   return {
+    versionsChecked: snapshots.length,
     source: checkpoints[boundary],
     forward: checkpoints.slice(0, boundary + 1),
     rollback: checkpoints.slice(boundary + 1),

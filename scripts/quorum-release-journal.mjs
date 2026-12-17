@@ -352,16 +352,19 @@ function zipDrainSource({ current, previous }, record, target) {
 // submitted forward release. Restore just its worker on the exact rollback.
 async function reconcileRollback(journal, target, from, pins) {
   const { state, version, readVersion, save, verifyVersion } = journal;
-  const replay = version !== pins.journal_version;
+  // The history stage always starts from the live version. Only reconcile
+  // receives an independent approval and can write or replay a repair.
+  const journalVersion = pins?.journal_version ?? version;
+  const replay = version !== journalVersion;
   if (
     !isVersion(version) ||
-    version < pins.journal_version ||
+    version < journalVersion ||
     (replay && !(state.pending ?? state.current)?.zip_source)
   )
     throw new Error('Stale Quorum journal reconciliation');
 
-  const snapshot = await readVersion(pins.journal_version);
-  if (snapshot.sha256 !== pins.journal_sha256)
+  const snapshot = await readVersion(journalVersion);
+  if (pins && snapshot.sha256 !== pins.journal_sha256)
     throw new Error('Unapproved Quorum journal version or content');
   const legacy = snapshot.state;
   const field = legacy.pending ? 'pending' : 'current';
@@ -378,10 +381,13 @@ async function reconcileRollback(journal, target, from, pins) {
     throw new Error('Expected a legacy ZIP rollback with a missing source');
 
   const history = await rollbackHistory(journal, snapshot, replay);
-  if (
-    history.source.version !== pins.source_version ||
-    history.source.sha256 !== pins.source_sha256
-  )
+  const selected = {
+    source_version: history.source.version,
+    source_sha256: history.source.sha256,
+    journal_version: snapshot.version,
+    journal_sha256: snapshot.sha256,
+  };
+  if (pins && !isDeepStrictEqual(selected, pins))
     throw new Error('Unapproved Quorum journal source version or content');
   const before = history.source.state;
   const source = before.pending;
@@ -409,9 +415,16 @@ async function reconcileRollback(journal, target, from, pins) {
     completed: !legacy.pending,
     async complete() {
       await history.verify();
-      if (replay) await verifyVersion();
+      if (!pins || replay) await verifyVersion();
       else await save(next);
-      return { reconciled: true, from, pending: !!legacy.pending, ...pins };
+      const evidence = {
+        from,
+        pending: !!legacy.pending,
+        versionsChecked: history.versionsChecked,
+      };
+      return pins
+        ? { reconciled: true, ...evidence, ...selected }
+        : { historyVerified: true, ...evidence, reconciliation: selected };
     },
   };
 }
@@ -427,7 +440,7 @@ export async function planApplicationRelease({
 }) {
   const pins = stage === 'reconcile' ? reconciliationApproval(reconciliation) : undefined;
   const journal = await openJournal(binding, credential, journalTransport);
-  if (pins) return reconcileRollback(journal, target, from, pins);
+  if (stage === 'history' || pins) return reconcileRollback(journal, target, from, pins);
   const { state, save, verifyVersion } = journal;
   const { current, previous, pending } = state;
   const restoration =

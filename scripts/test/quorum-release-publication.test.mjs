@@ -964,6 +964,58 @@ async function legacyRollback(
   return { first, second, journal, pins, options, state, worker, baseline };
 }
 
+test('history selects the last forward checkpoint and supplies reviewable pins without writing', async (t) => {
+  for (const complete of [false, true]) {
+    const { journal, options, pins, state, first } = await legacyRollback(t, {
+      complete,
+      forwardCount: 2,
+    });
+    delete options.env.QUORUM_JOURNAL_RECONCILIATION;
+    const before = structuredClone(journal.state);
+    const result = await publishQuorumRelease({ ...options, stage: 'history' });
+    assert.equal(result.historyVerified, true);
+    assert.equal(result.pending, !complete);
+    assert.equal(result.versionsChecked, complete ? 12 : 7);
+    assert.deepEqual(result.reconciliation, pins);
+    assert.doesNotMatch(JSON.stringify(result), /pool_origin|operations|token|credential|scope/i);
+    assert.equal(journal.versionId, pins.journal_version);
+    assert.deepEqual(journal.state, before);
+    assert.deepEqual(first.remote.writes, []);
+    assert.deepEqual(state.commands, []);
+    assert.deepEqual(state.uploads, []);
+    await assert.rejects(publishQuorumRelease(options), /protected Quorum journal/);
+
+    options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify(result.reconciliation);
+    await publishQuorumRelease({ ...options, stage: 'history' });
+    assert.equal(journal.versionId, pins.journal_version);
+    const repair = await publishQuorumRelease(options);
+    assert.equal(repair.reconciled, true);
+    assert.equal(repair.source_version, pins.source_version);
+    assert.equal(repair.versionsChecked, result.versionsChecked);
+    assert.deepEqual(state.uploads, []);
+  }
+});
+
+test('history withholds approval values on an unresolved attempt, active work or late ETag change', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  const history = { ...options, stage: 'history' };
+  const count = journal.writes.length;
+  state.status = () => ({ status: 'RuntimeStarting' });
+  await assert.rejects(publishQuorumRelease(history), /Outstanding OneDeploy/);
+  state.status = undefined;
+  state.counts.dispatches = 1;
+  await assert.rejects(publishQuorumRelease(history), /work remains/);
+  state.counts.dispatches = 0;
+  const send = journal.sendRequest.bind(journal);
+  journal.sendRequest = async (request) => {
+    if (request.method === 'HEAD') journal.version++;
+    return send(request);
+  };
+  await assert.rejects(publishQuorumRelease(history), /changed during verification/);
+  assert.equal(journal.writes.length, count);
+  assert.deepEqual(state.uploads, []);
+});
+
 test('reconciliation restores only the displaced worker and recovery submits only missing ZIPs', async (t) => {
   const { first, journal, pins, options, state, worker, baseline } = await legacyRollback(t);
   const expected = structuredClone(journal.state);
