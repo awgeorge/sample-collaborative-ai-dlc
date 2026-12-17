@@ -34,7 +34,7 @@ The existing AWS durable host and its step names/order remain in place.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | Composition and binding | Lazy provider loading, capability checks, immutable creation-time bindings, legacy AWS interpretation                                                                                       | Capabilities describe implemented contracts, not full feature parity                                                  |
 | Execution persistence   | PostgreSQL execution/stage rows, ownership fences, human answers with outbox signals, outputs, metrics, receipts, conversation-state resume and unit scheduling records                     | Not every existing process-store operation has been ported                                                            |
-| Intent orchestration    | Opt-in Durable Functions host for pinned sequential plans, worker callbacks, validation, revisions and cancellation                                                                         | Requires a trusted dispatcher and dedicated task hub. Hosted execution remains disabled                               |
+| Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool and credential integration. Hosted execution remains disabled                          |
 | Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces, worker bootstrap and deployment routing remain to be integrated |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
@@ -624,7 +624,7 @@ registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
 execution-integrated release selection, hosted intent startup, parallel
-scheduling, rewind and isolated production agent integration,
+scheduling, rewind and hosted worker image and credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -948,8 +948,8 @@ platform intents. The shipped entry point supplies no intent dispatcher.
 There is no public start or cancellation endpoint. The existing dashboard
 continues to report `executionEnabled: false`.
 
-**Schedule a pinned run.** Trusted code passes `dispatchIntent` and a
-dedicated `taskHub` with `name` and storage `account` to `registerPlatformApi`.
+**Schedule a pinned run.** Trusted code passes either `intentWorker` or
+a custom `dispatchIntent` and a dedicated `taskHub` with `name` and storage `account` to `registerPlatformApi`.
 Keep it separate from the Quorum host and its drain checks. The controller
 uses `intentRoute(taskHub)` from `intent-client.js` for the route. The
 private `controllerActivities.intentWorkflow` operations take the same
@@ -964,8 +964,9 @@ and `route`. The execution ID must equal the intent ID.
 - An execution lock protects the snapshot check. The ordered plan and
   cursor in `INTENT#<run>` commit with one `intent-start` outbox entry.
   Scheduling the same run again leaves its original plan in place.
-  No SQL migration is required. Upgrade the outbox readers and controller
-  together before scheduling any intents. Older readers lack route filtering.
+  Upgrade outbox readers and controllers together before scheduling intents.
+  Older readers lack route filtering. All PostgreSQL hosts now require
+  migration 021 even when intent dispatch is disabled.
 - `intent-signals` polls every 15 seconds. It claims only signals for the
   bound platform, project, run and route. Only a start can create a Durable
   instance. The client checks its name, instance ID and exact input before
@@ -976,11 +977,11 @@ calling `dispatchIntent`. The dispatcher receives the scope, planned stage,
 ownership, validation round, optional `resumeHumanTaskId` and an
 `idempotencyKey`. Return `{ accepted: true }` only after accepting
 responsibility for that key. A retried call must reconcile the same job.
-Check ownership before starting work. Workspace initialization, isolated
-worker dispatch and recovery are still separate implementation work.
+Check ownership before starting work. The built-in dispatcher commits its
+job and the dispatch acknowledgement under the execution lock.
 
 The worker writes its stage state using the existing signed grant. The
-trusted dispatcher separately calls `completeStage(scope, result)` with
+custom dispatcher separately calls `completeStage(scope, result)` with
 `stageInstanceId`, `stageCallbackId` and the observed `state`, plus any
 `reviewVerdict`, `ensembleEvidence` or `changedInputs`. The state must match
 the stored `SUCCEEDED`, `FAILED` or `WAITING_FOR_HUMAN` row. One transaction
@@ -1007,7 +1008,73 @@ and dispatch key. An elapsed timer never authorizes a second job.
 `status(scope)` reads the execution lifecycle or reports `SUPERSEDED`.
 `cancel(scope)` preserves answered tasks, retires an unanswered gate and
 queues a wake with the `CANCELLED` transition. This fences worker writes.
-Stopping a live worker process will require the isolated runtime adapter.
+The built-in dispatcher retires the grant and requests session shutdown
+on its next reconciliation.
+
+### Isolated intent workers
+
+**Upgrade and routing.** Migration `021-intent-jobs.sql` adds a partial
+index for live `INTENT_JOB#` records. Apply the reviewed migration in
+coordination with all PostgreSQL hosts. Startup checks the exact schema
+history. Keep earlier in-flight executions with their original dispatcher.
+There is no conversion from an existing callback to a managed job.
+
+For a dedicated intent host, pass `intentWorker` to `registerPlatformApi`.
+Supply a dedicated HTTPS `poolOrigin`, an explicit controller `credential`,
+a versioned Key Vault P-256 `keyId`, the fixed HTTPS `engineEndpoint`,
+`modelEndpoint` and `mcpEndpoint`, and an immutable `runtimeVersion`.
+The controller pins these routes, key version, runtime, task hub and
+platform binding at first acceptance. A different profile cannot claim its
+work. Keep the original profile through parked gates and cleanup. Never
+share this pool or task hub with Quorum.
+
+**Run and reconcile.** Every ten seconds the `intent-workers` timer claims
+up to four due jobs with 90-second leases. Each callback reserves one
+session, grant and Blob ID. Only the controller obtains pool credentials.
+It checks the worker challenge, signs the operation and exact body, then
+rechecks ownership and commits the send decision immediately before POST.
+A lost response permits only signed polling of that session. Even a crash
+between committing the decision and sending the request cannot authorize
+a second start. The job fails closed on a rejected proof or after one hour.
+Cleanup retries grant retirement and session stop independently of stage
+advancement. The timer must remain active until cleanup finishes.
+
+**Worker contract.** `createIntentWorker` in `lambda/agentcore/intent-worker.js`
+accepts the matching endpoints and runtime version, a pinned P-256 public
+`verificationKey` and a trusted `prepareRuntime` callback. The callback
+receives the scoped stage grant, payload, private paths and abort signal.
+It must redeem a fresh user-bound model gateway `token` for the pinned
+binding, with `expiresAt` in epoch milliseconds within the grant lifetime.
+An optional `dispose` releases resources. List any additional sensitive
+values in `secrets` for checkpoint rejection. The runner uses the existing
+remote store, catalog, graph and stage command. Configure
+`RUNTIME_MCP_CREDENTIALS=gateway_only` in the worker. The pool must strip
+management credentials and deny worker identity and unrestricted egress.
+
+**Restore and verify.** The current adapter accepts explicit Codex stages
+and full checkouts. It requires the matching validated Codex rollout for a
+resume. A different stage receives only the workspace. The versioned JSON
+manifest is limited to 16 MiB including base64 encoding and 10,000 entries.
+Regular files, executable bits, directories and a restricted set of Git
+metadata are supported. Git remotes are rebuilt from pinned repositories.
+Runtime directories, hooks, local Git configuration and credential homes
+are excluded. Links, unsafe paths, unsupported metadata, recognized
+credential material and unrelated conversation files fail closed.
+
+The controller pins the digest and size of the result and checkpoint
+before an immutable upload. A retry can recover that exact upload after
+worker loss. It verifies the scoped Blob version and content before closing
+the callback and again before starting a replacement session. Only the
+reference, validation evidence and routing metadata enter PostgreSQL.
+A plain completion cannot bypass a managed checkpoint. Loss of the worker
+before upload can leave no recoverable result. Never manually reset a sent
+job to queued.
+
+The local tests use PostgreSQL, Azurite, a loopback worker, a simulated
+pool and a deterministic substitute for CLI execution. The shipped API
+does not enable this host. Hosted credential redemption, worker image and
+pool bootstrap, governed Copilot driver and conversation recovery, network
+isolation and real inference remain separate integration work.
 
 ### Parallel review
 
@@ -1461,8 +1528,8 @@ and networking, stopped-site OneDeploy behavior and session isolation
 need separate setup or live qualification.
 Drain active edits under the original route before changing the worker
 digest, egress profile, key version, hub or token vault. Preserve the old
-services and network policy until recovery is complete. No new schema
-migration is needed beyond 020.
+services and network policy until recovery is complete. Quorum uses migration
+020 and the shared PostgreSQL adapter also requires migration 021.
 
 ### Quorum worker publication and release automation
 
@@ -2009,11 +2076,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                         |
-| Missing implementation, not merely an unrun cloud check          | Hosted intent startup, parallel scheduling and isolated worker integration, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                     |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                               |
+| Missing implementation, not merely an unrun cloud check          | Hosted intent startup, parallel scheduling and hosted worker bootstrap, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                               |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

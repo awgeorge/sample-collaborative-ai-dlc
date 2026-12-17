@@ -54,7 +54,8 @@ succeed. No patch application or copying from private handoff bundles is needed.
 Do not overwrite another person's edits or substitute a different upstream
 revision. The published checkout contains migrations through
 `019-user-retirement.sql`. The local controller branch adds
-`020-quorum-dispatch.sql`. Cloning does not apply migrations or start services.
+`020-quorum-dispatch.sql` and `021-intent-jobs.sql`. Coordinate the schema
+upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 
 ## Start reading here
 
@@ -84,10 +85,10 @@ revision. The published checkout contains migrations through
 - Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
   enforcing pinned sensors on sequential and lane validations, issuing approval
   and override receipts, checking batch integration and recording approved learnings.
-- Opt-in Durable Functions orchestration for pinned sequential plans. A
-  trusted dispatcher is injected in local tests. The controller handles
-  stage callbacks, human questions, revisions, approvals and cancellation
-  with a PostgreSQL cursor and scoped workflow signals.
+- Opt-in Durable Functions orchestration for pinned sequential plans.
+  The controller handles callbacks, questions, revisions and approvals.
+  Local tests exercise signed single-use workers, cancellation, grant
+  retirement and workspace recovery from immutable Blob checkpoints.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -144,8 +145,10 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Production isolated-worker bootstrap and dispatch, workspace checkpoint
-  and recovery, hosted intent startup and end-to-end agent execution.
+- Hosted intent startup, isolated pool and worker image bootstrap, scoped
+  credential redemption and end-to-end agent execution. The current portable
+  conversation format handles Codex. Governed Copilot stages still need a
+  production driver and validated conversation store.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, new-intent pin capture, parallel
@@ -182,10 +185,12 @@ dispatching a new worker for a parked stage.
 
 The [sequential intent host](docs/development/azure-platform.md#durable-functions-intent-orchestration)
 uses a separate task hub from Quorum. Its entry point is trusted controller
-code with an injected dispatcher. The packaged API keeps it disabled.
-Keep the same route and run across retries. The next runtime work is to
-connect an isolated dispatcher and recover a saved workspace and conversation
-after a worker is destroyed.
+code with a dedicated dispatcher. The packaged API keeps it disabled.
+Keep the same route and run across retries. The
+[isolated dispatch guide](docs/development/azure-platform.md#isolated-intent-workers)
+covers the job lease, signed pool protocol and recovery after worker loss.
+Keep the original profile available until every running and parked intent
+has finished and session cleanup has succeeded.
 
 The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
 describes the gate lifecycle and recovery checks. For sequential human validation,
