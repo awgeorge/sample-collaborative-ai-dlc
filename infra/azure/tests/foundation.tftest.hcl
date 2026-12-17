@@ -852,3 +852,89 @@ run "quorum_rejects_deployer_as_drain_verifier" {
   }
   expect_failures = [var.quorum_drain_verifier]
 }
+
+run "intent_routes_absent_by_default" {
+  command = plan
+  assert {
+    condition     = length(azurerm_private_endpoint.intent) == 0 && length(azurerm_private_dns_zone.quorum_host) == 0 && output.intent_endpoint_settings == null
+    error_message = "Default installations must leave intent networking off."
+  }
+}
+
+run "private_intent_routes_without_quorum" {
+  command = plan
+  variables {
+    intent_private_endpoints = {
+      gateway = "aidlctest-intent-gateway-abcdef.region.azurewebsites.net"
+      broker  = "aidlctest-intent-broker.azurewebsites.net"
+    }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent["broker"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.9" }
+      private_dns_zone_configs = [{
+        record_sets = [{ type = "A", fqdn = "aidlctest-intent-broker.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.9"] }]
+      }]
+    }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent["gateway"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.8" }
+      private_dns_zone_configs = [{
+        record_sets = [{ type = "A", fqdn = "aidlctest-intent-gateway-abcdef.region.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.8"] }]
+      }]
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_private_endpoint.intent) == 2 &&
+      length(azurerm_private_dns_zone.quorum_host) == 1 &&
+      azurerm_private_dns_zone.quorum_host["sites"].name == "privatelink.azurewebsites.net" &&
+      length(azurerm_private_dns_zone_virtual_network_link.quorum_host) == 1 &&
+      length(azurerm_private_endpoint.quorum_model) == 0 &&
+      alltrue([for role, endpoint in azurerm_private_endpoint.intent :
+        endpoint.private_service_connection[0].subresource_names[0] == "sites" &&
+        !endpoint.private_service_connection[0].is_manual_connection &&
+        endpoint.private_service_connection[0].name == "intent-${role}" &&
+        output.intent_endpoint_settings["INTENT_${upper(role)}_ORIGIN"] == "https://${var.intent_private_endpoints[role]}"
+      ])
+    )
+    error_message = "Intent routing needs two separate site endpoints and one shared DNS zone."
+  }
+}
+
+run "reject_mixed_intent_roles" {
+  command = plan
+  variables {
+    intent_private_endpoints = {
+      gateway = "aidlctest-intent-broker.azurewebsites.net"
+      broker  = "aidlctest-intent-broker.azurewebsites.net"
+    }
+  }
+  expect_failures = [var.intent_private_endpoints]
+}
+
+run "reject_wrong_site_dns" {
+  command = plan
+  variables {
+    intent_private_endpoints = {
+      gateway = "aidlctest-intent-gateway.azurewebsites.net"
+      broker  = "aidlctest-intent-broker.azurewebsites.net"
+    }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent["gateway"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.8" }
+      private_dns_zone_configs = [{
+        record_sets = [{ type = "A", fqdn = "aidlctest-intent-gateway.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.9"] }]
+      }]
+    }
+  }
+  expect_failures = [azurerm_private_endpoint.intent["gateway"]]
+}
