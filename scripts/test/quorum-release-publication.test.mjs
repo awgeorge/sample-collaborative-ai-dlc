@@ -441,7 +441,13 @@ test('a partial update rolls back to the last complete release and the rollback 
   await assert.rejects(publishQuorumRelease(restore), /Rollback requires/);
   await assert.rejects(publishQuorumRelease({ ...first.apps, stage: 'recover' }), /exact pending/);
   interruptRestore = false;
-  const result = await publishQuorumRelease({ ...restore, stage: 'recover' });
+  const retry = guardedDeployment(second, first, 'recover');
+  retry.state.busy = source.pool_origin;
+  const { version } = journal;
+  await assert.rejects(publishQuorumRelease(retry.options), /work remains/);
+  assert.equal(journal.version, version);
+  retry.state.busy = undefined;
+  const result = await publishQuorumRelease(retry.options);
   assert.equal(result.rollback, true);
   assert.deepEqual(journal.state.current.zip_source, source);
   assert.equal(journal.state.pending, null);
@@ -635,6 +641,15 @@ test('old deployment bindings and journal entries still support ZIP recovery', a
   const receipt = await publishQuorumRelease(apps);
   assert.equal(journal.state.current.pool_settings, undefined);
   assert.deepEqual(await publishQuorumRelease(apps), receipt);
+  const initial = { apps, journal };
+  const { options, state } = guardedDeployment(initial, initial, 'recover');
+  const { version } = journal;
+  state.counts.dispatches = 1;
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  state.counts.dispatches = 0;
+  assert.deepEqual(await publishQuorumRelease(options), { ...receipt, stage: 'recover' });
+  assert.deepEqual(state.sessions, [apps.binding.pool_origin, apps.binding.pool_origin]);
+  assert.equal(journal.version, version);
   assert.deepEqual(sent, targets);
 });
 
@@ -893,6 +908,29 @@ test('ZIP-only rollback requires the verifier and both stopped routes already po
   assert.deepEqual(state.sessions, []);
   assert.equal(first.journal.version, version);
   assert.deepEqual(state.uploads, []);
+});
+
+test('a blocked ZIP rollback preserves the accepted ID and detects a stale journal on recovery', async (t) => {
+  const { first, second } = await pairedReleases(t);
+  const { journal } = first;
+  const { options, state } = guardedDeployment(second, first, 'rollback');
+  state.messages = (queue) => (state.uploads.length && queue.endsWith('-control-01') ? 1 : 0);
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(state.uploads.length, 1);
+  assert.deepEqual(journal.state.pending.operations, [{ target: targets[0], operation }]);
+  const recover = { ...options, stage: 'recover' };
+  state.messages = () => {
+    state.messages = undefined;
+    journal.version++;
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(recover), { statusCode: 412 });
+  assert.equal(state.uploads.length, 1);
+  assert.deepEqual(journal.state.pending.operations, [{ target: targets[0], operation }]);
+  await publishQuorumRelease(recover);
+  assert.deepEqual(first.sent, [...targets, ...targets]);
+  assert.equal(journal.state.pending, null);
+  assert.deepEqual(state.commands, []);
 });
 
 test('ZIP-only rollback checks both live pools without changing the journal or invoking Terraform when busy', async (t) => {
