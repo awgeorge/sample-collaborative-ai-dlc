@@ -21,11 +21,10 @@ import { runCredentialJob } from '../credential-session.js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import { closeEngineGraph, engineGraphOpener } from '../engine-graph.js';
 import { runOneShotPrompt, extractJsonObject, oneShotUsage } from '../cli/one-shot.js';
+import { buildPlanPrompt } from '../../shared/quorum-edit-prompts.js';
+export { buildPlanPrompt };
 import { quorumCliModels } from '../model-resolver.js';
 import {
-  PLAN_CONTEXT_DOC_LIMIT,
-  PLAN_TARGET_DOC_LIMIT,
-  bounded,
   sanitizePlan,
   fetchArtifactForEdit,
   fetchClosureForEdit,
@@ -39,41 +38,6 @@ const logger = new Logger({
 const PLAN_ONE_SHOT_TIMEOUT_MS = 300_000;
 
 const jobKey = (p) => `${p.executionId}:qedit-plan:${p.editId}`;
-
-export const buildPlanPrompt = ({ artifact, changeDescription, downstream, requestedByName }) => {
-  const lines = [
-    'You are Quorum, a collaboration-oriented assistant coordinating a post-hoc edit of project documents.',
-    'A human wants to change ONE document. Documents downstream of it (derived from it, consuming it, or citing it) may drift out of sync.',
-    'Assess EACH downstream artifact: does it need an update to stay consistent with the requested change, or does it remain valid as-is?',
-    '',
-    'Respond with ONLY a JSON object, no prose, in this exact shape:',
-    '{"summary": "<1-3 sentences on the overall impact>", "items": [{"artifactId": "<id>", "action": "update" | "verify-unaffected", "rationale": "<why, one or two sentences>", "proposedChange": "<what would change, short>"}]}',
-    'Rules: every artifactId MUST be one of the downstream artifact ids listed below. Include every downstream artifact exactly once. No markdown, no code fences.',
-    '',
-    `Requested by: ${requestedByName || 'unknown'}`,
-    `Requested change to "${artifact.title || artifact.id}" (${artifact.artifact_type ?? 'document'}):`,
-    changeDescription,
-    '',
-    '--- TARGET DOCUMENT (current content) ---',
-    bounded(artifact.content, PLAN_TARGET_DOC_LIMIT),
-    '--- END TARGET DOCUMENT ---',
-    '',
-    `Downstream artifacts (${downstream.length}):`,
-  ];
-  for (const d of downstream) {
-    lines.push(
-      '',
-      `- artifactId: ${JSON.stringify(d.id)}`,
-      `  type: ${d.artifactType ?? 'unknown'} · title: ${d.title ?? d.id} · relation: ${(d.via ?? []).join(', ')} · depth: ${d.depth}`,
-      `  content (bounded):`,
-      bounded(d.content ?? '', PLAN_CONTEXT_DOC_LIMIT),
-    );
-  }
-  if (downstream.length === 0) {
-    lines.push('(none — the change affects only the target document)');
-  }
-  return lines.join('\n');
-};
 
 export const createQuorumEditPlanStart = ({
   openGraph,
