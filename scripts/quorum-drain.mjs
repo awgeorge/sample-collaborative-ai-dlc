@@ -194,7 +194,10 @@ export async function withVerifiedDrain(
       const initial = await queuedMessages(verifier, access, fetcher, signal);
       const active = await instances(verifier, access.storage, fetcher, signal);
       const sourceOccupied = await occupied(source.pool_origin, identity, fetcher, signal);
-      const targetOccupied = await occupied(target.pool_origin, identity, fetcher, signal);
+      const targetOccupied =
+        source.pool_origin === target.pool_origin
+          ? sourceOccupied
+          : await occupied(target.pool_origin, identity, fetcher, signal);
       const queued = initial || (await queuedMessages(verifier, access, fetcher, signal));
       const { edits, signals, dispatches } = await counts();
       const evidence = {

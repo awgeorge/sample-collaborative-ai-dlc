@@ -160,7 +160,7 @@ async function ensureImage(client, { manifest, blobs }, publish, abortSignal) {
     throw new Error('Registry manifest verification failed');
 }
 
-async function restoreApplications(
+async function deployDrainedApplications(
   {
     deployment,
     plan,
@@ -175,61 +175,62 @@ async function restoreApplications(
   { check, verifier },
 ) {
   const destination = deployment.binding;
-  const origins = plan.restoration.retry
-    ? [binding.pool_origin, destination.pool_origin]
-    : [binding.pool_origin];
   async function verifyDrain() {
     await verifySource();
     await verifyPool();
     return check();
   }
-  const operations = await deployAzureFunctions({
+  async function restorePool(preflight, verifyRoutes) {
+    const origins = plan.restoration.retry
+      ? [binding.pool_origin, destination.pool_origin]
+      : [binding.pool_origin];
+    // A retry can start with a partial switch. Pin each site's observed
+    // origin until the inspected plan explicitly changes that site.
+    const routes = await verifyRoutes({ allowed: origins });
+    await preflight(routes);
+    const switchRequired = await restoreQuorumPool({
+      env,
+      source: binding,
+      target: destination,
+      retry: plan.restoration.retry,
+      routes,
+      getAssertion,
+      execute: terraformExecutor,
+      preview,
+      verifier,
+      beforeApply: async () => {
+        if (plan.resume?.length) throw new Error('Pool changed after rollback uploads began');
+        await preflight(routes);
+        await plan.checkpoint([]);
+        // A reservation is durable and resumable. Recheck after the blob
+        // write before allowing a saved plan to change either route.
+        await preflight(routes);
+        await plan.verifyVersion();
+      },
+    });
+    if (preview) {
+      if (switchRequired && plan.resume?.length)
+        throw new Error('Pool changed after rollback uploads began');
+      const drain = await preflight(routes);
+      await plan.verifyVersion();
+      return {
+        ready: true,
+        from: env.QUORUM_RELEASE_FROM,
+        pool_origin: destination.pool_origin,
+        switchRequired,
+        drain,
+      };
+    }
+  }
+  const result = await deployAzureFunctions({
     ...deployment,
     verifyDrain,
     verifier,
     preview,
-    async restorePool(preflight, verifyRoutes) {
-      // A retry can start with a partial switch. Pin each site's observed
-      // origin until the inspected plan explicitly changes that site.
-      const routes = await verifyRoutes({ allowed: origins });
-      await preflight(routes);
-      const switchRequired = await restoreQuorumPool({
-        env,
-        source: binding,
-        target: destination,
-        retry: plan.restoration.retry,
-        routes,
-        getAssertion,
-        execute: terraformExecutor,
-        preview,
-        verifier,
-        beforeApply: async () => {
-          if (plan.resume?.length) throw new Error('Pool changed after rollback uploads began');
-          await preflight(routes);
-          await plan.checkpoint([]);
-          // A reservation is durable and resumable. Recheck after the blob
-          // write before allowing a saved plan to change either route.
-          await preflight(routes);
-          await plan.verifyVersion();
-        },
-      });
-      if (preview) {
-        if (switchRequired && plan.resume?.length)
-          throw new Error('Pool changed after rollback uploads began');
-        const drain = await preflight(routes);
-        await plan.verifyVersion();
-        return {
-          ready: true,
-          from: env.QUORUM_RELEASE_FROM,
-          pool_origin: destination.pool_origin,
-          switchRequired,
-          drain,
-        };
-      }
-    },
+    restorePool: plan.restoration ? restorePool : undefined,
   });
-  if (preview) return operations;
-  return plan.complete(operations);
+  if (preview) return result;
+  return plan.complete(result);
 }
 
 export async function publishQuorumRelease({
@@ -270,6 +271,8 @@ export async function publishQuorumRelease({
         !binding.pool_settings)
     )
       throw new Error('Expected protected source and drain verifier settings');
+    if ((stage === 'recover' || stage === 'rollback') && !env.QUORUM_DRAIN_BINDING)
+      throw new Error('Expected a protected ZIP drain verifier');
     journalTarget(binding);
     if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
     if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
@@ -335,24 +338,33 @@ export async function publishQuorumRelease({
       wait,
       log,
     };
-    if (!restore) {
+    if (stage === 'applications') {
       const operations = await deployAzureFunctions(deployment);
       await verifyPool();
       receipt = await plan.complete(operations);
     } else {
-      // Never send a session credential until both origins have been
-      // authenticated as pools in the approved private environment.
+      // ZIP-only operations supply a destination binding. Only the journal
+      // can identify the source worker in that same Azure environment.
+      const source = restore
+        ? binding
+        : {
+            ...binding,
+            worker_digest: plan.drainSource.worker_digest,
+            pool_origin: plan.drainSource.pool_origin,
+            pool_settings: plan.drainSource.pool_settings,
+          };
+      // Authenticate both origins with ARM before sending session credentials.
       const verifySource = () =>
         checkPool(
-          binding,
-          poolTarget(binding, binding.worker_digest),
-          hostname + '/' + repository + '@' + binding.worker_digest,
+          source,
+          poolTarget(source, source.worker_digest),
+          hostname + '/' + repository + '@' + source.worker_digest,
           { ...request, signal: AbortSignal.timeout(30000) },
         );
       await verifySource();
       receipt = await withVerifiedDrain(
         {
-          source: binding,
+          source,
           target: destination,
           env,
           getAssertion,
@@ -362,7 +374,7 @@ export async function publishQuorumRelease({
           database: drainDatabase,
         },
         (drain) =>
-          restoreApplications(
+          deployDrainedApplications(
             {
               deployment,
               plan,

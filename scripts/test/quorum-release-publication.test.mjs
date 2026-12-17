@@ -309,15 +309,12 @@ async function candidate(t, { baseline, ...options } = {}) {
   });
   release.remote.bytes = release.bytes;
   if (baseline) release.apps.env.QUORUM_RELEASE_FROM = baseline.apps.approvedHash;
+  release.apps.env.QUORUM_DRAIN_BINDING = JSON.stringify(drainBinding(release.apps.binding));
   return release;
 }
 
 function rollback(source, destination) {
-  return {
-    ...destination.apps,
-    stage: 'rollback',
-    env: { QUORUM_RELEASE_FROM: source.apps.approvedHash },
-  };
+  return guardedDeployment(source, destination, 'rollback').options;
 }
 
 test('an interrupted poll resumes exact operations without re-uploading and a lost final receipt is idempotent', async (t) => {
@@ -334,7 +331,8 @@ test('an interrupted poll resumes exact operations without re-uploading and a lo
     targets.slice(0, 2).map((target) => ({ target, operation })),
   );
   await assert.rejects(publishQuorumRelease(apps), /baseline/);
-  const recover = { ...apps, stage: 'recover' };
+  const initial = { apps, journal };
+  const recover = guardedDeployment(initial, initial, 'recover').options;
   const other = await candidate(t, { journal, source: 'c'.repeat(40) });
   await assert.rejects(publishQuorumRelease({ ...other.apps, stage: 'recover' }), /exact pending/);
   assert.deepEqual(other.sent, []);
@@ -369,7 +367,8 @@ test('a changed pool after all uploads leaves recovery pending until the pinned 
   assert.equal(journal.state.current, null);
   drift = false;
   pool.customContainerTemplate.containers[0].image = image;
-  await publishQuorumRelease({ ...apps, stage: 'recover' });
+  const initial = { apps, journal };
+  await publishQuorumRelease(guardedDeployment(initial, initial, 'recover').options);
   assert.deepEqual(sent, targets);
   assert.equal(journal.state.current.sha256, apps.approvedHash);
 });
@@ -496,7 +495,10 @@ test('a lost upload response blocks fresh releases, recovery and rollback even o
     },
   });
   await assert.rejects(publishQuorumRelease(second.apps), /lost/);
-  await assert.rejects(publishQuorumRelease({ ...second.apps, stage: 'recover' }), /Unresolved/);
+  await assert.rejects(
+    publishQuorumRelease(guardedDeployment(first, second, 'recover').options),
+    /Unresolved/,
+  );
   await assert.rejects(publishQuorumRelease(rollback(second, first)), /Unresolved/);
   await assert.rejects(publishQuorumRelease(first.apps), /baseline/);
   assert.deepEqual(first.sent, targets);
@@ -587,7 +589,11 @@ test('a late activation prevents committing a receipt even after all three opera
   assert.deepEqual(sent, targets);
   assert.equal(journal.state.current, null);
   assert.equal(journal.state.pending.operations.length, 3);
-  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /stopped private Flex/);
+  const initial = { apps, journal };
+  await assert.rejects(
+    publishQuorumRelease(guardedDeployment(initial, initial, 'recover').options),
+    /stopped private Flex/,
+  );
   assert.deepEqual(sent, targets);
 });
 
@@ -633,32 +639,36 @@ test('old deployment bindings and journal entries still support ZIP recovery', a
 });
 
 // Drive both SDKs, the Terraform boundary, and the stopped-site deployer from
-// the same simulated release. The runner starts with the source binding only.
-function restoration(source, destination) {
+// the same simulated release. Only a pool switch starts on the source binding.
+function guardedDeployment(source, destination, stage = 'restore') {
+  const restore = stage === 'restore';
   const from = source.apps.binding;
   const target = destination.apps.binding;
   const verifier = drainBinding(from);
   const state = {
     counts: { edits: 0, signals: 0, dispatches: 0 },
-    active: from,
+    active: restore ? from : target,
+    sessions: [],
     commands: [],
     reads: [],
     uploads: [],
   };
   const options = {
     ...destination.apps,
-    stage: 'restore',
-    binding: from,
+    stage,
+    binding: restore ? from : target,
     drainCredential: { getToken: async () => ({ token: 'drain-fixture' }) },
     drainDatabase: async (_, __, work) => work(async () => state.counts),
     env: {
-      ...restoreEnvironment(from, target),
-      QUORUM_POOL_RESTORE_ENABLED: 'true',
+      ...(restore
+        ? { ...restoreEnvironment(from, target), QUORUM_POOL_RESTORE_ENABLED: 'true' }
+        : {}),
       QUORUM_DRAIN_BINDING: JSON.stringify(verifier),
-      QUORUM_RELEASE_FROM: source.apps.approvedHash,
+      QUORUM_RELEASE_FROM: source === destination ? 'initial' : source.apps.approvedHash,
     },
     getAssertion: async () => 'fixture-oidc',
     terraformExecutor: async (_, [command, , output]) => {
+      assert.ok(restore, 'ZIP-only deployment cannot invoke Terraform');
       state.commands.push(command);
       if (command === 'show') {
         const plan = restorePlan(from, target, state.active);
@@ -683,8 +693,12 @@ function restoration(source, destination) {
         return queueDepth(state.messages?.(pathname) ?? 0);
       if (hostname === verifier.storage_account + '.table.core.windows.net')
         return Response.json({ value: state.instances ?? [] });
-      if (pathname === '/.management/listSessions')
-        return Response.json({ value: [], count: 0, nextLink: null });
+      if (pathname === '/.management/listSessions') {
+        const origin = new URL(url).origin;
+        state.sessions.push(origin);
+        const value = state.busy === origin ? [{ identifier: 'private-session' }] : [];
+        return Response.json({ value, count: value.length, nextLink: null });
+      }
       if (pathname.endsWith('/sessionPools/' + new URL(from.pool_origin).hostname.split('.')[0]))
         return source.apps.fetcher(url, request);
       if (pathname.endsWith('/config/appsettings/list')) {
@@ -745,7 +759,7 @@ async function pairedReleases(t) {
   await publishQuorumRelease(first.apps);
   const second = await candidate(t, { baseline: first });
   await publishQuorumRelease(second.apps);
-  return { first, second, ...restoration(second, first) };
+  return { first, second, ...guardedDeployment(second, first) };
 }
 
 test('readiness checks the retained release with restore disabled and never reserves or deploys it', async (t) => {
@@ -797,6 +811,101 @@ test('an old acknowledgement cannot override work appearing during planning or a
   );
   assert.ok(!state.commands.includes('apply'));
   assert.deepEqual(state.uploads, []);
+});
+
+test('ZIP-only forward recovery holds admission through the receipt, skips accepted uploads and verifies read-only replay', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  let interrupted = true;
+  const second = await candidate(t, {
+    baseline: first,
+    status() {
+      if (interrupted) throw new Error('interrupted');
+    },
+  });
+  await assert.rejects(publishQuorumRelease(second.apps), /interrupted/);
+  interrupted = false;
+  const { options, state } = guardedDeployment(first, second, 'recover');
+  const { journal } = first;
+  const { version } = journal;
+  const send = journal.sendRequest.bind(journal);
+  let held = false;
+  journal.sendRequest = async (request) => {
+    if (request.method !== 'GET')
+      assert.ok(held, 'checkpoint and receipt checks use the admission lock');
+    return send(request);
+  };
+  options.drainDatabase = async (_, __, work) => {
+    assert.equal(held, false);
+    held = true;
+    try {
+      return await work(async () => state.counts);
+    } finally {
+      held = false;
+    }
+  };
+  state.busy = first.apps.binding.pool_origin;
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(held, false);
+  assert.equal(journal.version, version);
+  state.busy = undefined;
+  state.instances = [{ RuntimeStatus: 'Pending' }];
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.uploads, []);
+  state.instances = [];
+  state.messages = (queue) => (state.uploads.length === 2 && queue.endsWith('-workitems') ? 1 : 0);
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(journal.state.pending.operations.length, 3);
+  assert.ok(journal.state.pending.operations.every((entry) => entry.operation === operation));
+  assert.equal(journal.state.current.sha256, first.apps.approvedHash);
+  state.messages = undefined;
+  const receipt = await publishQuorumRelease(options);
+  const finalVersion = journal.version;
+  state.counts.signals = 1;
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  state.counts.signals = 0;
+  assert.deepEqual(await publishQuorumRelease(options), receipt);
+  assert.equal(journal.version, finalVersion);
+  assert.equal(held, false);
+  assert.deepEqual(second.sent, targets);
+  assert.deepEqual(state.commands, []);
+});
+
+test('ZIP-only rollback requires the verifier and both stopped routes already pointing to the destination', async (t) => {
+  const { first, second } = await pairedReleases(t);
+  const { options, state } = guardedDeployment(second, first, 'rollback');
+  const { version } = first.journal;
+  const env = {
+    QUORUM_RELEASE_FROM: second.apps.approvedHash,
+    QUORUM_DRAINED_SHA256: second.apps.approvedHash,
+  };
+  for (const stage of ['recover', 'rollback'])
+    await assert.rejects(publishQuorumRelease({ ...options, stage, env }), /ZIP drain verifier/);
+  state.wrongRoute = 'aidlctest-api';
+  await assert.rejects(publishQuorumRelease(options), /Unverified restored route/);
+  state.wrongRoute = undefined;
+  state.partitions = '2';
+  await assert.rejects(publishQuorumRelease(options), /dedicated Quorum/);
+  state.partitions = undefined;
+  second.pool.customContainerTemplate.containers[0].image = 'unexpected';
+  await assert.rejects(publishQuorumRelease(options), /Live session pool/);
+  assert.deepEqual(state.sessions, []);
+  assert.equal(first.journal.version, version);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('ZIP-only rollback checks both live pools without changing the journal or invoking Terraform when busy', async (t) => {
+  const { first, second } = await pairedReleases(t);
+  const { options, state } = guardedDeployment(second, first, 'rollback');
+  const { version } = first.journal;
+  for (const release of [first, second]) {
+    state.busy = release.apps.binding.pool_origin;
+    await assert.rejects(publishQuorumRelease(options), /work remains/);
+    assert.deepEqual(state.uploads, []);
+    assert.equal(first.journal.version, version);
+  }
+  assert.deepEqual(state.commands, []);
 });
 
 test('queue activity during planning blocks readiness and restore without reserving a switch', async (t) => {
@@ -988,7 +1097,7 @@ test('readiness rejects outstanding deployments and failed rechecks of completed
     },
   });
   await assert.rejects(publishQuorumRelease(second.apps), /poll interrupted/);
-  const { options, state } = restoration(second, first);
+  const { options, state } = guardedDeployment(second, first);
   const preview = () => publishQuorumRelease({ ...options, stage: 'readiness' });
   status = 'BuildPending';
   await assert.rejects(preview(), /Outstanding/);
@@ -1032,7 +1141,7 @@ test('resumes a lost Terraform response and interrupted ZIP rollback over a part
       Response.json({ properties: { deploymentId: operation, status: 'RuntimeFailed' } }),
   });
   await assert.rejects(publishQuorumRelease(second.apps), /review/);
-  const { options, state } = restoration(second, first);
+  const { options, state } = guardedDeployment(second, first);
   state.onApply = () => {
     throw new Error('apply response lost');
   };
@@ -1114,7 +1223,7 @@ test('an unresolved POST or a concurrent release blocks Terraform before apply',
     },
   });
   await assert.rejects(publishQuorumRelease(third.apps), /lost POST/);
-  const attempt = restoration(third, second);
+  const attempt = guardedDeployment(third, second);
   await assert.rejects(publishQuorumRelease(attempt.options), /Unresolved/);
   assert.deepEqual(attempt.state.commands, []);
 });

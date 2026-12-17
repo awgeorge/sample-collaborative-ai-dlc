@@ -117,6 +117,11 @@ export async function deployAzureFunctions({
   const sites = deploymentSites(binding);
   validateOperations(resume);
   validateOperations(supersede);
+  if (
+    (restorePool || verifyDrain || verifier || preview) &&
+    (!verifier || typeof verifyDrain !== 'function')
+  )
+    throw new Error('Expected a Quorum drain verifier');
   if (resume.length && supersede.length) throw new Error('Conflicting deployment attempts');
   const prior = supersede.length ? supersede : resume;
   if (prior.at(-1)?.operation === null) throw new Error('Unresolved OneDeploy submission');
@@ -128,7 +133,7 @@ export async function deployAzureFunctions({
       throw new Error('Unapproved Functions package for ' + site.target);
   }
   const issuer = credential ?? federatedCredential(binding, env);
-  const signal = AbortSignal.timeout((restorePool ? 30 : 15) * 60 * 1000);
+  const signal = AbortSignal.timeout((verifyDrain ? 30 : 15) * 60 * 1000);
   async function request(url, { method = 'GET', bytes, beforeSend } = {}) {
     const { token } = await issuer.getToken(management + '/.default', { abortSignal: signal });
     if (beforeSend) await beforeSend();
@@ -198,7 +203,7 @@ export async function deployAzureFunctions({
     }
     return routes;
   }
-  async function verifyRestoration(expected) {
+  async function verifyDrainedSites(expected) {
     const drain = await verifyDrain();
     // A long inventory or status scan can outlive a host change.
     await stopped();
@@ -221,8 +226,12 @@ export async function deployAzureFunctions({
     }
   }
   if (restorePool) {
-    const readiness = await restorePool(verifyRestoration, verifyRoutes);
+    const readiness = await restorePool(verifyDrainedSites, verifyRoutes);
     if (preview) return readiness;
+  } else if (verifyDrain) {
+    // ZIP-only recovery uses the already restored destination. Verify it
+    // before probing the hub, then recheck it after each drain scan.
+    await verifyRoutes();
   }
   if (preview) throw new Error('Expected a Quorum restoration preview');
   for (const site of sites.slice(operations.length)) {
@@ -235,7 +244,7 @@ export async function deployAzureFunctions({
       beforeSend: async () => {
         // Check before the submission marker. Never delay recording an
         // accepted ID or leave a null marker for a failed drain check.
-        if (restorePool) await verifyRestoration();
+        if (verifyDrain) await verifyDrainedSites();
         await checkpoint([...operations, { target, operation: null }]);
       },
     });
@@ -253,7 +262,7 @@ export async function deployAzureFunctions({
     log('Verified ' + target);
   }
   // A site checked early on can change while the other ZIPs are deployed.
-  if (restorePool) await verifyRestoration();
+  if (verifyDrain) await verifyDrainedSites();
   else await stopped();
   return operations;
 }
