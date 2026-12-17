@@ -121,7 +121,6 @@ export async function runQuorumCopilot({ command, root, pathValue, lease, model,
       !path.isAbsolute(command) ||
       !isPinnedQuorumModel(model) ||
       !isQuorumPrompt(prompt) ||
-      lease.renewal ||
       lease.expiresAt > Date.now() + 300_000 ||
       signal.aborted
     )

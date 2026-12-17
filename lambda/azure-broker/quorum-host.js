@@ -9,21 +9,26 @@ import {
 import { createAzureSecretStore } from '../shared/platform/azure/secrets.js';
 import { createDatabase } from '../shared/platform/postgres/database.js';
 import { createCopilotAuthorizationRepository } from '../shared/platform/postgres/copilot-authorizations.js';
+import { createAzureGrantKeys } from '../shared/platform/azure/grants.js';
+import { createAzureQuorumRunner } from './quorum-runner.js';
 import { createQuorumModelApi } from './quorum.js';
 
 // The isolated runtime bootstrap explicitly registers this private app. The
 // browser consent package has no model route or invocation capability.
 export async function registerQuorumModelHost({
   invokeIsolated,
+  useSessionPool = false,
   env = process.env,
   pool: providedPool,
 }) {
-  if (typeof invokeIsolated !== 'function')
+  if (useSessionPool === true ? invokeIsolated !== undefined : typeof invokeIsolated !== 'function')
     throw new TypeError('An isolated Copilot runner is required');
   const config = quorumModelConfiguration(env, {
     name: env.QUORUM_HUB_NAME,
     account: env.QUORUM_STORAGE_ACCOUNT,
   });
+  if (Boolean(config.session) !== (useSessionPool === true))
+    throw new TypeError('The private Quorum runner must match its captured session configuration');
   const clientId = env.AZURE_QUORUM_CLIENT_ID?.toLowerCase();
   if (
     !isApplicationId(clientId) ||
@@ -34,6 +39,13 @@ export async function registerQuorumModelHost({
   const { database, binding, identity, blobs, businessRoleMappings } =
     azurePlatformConfiguration(env);
   const credential = new ManagedIdentityCredential({ clientId });
+  const runner = config.session
+    ? createAzureQuorumRunner({
+        poolOrigin: config.session.poolOrigin,
+        credential,
+        sign: createAzureGrantKeys({ keyId: config.session.keyId, credential }).sign,
+      })
+    : invokeIsolated;
   const secrets = createAzureSecretStore({ vaultUrl: env.AZURE_KEY_VAULT_URL, credential });
   const pool =
     providedPool ??
@@ -59,7 +71,7 @@ export async function registerQuorumModelHost({
       identity: config,
       activities: platform.controllerActivities,
       copilot: { repository: createCopilotAuthorizationRepository(pool), secrets },
-      invokeIsolated,
+      invokeIsolated: runner,
     });
     app.http('quorum-model', {
       route: 'quorum/invoke',

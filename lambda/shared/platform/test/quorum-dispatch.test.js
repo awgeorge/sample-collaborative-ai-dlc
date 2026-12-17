@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { generateKeyPair, SignJWT } from 'jose';
+import { createAzureQuorumRunner } from '../../../azure-broker/quorum-runner.js';
+import { localQuorumWorker } from './quorum-worker-fixture.js';
 import { createQuorumModelApi } from '../../../azure-broker/quorum.js';
 import { createAzureQuorumDispatcher } from '../azure/quorum-dispatch.js';
 import { createQuorumSignalHandler } from '../quorum-workflow.js';
@@ -447,4 +449,39 @@ it('rejects a response that arrives after the credential expires even within the
   expect((await s.send(grant)).status).toBe(409);
   expect(s.invokeIsolated.mock.calls[0][0].timeoutMs).toBe(5000);
   expect((await f.receipts())[0].result).toBeNull();
+});
+
+it('runs a signed worker turn through the private host and replays only the stored receipt', async () => {
+  const f = await pending();
+  const s = await service(f);
+  const worker = await localQuorumWorker();
+  const paths = [];
+  try {
+    s.invokeIsolated.mockImplementation(
+      createAzureQuorumRunner({
+        poolOrigin: 'https://quorum.fixture.region.azurecontainerapps.io',
+        credential: { getToken: async () => ({ token: 'pool-fixture' }) },
+        sign: worker.sign,
+        fetcher: async (url, options) => {
+          const { pathname, search } = new URL(url);
+          paths.push(pathname);
+          if (pathname === '/.management/stopSession') return new Response(null);
+          const headers = new Headers(options.headers);
+          headers.delete('authorization');
+          return fetch(worker.url + pathname + search, { ...options, headers });
+        },
+      }),
+    );
+    const expected = { ok: true, text: '{"items":[]}' };
+    expect(await s.dispatch()(shot(f.request))).toEqual(expected);
+    expect(await s.dispatch()(shot(f.request))).toEqual(expected);
+    expect(paths).toEqual(['/quorum/challenge', '/quorum/run', '/.management/stopSession']);
+    expect(s.invokeIsolated).toHaveBeenCalledOnce();
+    expect(await worker.files()).toEqual(['fake.cjs']);
+    expect(JSON.stringify(await f.receipts())).not.toMatch(
+      /gho_fixture|pool-fixture|Private document/,
+    );
+  } finally {
+    await worker.close();
+  }
 });

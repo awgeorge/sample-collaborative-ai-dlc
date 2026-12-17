@@ -208,6 +208,10 @@ it('ignores stale run IDs and serializes the review timer against a simultaneous
   expect(events.filter((e) => e.eventType === 'v2.quorum_edit.cancelled')).toHaveLength(1);
 });
 
+const sessionEnv = {
+  QUORUM_SESSION_POOL_ORIGIN: 'https://quorum.fixture.region.azurecontainerapps.io',
+  QUORUM_SESSION_SIGNING_KEY_ID: 'https://test.vault.azure.net/keys/worker/' + 'a'.repeat(32),
+};
 const settings = 'AzureFunctionsJobHost__extensions__durableTask__';
 const hubEnv = {
   [settings + 'hubName']: 'EditHubV1',
@@ -273,6 +277,24 @@ it('enables only an explicit private model origin and pins both the endpoint and
   ])
     expect(() => azureQuorumConfiguration({ ...env, ...change })).toThrow();
   const route = azureQuorumConfiguration(env).profile.route;
+  const sessions = { ...env, ...sessionEnv };
+  const sessionRoute = azureQuorumConfiguration(sessions).profile.route;
+  expect(sessionRoute).not.toBe(route);
+  for (const change of [
+    { QUORUM_SESSION_POOL_ORIGIN: 'https://other.fixture.region.azurecontainerapps.io' },
+    { QUORUM_SESSION_SIGNING_KEY_ID: 'https://test.vault.azure.net/keys/worker/' + 'b'.repeat(32) },
+  ])
+    expect(azureQuorumConfiguration({ ...sessions, ...change }).profile.route).not.toBe(
+      sessionRoute,
+    );
+  for (const change of [
+    { QUORUM_SESSION_POOL_ORIGIN: undefined },
+    { QUORUM_SESSION_POOL_ORIGIN: 'https://other.example.invalid' },
+    { QUORUM_SESSION_POOL_ORIGIN: sessionEnv.QUORUM_SESSION_POOL_ORIGIN + '/path' },
+    { QUORUM_SESSION_SIGNING_KEY_ID: undefined },
+    { QUORUM_SESSION_SIGNING_KEY_ID: 'https://test.vault.azure.net/keys/worker' },
+  ])
+    expect(() => azureQuorumConfiguration({ ...sessions, ...change })).toThrow();
   expect(azureQuorumConfiguration({ ...env }).profile.route).toBe(route);
   for (const change of [
     { QUORUM_MODEL_ORIGIN: 'https://other.example.invalid' },
@@ -314,6 +336,13 @@ it('registers only the private model route with a separate identity and an expli
       invokeIsolated,
     }),
   ).rejects.toThrow('separate');
+  const sessions = { ...env, ...sessionEnv };
+  await expect(registerQuorumModelHost({ env, pool, useSessionPool: true })).rejects.toThrow();
+  await expect(registerQuorumModelHost({ env: sessions, pool })).rejects.toThrow();
+  await expect(registerQuorumModelHost({ env: sessions, pool, invokeIsolated })).rejects.toThrow();
+  await expect(
+    registerQuorumModelHost({ env: sessions, pool, invokeIsolated, useSessionPool: true }),
+  ).rejects.toThrow();
   expect(http).not.toHaveBeenCalled();
   await registerQuorumModelHost({ env, pool, invokeIsolated });
   expect(http).toHaveBeenCalledOnce();
@@ -324,5 +353,9 @@ it('registers only the private model route with a separate identity and an expli
   );
   expect(res.status).toBe(403);
   expect(invokeIsolated).not.toHaveBeenCalled();
+  await registerQuorumModelHost({ env: sessions, pool, useSessionPool: true });
+  expect(http).toHaveBeenCalledTimes(2);
+  expect(http.mock.calls[1][1].route).toBe('quorum/invoke');
+  await hook.mock.calls[1][0]();
   await hook.mock.calls[0][0]();
 });
