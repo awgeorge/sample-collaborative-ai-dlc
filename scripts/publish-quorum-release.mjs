@@ -312,6 +312,7 @@ export async function publishQuorumRelease({
       journalTransport,
       stage: preview ? 'restore' : stage,
       reconciliation: env.QUORUM_JOURNAL_RECONCILIATION,
+      anchor: env.QUORUM_JOURNAL_ANCHOR,
       from: env.QUORUM_RELEASE_FROM,
       target: {
         sha256: approvedHash,
@@ -336,6 +337,7 @@ export async function publishQuorumRelease({
       resume: plan.resume,
       supersede: plan.supersede,
       checkpoint: plan.checkpoint,
+      verifyInventory: plan.verifyInventory,
       binding: destination,
       directory,
       digests: release.functions,

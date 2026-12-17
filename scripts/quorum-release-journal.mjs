@@ -37,6 +37,18 @@ function reconciliationApproval(value) {
   return pins;
 }
 
+function approvedAnchor(value) {
+  if (value === undefined || value === '') return;
+  const anchor = JSON.parse(value);
+  if (
+    !isVersion(anchor?.version) ||
+    !isHash(anchor.chain_sha256) ||
+    Object.keys(anchor).length !== 2
+  )
+    throw new Error('Invalid protected Quorum journal anchor');
+  return anchor;
+}
+
 export function journalTarget(binding) {
   releaseGroup(binding);
   const url =
@@ -240,7 +252,7 @@ async function listJournalVersions(container, head) {
 
 // This blob is the serialization point even across runners. A write that
 // loses its response or races another runner must halt before another POST.
-async function openJournal(binding, credential, httpClient) {
+async function openJournal(binding, credential, httpClient, anchor) {
   const scope = (binding.tenant_id + releaseGroup(binding)).toLowerCase();
   const url = journalTarget(binding);
   const container = new ContainerClient(url.slice(0, url.lastIndexOf('/')), credential, {
@@ -263,7 +275,7 @@ async function openJournal(binding, credential, httpClient) {
   let head = live.version;
   const listVersions = () => listJournalVersions(container, head);
   const versions = await listVersions();
-  let root = verifyChain(scope, versions, live);
+  let root = verifyChain(scope, versions, live, anchor);
   async function readVersion(version) {
     const snapshot =
       version === live.version
@@ -297,11 +309,23 @@ async function openJournal(binding, credential, httpClient) {
     versions.unshift({ version: head, deleted: false, parent: root, sha256 });
     root = advanceChain(root, head, sha256);
   }
+  async function verifyInventory() {
+    if (!isDeepStrictEqual(versions, await listVersions()))
+      throw new Error('Quorum journal history changed during verification');
+  }
   async function verifyVersion() {
     const properties = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
     if (properties.etag !== etag) throw new Error('Quorum release changed during verification');
+    await verifyInventory();
   }
-  return { ...live, readVersion, versions, listVersions, save, verifyVersion };
+  // Export a nonsecret commitment only after the service acknowledges
+  // the expected inventory. Never put a receipt back into its own hash.
+  async function receipt(record) {
+    await verifyVersion();
+    if (!versions[0]?.sha256) return record;
+    return { ...record, journal_anchor: { version: head, chain_sha256: root } };
+  }
+  return { ...live, readVersion, versions, verifyInventory, save, verifyVersion, receipt };
 }
 
 // Keep the precise source binding across a crash, even when replacing an
@@ -383,7 +407,7 @@ function zipDrainSource({ current, previous }, record, target) {
 // Older ZIP rollbacks could displace the only record of a partially
 // submitted forward release. Restore just its worker on the exact rollback.
 async function reconcileRollback(journal, target, from, pins) {
-  const { state, version, readVersion, save, verifyVersion } = journal;
+  const { state, version, readVersion, save } = journal;
   // The history stage always starts from the live version. Only reconcile
   // receives an independent approval and can write or replay a repair.
   const journalVersion = pins?.journal_version ?? version;
@@ -455,17 +479,20 @@ async function reconcileRollback(journal, target, from, pins) {
     resume: record.operations,
     completed: !legacy.pending,
     async complete() {
-      await history.verify();
-      if (!pins || replay) await verifyVersion();
-      else await save(next);
+      if (pins && !replay) {
+        await journal.verifyInventory();
+        await save(next);
+      }
       const evidence = {
         from,
         pending: !!legacy.pending,
         versionsChecked: history.versionsChecked,
       };
-      return pins
-        ? { reconciled: true, ...evidence, ...selected }
-        : { historyVerified: true, ...evidence, reconciliation: selected };
+      return journal.receipt(
+        pins
+          ? { reconciled: true, ...evidence, ...selected }
+          : { historyVerified: true, ...evidence, reconciliation: selected },
+      );
     },
   };
 }
@@ -478,9 +505,10 @@ export async function planApplicationRelease({
   target,
   from,
   reconciliation,
+  anchor,
 }) {
   const pins = stage === 'reconcile' ? reconciliationApproval(reconciliation) : undefined;
-  const journal = await openJournal(binding, credential, journalTransport);
+  const journal = await openJournal(binding, credential, journalTransport, approvedAnchor(anchor));
   if (stage === 'history' || pins) return reconcileRollback(journal, target, from, pins);
   const { state, save, verifyVersion } = journal;
   const { current, previous, pending } = state;
@@ -514,10 +542,7 @@ export async function planApplicationRelease({
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
       },
-      async complete() {
-        await verifyVersion();
-        return current;
-      },
+      complete: () => journal.receipt(current),
     };
   }
 
@@ -555,6 +580,7 @@ export async function planApplicationRelease({
     drainSource: zip ? zipDrainSource(state, attempt, target) : undefined,
     restoration,
     verifyVersion,
+    verifyInventory: journal.verifyInventory,
     resume,
     supersede,
     checkpoint: (operations) => save({ ...state, pending: { ...attempt, operations } }),
@@ -566,7 +592,7 @@ export async function planApplicationRelease({
         previous: matches(current, target) ? previous : current,
         pending: null,
       });
-      return receipt;
+      return journal.receipt(receipt);
     },
   };
 }

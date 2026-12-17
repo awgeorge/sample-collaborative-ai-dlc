@@ -600,15 +600,14 @@ test('a lost upload response blocks fresh releases, recovery and rollback even o
 test('a conditional write arbitrates simultaneous publishers and stale recovery attempts', async (t) => {
   const { journal, apps, sent } = await candidate(t);
   const send = journal.sendRequest.bind(journal);
-  const bothRead = Promise.withResolvers();
-  let readers = 0;
+  const bothWriting = Promise.withResolvers();
+  let writers = 0;
   journal.sendRequest = async (request) => {
-    const response = await send(request);
-    if (request.method === 'GET') {
-      if (++readers === 2) bothRead.resolve();
-      await bothRead.promise;
+    if (request.method === 'PUT') {
+      if (++writers === 2) bothWriting.resolve();
+      await bothWriting.promise;
     }
-    return response;
+    return send(request);
   };
   const outcomes = await Promise.allSettled([
     publishQuorumRelease(apps),
@@ -686,6 +685,71 @@ test('every checkpoint commits to the ordered journal versions and exact bytes w
     parent = hash(JSON.stringify([parent, version, sha256]));
   }
   assert.deepEqual(journal.versionReads, []);
+});
+
+test('a protected receipt permits an extension but rejects a truncated or conflicting journal', async (t) => {
+  const first = await candidate(t);
+  const { journal } = first;
+  const initial = await publishQuorumRelease(first.apps);
+  const anchor = initial.journal_anchor;
+  assert.equal(anchor.version, journal.versionId);
+  assert.match(anchor.chain_sha256, /^[a-f0-9]{64}$/);
+  const second = await candidate(t, { baseline: first });
+  const env = second.apps.env;
+  for (const invalid of [
+    { ...anchor, version: 'latest' },
+    { ...anchor, chain_sha256: hash('different branch') },
+    { ...anchor, scope: journal.state.scope },
+  ]) {
+    env.QUORUM_JOURNAL_ANCHOR = JSON.stringify(invalid);
+    await assert.rejects(publishQuorumRelease(second.apps), /journal anchor/);
+  }
+  assert.deepEqual(second.sent, []);
+  env.QUORUM_JOURNAL_ANCHOR = JSON.stringify(anchor);
+  const later = await publishQuorumRelease(second.apps);
+  assert.notDeepEqual(later.journal_anchor, anchor);
+  assert.deepEqual(await publishQuorumRelease(second.apps), later);
+  env.QUORUM_JOURNAL_ANCHOR = JSON.stringify(later.journal_anchor);
+
+  // Roll storage back to a valid earlier prefix without changing its bytes.
+  for (const id of journal.versions.keys()) {
+    if (id > anchor.version) journal.versions.delete(id);
+  }
+  journal.state = JSON.parse(journal.versions.get(anchor.version));
+  journal.version = journal.versions.size;
+  await assert.rejects(publishQuorumRelease(second.apps), /journal anchor/);
+  assert.deepEqual(second.sent, targets);
+});
+
+test('a lost version between uploads stops before the next marker and preserves the accepted ID', async (t) => {
+  const { apps, sent, journal } = await candidate(t, {
+    status() {
+      if (journal.versions.size === 2)
+        journal.versions.delete(journal.versions.keys().next().value);
+    },
+  });
+  await assert.rejects(publishQuorumRelease(apps), /history changed/);
+  assert.deepEqual(sent, [targets[0]]);
+  assert.deepEqual(journal.state.pending.operations, [{ target: targets[0], operation }]);
+  await assert.rejects(
+    publishQuorumRelease({ ...apps, stage: 'recover' }),
+    /Broken Quorum journal chain/,
+  );
+});
+
+test('the runner withholds a receipt if committed metadata is missing from the final listing', async (t) => {
+  const { apps, journal, sent } = await candidate(t);
+  const send = journal.sendRequest.bind(journal);
+  journal.sendRequest = async (request) => {
+    const response = await send(request);
+    if (request.method === 'PUT' && !journal.state.pending)
+      journal.metadata.delete(journal.versionId);
+    return response;
+  };
+  await assert.rejects(publishQuorumRelease(apps), /history changed/);
+  assert.deepEqual(sent, targets);
+  await assert.rejects(publishQuorumRelease(apps), /Broken Quorum journal chain/);
+  assert.deepEqual(sent, targets);
 });
 
 test('a missing checkpoint, changed metadata or unlinked successor blocks publication before the first ZIP', async (t) => {
@@ -1356,7 +1420,7 @@ test('the journal inventory follows opaque markers, orders versions and excludes
           next: 'older+/=',
         };
   await publishQuorumRelease(options);
-  assert.deepEqual(journal.lists, ['', 'older+/=', '', 'older+/=']);
+  assert.deepEqual(journal.lists, ['', 'older+/=', '', 'older+/=', '', 'older+/=']);
 });
 
 test('denied, ambiguous, deleted or incomplete history never permits a repair', async (t) => {
@@ -1548,7 +1612,7 @@ test('repair replay rejects changes during verification and later recovery progr
     state.messages = undefined;
     return 0;
   };
-  await assert.rejects(publishQuorumRelease(options), /version inventory/);
+  await assert.rejects(publishQuorumRelease(options), /changed during verification/);
   await assert.rejects(publishQuorumRelease(options), /Stale Quorum journal/);
   assert.equal(journal.writes.length, count);
   assert.equal(journal.state.pending.operations.length, 2);

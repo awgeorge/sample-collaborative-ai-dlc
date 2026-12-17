@@ -117,6 +117,7 @@ jobs:
         env:
           QUORUM_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
           QUORUM_RELEASE_FROM: ${{ vars.QUORUM_RELEASE_FROM }}
+          QUORUM_JOURNAL_ANCHOR: ${{ inputs.stage != 'worker' && vars.QUORUM_JOURNAL_ANCHOR || '' }}
           QUORUM_JOURNAL_RECONCILIATION: ${{ inputs.stage == 'reconcile' && vars.QUORUM_JOURNAL_RECONCILIATION || '' }}
           QUORUM_POOL_RESTORE_ENABLED: ${{ inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED || '' }}
           QUORUM_DRAIN_BINDING: ${{ inputs.stage != 'worker' && inputs.stage != 'applications' && vars.QUORUM_DRAIN_BINDING || '' }}

@@ -63,6 +63,10 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.equal(last.env.QUORUM_APPROVED_SHA256, '${{ vars.QUORUM_APPROVED_SHA256 }}');
   assert.equal(last.env.QUORUM_RELEASE_BINDING, '${{ vars.QUORUM_RELEASE_BINDING }}');
   assert.equal(last.env.QUORUM_RELEASE_FROM, '${{ vars.QUORUM_RELEASE_FROM }}');
+  assert.equal(
+    last.env.QUORUM_JOURNAL_ANCHOR,
+    "${{ inputs.stage != 'worker' && vars.QUORUM_JOURNAL_ANCHOR || '' }}",
+  );
   assert.equal(last.env.QUORUM_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });

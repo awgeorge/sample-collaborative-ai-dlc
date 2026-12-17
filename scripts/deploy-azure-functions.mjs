@@ -109,6 +109,7 @@ export async function deployAzureFunctions({
   resume = [],
   supersede = [],
   checkpoint = async () => {},
+  verifyInventory,
   restorePool,
   verifyDrain,
   verifier,
@@ -259,6 +260,7 @@ export async function deployAzureFunctions({
   }
   if (preview) throw new Error('Expected a Quorum restoration preview');
   for (const site of sites.slice(operations.length)) {
+    await verifyInventory?.();
     const { target } = site;
     const host = await check(site);
     log('Submitting ' + target);
@@ -286,6 +288,7 @@ export async function deployAzureFunctions({
     log('Verified ' + target);
   }
   // A site checked early on can change while the other ZIPs are deployed.
+  await verifyInventory?.();
   if (verifyDrain) await verifyDrainedSites();
   else await stopped();
   return operations;
