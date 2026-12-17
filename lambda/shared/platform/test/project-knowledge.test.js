@@ -386,13 +386,11 @@ const approval = async ({ projectId, gate = {}, answer = {}, receipt = {} } = {}
     stageInstanceId,
     stageId: 'design',
     attempt,
+    unitSlug: gate.unitSlug,
     state: 'COMPLETED',
   });
-  await platform.execution.createHumanTask({
-    executionId,
-    humanTaskId,
-    stageInstanceId,
-    orchestratorRunId,
+  await platform.controllerActivities.openEngineGate({
+    ...input,
     kind: 'validation',
     learningsRitual: true,
     options: ['approve', 'request-changes'],

@@ -1179,6 +1179,7 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
   for (const op of [
     'graph.recordGateLearning',
     'store.recordGateLearning',
+    'store.openEngineGate',
     'store.resumeHumanTask',
   ]) {
     const response = await invokeGraph({ op, args: [{}], grant: token });

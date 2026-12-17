@@ -14,6 +14,7 @@ function requireApproval(input, gate, receipt) {
     gate.humanTaskId !== humanTaskId ||
     gate.orchestratorRunId !== orchestratorRunId ||
     gate.stageInstanceId !== stageInstanceId ||
+    (gate.stageAttempt != null && gate.stageAttempt !== attempt) ||
     gate.stageCallbackId != null ||
     gate.unitSlug != null ||
     gate.laneGate ||

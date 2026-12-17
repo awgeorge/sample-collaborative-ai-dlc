@@ -1,0 +1,273 @@
+import {
+  buildHumanTaskRow,
+  executionTypeStateIndex,
+  humanTaskMatchesOwner,
+  HUMAN_TASK_KINDS,
+  isHumanTaskAnswerStatus,
+} from '../../v2-process-keys.js';
+import { canonicalJson } from '../../workflow-checkpoint.js';
+import { transaction } from './database.js';
+import {
+  PlatformError,
+  conditionalFailure,
+  requireFields,
+  requireIdentifier,
+} from '../contracts.js';
+
+const required = ['projectId', 'intentId', 'executionId', 'orchestratorRunId', 'humanTaskId'];
+const scopeFields = [...required, 'stageInstanceId', 'unitSlug', 'sectionIndex'];
+
+// Rebuild only the original definition. A retry may see a committed answer
+// or a consumed callback, neither of which changes what was originally asked.
+const definition = (gate) =>
+  canonicalJson(buildHumanTaskRow({ ...gate, status: 'pending', now: null }));
+
+const matchesAttempt = (stage, gate) =>
+  stage != null &&
+  (stage.attempt ?? 0) === gate.stageAttempt &&
+  (!stage.orchestratorRunId || stage.orchestratorRunId === gate.orchestratorRunId) &&
+  (stage.unitSlug ?? null) === gate.unitSlug &&
+  humanTaskMatchesOwner({
+    task: gate,
+    stageInstanceId: stage.stageInstanceId,
+    unitSlug: stage.unitSlug,
+    sectionIndex: stage.sectionIndex,
+  });
+
+export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, active, saveMeta }) {
+  const ownsQuestion = (stage, gate) =>
+    stage?.stageCallbackId === gate.stageCallbackId &&
+    stage.pendingHumanTaskId === gate.humanTaskId;
+  const lockController = async (db, input) => {
+    for (const name of required) requireIdentifier(input[name], name);
+    const meta = await lock(db, input.executionId);
+    if (
+      !active(meta) ||
+      meta.projectId !== input.projectId ||
+      meta.intentId !== input.intentId ||
+      meta.orchestratorRunId !== input.orchestratorRunId
+    )
+      throw conditionalFailure();
+    return meta;
+  };
+  const insertGate = async (db, meta, item, park) => {
+    if (park && meta.pendingHumanTaskId)
+      throw conditionalFailure('Execution is already waiting on another gate');
+    const saved = await put(db, item, true);
+    if (park)
+      await saveMeta(db, { ...meta, status: 'WAITING', pendingHumanTaskId: item.humanTaskId });
+    return saved;
+  };
+  return {
+    async openEngineGate(input) {
+      requireFields(input, [
+        ...scopeFields,
+        'attempt',
+        'kind',
+        'prompt',
+        'options',
+        'questions',
+        'skipTargets',
+        'recomposeTargets',
+        'nextStageId',
+        'findings',
+        'detail',
+        'learningsRitual',
+        'loopBackTarget',
+        'loopBackReason',
+        'loopBackStatus',
+        'loopBackNote',
+        'laneGate',
+      ]);
+      const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
+      if (
+        !HUMAN_TASK_KINDS.includes(input.kind) ||
+        (input.laneGate != null && typeof input.laneGate !== 'boolean') ||
+        (input.kind === 'validation' && !stageInstanceId) ||
+        (stageInstanceId == null ? attempt != null : !Number.isSafeInteger(attempt) || attempt < 0)
+      )
+        throw new PlatformError('INVALID_GATE', 'Invalid engine gate kind, lane or stage attempt');
+      if (stageInstanceId != null) requireIdentifier(stageInstanceId, 'stageInstanceId');
+      if (input.laneGate || input.unitSlug != null) requireIdentifier(input.unitSlug, 'unitSlug');
+      return transaction(pool, async (db) => {
+        const meta = await lockController(db, input);
+        const item = { ...buildHumanTaskRow({ ...input, now: clock() }), orchestratorRunId };
+        if (stageInstanceId) {
+          item.stageAttempt = attempt;
+          const stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
+          if (!matchesAttempt(stage, item)) throw conditionalFailure('Gate stage attempt changed');
+        }
+        const saved = await read(executionId, item.sk, db);
+        if (!saved) await insertGate(db, meta, item, !item.laneGate);
+        else if (
+          saved.orchestratorRunId !== orchestratorRunId ||
+          saved.stageCallbackId != null ||
+          saved.stageAttempt !== item.stageAttempt ||
+          saved.status === 'superseded' ||
+          (!saved.laneGate &&
+            !saved.callbackConsumedAt &&
+            meta.pendingHumanTaskId !== humanTaskId) ||
+          definition(saved) !== definition(item)
+        )
+          throw conditionalFailure('Gate identity already belongs to a different request');
+        return { humanTaskId };
+      });
+    },
+    async createHumanTask({ ownership, orchestratorRunId, ifOrchestratorRunId, ...input }) {
+      if (ownership && input.stageInstanceId !== ownership.stageInstanceId)
+        throw conditionalFailure('Gate stage scope mismatch');
+      const item = buildHumanTaskRow({
+        ...input,
+        humanTaskId: input.humanTaskId ?? ids(),
+        now: clock(),
+      });
+      const runId = ownership?.orchestratorRunId ?? ifOrchestratorRunId ?? orchestratorRunId;
+      return transaction(pool, async (db) => {
+        const meta = await lock(db, input.executionId, ownership);
+        if (runId && (meta.orchestratorRunId !== runId || !active(meta)))
+          throw conditionalFailure();
+        const park = ownership ? !input.unitSlug : orchestratorRunId && !input.laneGate;
+        if (runId) item.orchestratorRunId = runId;
+        if (ownership) {
+          item.stageCallbackId = ownership.stageCallbackId;
+          const stage = await read(input.executionId, `STAGE#${input.stageInstanceId}`, db);
+          await put(db, {
+            ...stage,
+            state: 'WAITING_FOR_HUMAN',
+            ...executionTypeStateIndex({
+              executionId: input.executionId,
+              type: 'STAGE',
+              state: 'WAITING_FOR_HUMAN',
+              id: input.stageInstanceId,
+            }),
+            pendingHumanTaskId: item.humanTaskId,
+            parkedAt: clock(),
+            updatedAt: clock(),
+          });
+        }
+        return insertGate(db, meta, item, park);
+      });
+    },
+    async answerHumanTask(input) {
+      requireFields(input, [
+        'executionId',
+        'humanTaskId',
+        'status',
+        'answer',
+        'answeredBy',
+        'answeredByName',
+        'ifOrchestratorRunId',
+        'ifStageCallbackId',
+        'ifStageAttempt',
+        'stageInstanceId',
+      ]);
+      if (!isHumanTaskAnswerStatus(input.status))
+        throw new PlatformError('INVALID_ANSWER_STATUS', 'Unsupported human-task answer status');
+      return transaction(pool, async (db) => {
+        const meta = await lock(db, input.executionId);
+        const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
+        if (!gate || gate.status !== 'pending') return null;
+        // Preconditions can narrow the saved owner, never redirect its signal.
+        const { orchestratorRunId: runId, stageCallbackId: callback } = gate;
+        if (
+          (input.ifOrchestratorRunId != null && input.ifOrchestratorRunId !== runId) ||
+          (input.ifStageCallbackId != null && input.ifStageCallbackId !== callback) ||
+          (input.stageInstanceId != null && input.stageInstanceId !== gate.stageInstanceId) ||
+          (gate.stageAttempt != null &&
+            !gate.laneGate &&
+            meta.pendingHumanTaskId !== gate.humanTaskId) ||
+          (runId && (meta.orchestratorRunId !== runId || !active(meta)))
+        )
+          return null;
+        if (callback || gate.stageAttempt != null || input.ifStageAttempt !== undefined) {
+          const stage = await read(input.executionId, `STAGE#${gate.stageInstanceId}`, db);
+          if (
+            !stage ||
+            (callback && !ownsQuestion(stage, gate)) ||
+            (gate.stageAttempt != null && !matchesAttempt(stage, gate)) ||
+            (input.ifStageAttempt !== undefined && (stage.attempt ?? 0) !== input.ifStageAttempt)
+          )
+            return null;
+        }
+        const updated = {
+          ...gate,
+          status: input.status,
+          answer: input.answer ?? null,
+          answeredBy: input.answeredBy ?? null,
+          answeredByName: input.answeredByName ?? null,
+          answeredAt: clock(),
+          ...executionTypeStateIndex({
+            executionId: input.executionId,
+            type: 'HUMAN',
+            state: input.status,
+            id: input.humanTaskId,
+          }),
+        };
+        const saved = await put(db, updated);
+        if (runId)
+          await db.query(
+            'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
+            [
+              `answer:${input.executionId}:${input.humanTaskId}`,
+              input.executionId,
+              runId,
+              'human-task-answered',
+              {
+                humanTaskId: input.humanTaskId,
+                runId,
+                stageInstanceId: gate.stageInstanceId,
+                stageCallbackId: gate.stageCallbackId ?? null,
+              },
+            ],
+          );
+        return saved;
+      });
+    },
+    async resumeHumanTask(input) {
+      requireFields(input, [...scopeFields, 'stageCallbackId']);
+      const { executionId, humanTaskId, orchestratorRunId } = input;
+      return transaction(pool, async (db) => {
+        const meta = await lockController(db, input);
+        // A signal only wakes the host. Resolve the decision and its owner
+        // from the committed row, even if the answer arrived before the wait.
+        const gate = await read(executionId, `HUMAN#${humanTaskId}`, db);
+        if (
+          gate?.orchestratorRunId !== orchestratorRunId ||
+          gate.humanTaskId !== humanTaskId ||
+          (gate.laneGate && !gate.unitSlug) ||
+          (gate.stageCallbackId ?? null) !== (input.stageCallbackId ?? null) ||
+          !humanTaskMatchesOwner({ ...input, task: gate })
+        )
+          throw conditionalFailure();
+        if (gate.stageCallbackId || gate.stageAttempt != null) {
+          const stage = await read(executionId, `STAGE#${gate.stageInstanceId}`, db);
+          if (
+            gate.stageCallbackId &&
+            (!ownsQuestion(stage, gate) || stage.state !== 'WAITING_FOR_HUMAN')
+          )
+            throw conditionalFailure();
+          if (gate.stageAttempt != null && !matchesAttempt(stage, gate)) throw conditionalFailure();
+        }
+        // Stage questions park their own lane. Engine gates park META
+        // unless the controller explicitly opened a lane gate.
+        const lane = gate.stageCallbackId ? gate.unitSlug : gate.laneGate;
+        if (!lane) {
+          const parked = meta.status === 'WAITING' && meta.pendingHumanTaskId === humanTaskId;
+          const resumed = meta.status === 'RUNNING' && !meta.pendingHumanTaskId;
+          if (gate.callbackConsumedAt ? !resumed : !parked) throw conditionalFailure();
+        }
+        if (gate.status === 'pending') return { pending: true };
+        if (!isHumanTaskAnswerStatus(gate.status) || !gate.answeredAt) throw conditionalFailure();
+        if (gate.callbackConsumedAt) return { gate };
+        if (!lane)
+          await saveMeta(db, {
+            ...meta,
+            status: 'RUNNING',
+            pendingHumanTaskId: null,
+            resumeRequired: null,
+          });
+        return { gate: await put(db, { ...gate, callbackConsumedAt: clock() }) };
+      });
+    },
+  };
+}

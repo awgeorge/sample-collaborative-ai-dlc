@@ -210,6 +210,105 @@ describe('atomic execution ownership', () => {
     );
     await platform.outbox.acknowledge(signals[0]);
   });
+  it('reuses a controller gate after a lost checkpoint without overwriting the decision', async () => {
+    const { id, ownership } = await run();
+    const scope = {
+      projectId: `space-${id}`,
+      intentId: id,
+      executionId: id,
+      orchestratorRunId: ownership.orchestratorRunId,
+      stageInstanceId: ownership.stageInstanceId,
+      humanTaskId: 'validation-round-1',
+    };
+    const gate = {
+      ...scope,
+      attempt: 0,
+      kind: 'validation',
+      prompt: 'Approve?',
+      options: ['approve', 'request-changes'],
+    };
+    const open = (overrides = {}) =>
+      platform.controllerActivities.openEngineGate({ ...gate, ...overrides });
+    expect(platform.execution.openEngineGate).toBeUndefined();
+    for (const invalid of [{ status: 'approved' }, { answer: 'approve' }, { ownership }])
+      await expect(open(invalid)).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+    for (const invalid of [
+      { intentId: 'other' },
+      { projectId: 'other' },
+      { orchestratorRunId: 'other' },
+      { attempt: 1 },
+    ])
+      await expect(open(invalid)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    const opened = await Promise.all([open(), open()]);
+    expect(opened).toEqual([
+      { humanTaskId: scope.humanTaskId },
+      { humanTaskId: scope.humanTaskId },
+    ]);
+    const meta = await platform.execution.getExecution(id);
+    expect(meta).toMatchObject({ status: 'WAITING', pendingHumanTaskId: scope.humanTaskId });
+    for (const conflict of [
+      { prompt: 'Changed' },
+      { options: ['approve'] },
+      { humanTaskId: 'another' },
+    ])
+      await expect(open(conflict)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    const answer = await platform.execution.answerHumanTask({
+      executionId: id,
+      humanTaskId: scope.humanTaskId,
+      status: 'approved',
+      answer: 'approve',
+      answeredBy: 'reviewer',
+    });
+    expect(await open()).toEqual(opened[0]);
+    expect(await platform.execution.getExecution(id)).toEqual(meta);
+    expect(await platform.execution.getHumanTask(id, scope.humanTaskId)).toEqual(answer);
+    const result = await platform.controllerActivities.resumeHumanTask(scope);
+    expect(result.gate).toMatchObject({ status: 'approved', answer: 'approve' });
+    expect(await open()).toEqual(opened[0]);
+    expect((await platform.execution.getExecution(id)).status).toBe('RUNNING');
+    expect(await platform.execution.getHumanTask(id, scope.humanTaskId)).toEqual(result.gate);
+  });
+  it.each([false, true])(
+    'retires a gate after the stage attempt changes (answered %s)',
+    async (answered) => {
+      const { id, ownership } = await run();
+      const scope = {
+        projectId: `space-${id}`,
+        intentId: id,
+        executionId: id,
+        orchestratorRunId: ownership.orchestratorRunId,
+        stageInstanceId: ownership.stageInstanceId,
+        humanTaskId: 'validation',
+      };
+      const open = (attempt) =>
+        platform.controllerActivities.openEngineGate({ ...scope, kind: 'validation', attempt });
+      await open(0);
+      const answer = {
+        executionId: id,
+        humanTaskId: scope.humanTaskId,
+        status: 'approved',
+        answer: 'approve',
+      };
+      if (answered) await platform.execution.answerHumanTask(answer);
+      await platform.execution.putStage({
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        stageId: 'plan',
+        state: 'COMPLETED',
+        attempt: 1,
+      });
+      for (const attempt of [0, 1])
+        await expect(open(attempt)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      if (!answered)
+        expect(
+          await platform.execution.answerHumanTask({ ...answer, ifStageAttempt: 1 }),
+        ).toBeNull();
+      await expect(platform.controllerActivities.resumeHumanTask(scope)).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+      expect((await platform.execution.getExecution(id)).status).toBe('WAITING');
+    },
+  );
   it('commits just one linear wait when a worker and controller park concurrently', async () => {
     const { id, ownership } = await run();
     const worker = {

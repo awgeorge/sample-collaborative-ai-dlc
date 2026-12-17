@@ -832,6 +832,14 @@ task. It cannot replace the execution's wait. Competing linear parks commit
 only one gate. A worker with a signed unit must include that unit on its
 questions so that only its own stage parks.
 
+The controller calls `controllerActivities.openEngineGate` with a stable
+`humanTaskId`, the captured scope and the gate definition. A stage gate
+includes its captured attempt. The activity verifies the stage, inserts
+the pending task and parks the execution in one transaction. An explicit
+lane gate leaves the execution running for its siblings. Concurrent calls
+and retries with the same definition return the same ID, including after
+an answer. A changed definition or attempt cannot reuse that ID.
+
 On PostgreSQL, the saved human task determines which run receives an answer.
 Caller preconditions must agree with that task. A worker question must still
 be the pending question for the same stage callback. A stale answer changes
