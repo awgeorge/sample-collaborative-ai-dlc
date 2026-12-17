@@ -940,18 +940,43 @@ reviewed snapshots. Receipts and events identify the lane even when it
 produced no documents. The execution-wide wait stays untouched. Loop-back
 and the once-per-workflow learning prompt stay outside these lane gates.
 
+The trusted host can open three types of section review with `kind: 'approval'`. Each
+one parks the execution. Capture the promoted `unitPlan` and pass the
+zero-based `sectionIndex`. Use the pinned stages for this section as
+`sectionStages`. Resume with the same section and, for a solo review, the
+same unit.
+
+1. For the walking skeleton, supply `unitSlug` and
+   `skeleton: { unitPlan, sectionStages, revision }`. The selected unit must be
+   the plan's dependency-free skeleton and have complete repository integration.
+   Its siblings may still be pending. A pinned `skeleton: off` skips this review.
+2. For the remaining lanes, supply
+   `ladder: { unitPlan, sectionStages, skeletonTaskId }`. Reference the consumed
+   skeleton approval unless the ceremony is disabled, in which case omit the ID.
+   The reviewer must explicitly choose `gated` or `autonomous`. A raw choice or
+   a matching `mode`, `decision` or `choice` is accepted. Free text alone and
+   contradictory fields are refused. Consumption rechecks the plan and solo
+   review, then writes the mode to the unit plan and execution with one audit
+   event. This decision controls parallel batch reviews only. It cannot waive a
+   required stage, failure or sensor check.
+3. In gated mode, read the updated plan before scheduling the batch review.
+   Keep the original wave index. Omit waves with no remaining lanes. The
+   controller excludes the already reviewed skeleton from that section's
+   revision list while retaining its integration evidence.
+
 For one review per parallel wave, open an `approval` gate with `sectionIndex`
 and `batch: { unitPlan, batchIndex, revision }`. Supply the captured promoted
 plan and zero-based batch index. Revision defaults to zero. The controller
-checks the saved plan and repository integration evidence through that wave.
-Unfinished later waves can stay pending. A partial merge, missing repository
-result or changed plan prevents approval. A previously recorded omission must
-match the plan. The shared choices offer `accept-as-is` after three revisions.
-It cannot waive incomplete integration.
+checks the saved plan, repository integration and current document heads
+through that wave. A human or Quorum edit to the reviewed output invalidates
+the offer. An edit in another section or a later wave leaves it intact.
+A partial merge, missing repository result or changed plan prevents approval.
+A previously recorded omission must match the plan. Solo and batch reviews
+offer `accept-as-is` after three revisions. This option cannot waive incomplete
+integration.
 
-Batch review parks the execution. Supply the section when resuming it.
-Consumption rechecks the evidence and records a single batch approval or
-revision event in the transaction that clears the wait. Scheduling retries,
+On resume the controller rechecks the evidence and records one decision
+event in the transaction that clears the wait. Scheduling retries,
 checkpoint publication and advancing the section remain host responsibilities.
 A batch decision never creates a stage receipt or updates a unit to merged.
 
@@ -963,7 +988,8 @@ production entry point supplies no listener. The dashboard still reports
 `executionEnabled: false`. Tests exercise the existing authenticated routes
 under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
 
-- `gates/{humanTaskId}/answer` accepts evaluated validations and batches.
+- `gates/{humanTaskId}/answer` accepts evaluated validations, solo reviews,
+  section mode choices and batches.
   It checks current membership, pinned stage permissions and the offered
   choice. Only space owners can override, with a nonempty reason of at most
   300 characters. Optional steering commits with the answer and its signal.
@@ -1001,9 +1027,38 @@ controller activities below. Neither the browser nor the worker can invoke them.
    cancel an approval. While the edit is active, ordinary edits, gate answers,
    consumption and execution restart are blocked under the execution lock.
 
+### Quorum dispatch and timeout recovery
+
+Use `createQuorumSignalHandler({ activities, oneShot })` from
+`lambda/shared/platform/quorum-workflow.js` for the two Quorum signals. Supply
+the trusted controller activities and an explicit dispatcher. Other signals
+still need their own listener. The handler uses `readQuorumWork` to recheck the requester
+or reviewer and the captured document versions before preparing inputs. Plans
+use bounded excerpts. Rewrites get complete source and approved update
+documents only. Oversized originals are never truncated for rewriting.
+
+The dispatcher receives the prompt, captured CLI and effective Quorum models,
+a timeout and an `idempotencyKey` per phase, document and attempt. It must
+deduplicate that key across restarts. Concurrent deliveries to the same
+handler share work. Throwing leaves the signal pending for retry. Return
+`{ ok: true, text }` on success or `{ ok: false }` for a permanent failure.
+An invalid structure gets one corrective retry. A failed source rewrite
+closes the edit without publishing changes. Downstream failures leave the
+affected documents stale. No model calls run inside a database transaction.
+
+The planning, review and application windows are one hour, 72 hours and four
+hours respectively. Each starts at the persisted phase transition. Call
+`checkQuorumDeadline` with the four captured signal fields to obtain the
+current `deadlineAt` or expire a due phase. Recheck on every timer wake-up.
+After a missed timer, `expireDueQuorumEdits({ projectId, limit })` checks up to
+100 candidates on the current platform binding, defaulting to 20 across all
+projects. The execution lock protects the final check. Late work cannot
+publish a plan, approve a change or overwrite documents. Expiry releases
+the edit lock and leaves any human gate waiting for its own answer.
+
 These changes use existing process, history and outbox tables. They need no
-schema migration. Local tests supply candidate plans and text. Hosted model
-dispatch, timers, delivery retries and production listener wiring remain open.
+schema migration. Tests inject a local dispatcher. Hosted model access,
+timer scheduling, durable delivery and production listener wiring remain open.
 
 ### Offline index backfill
 

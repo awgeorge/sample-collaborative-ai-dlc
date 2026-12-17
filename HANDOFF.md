@@ -84,9 +84,12 @@ or start services.
 - Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
   enforcing pinned sensors on sequential and lane validations, issuing approval
   and override receipts, checking batch integration and recording approved learnings.
+- Walking-skeleton reviews and explicit parallel execution mode decisions.
+  Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
-  Local tests supply plans and candidate rewrites and exercise the transactional
-  application, stale markers, verification, steering and recovery paths.
+  Quorum now prepares scoped prompts, retries unsafe rewrites once and applies
+  approved documents together. The local dispatcher tests use simulated answers.
+  Trusted timer activities can recover abandoned edits after a restart.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -121,8 +124,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
-  capture, autonomous approvals, Quorum model dispatch, durable timers and
-  the production signal sender and listener.
+  capture, autonomous stage approvals, hosted Quorum model access, durable
+  timer scheduling and production signal delivery.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -167,11 +170,14 @@ migration. Older gates remain readable and resumable but cannot issue new
 approvals through this activity.
 
 [Parallel review](docs/development/azure-platform.md#parallel-review) distinguishes
-independent stage decisions from a single batch decision. The latter checks
-repository integration through the wave and leaves unit state to the scheduler.
+covers independent lane approvals, the solo review and the choice between
+gated batches and autonomous lanes. Refresh the promoted plan after consuming
+the choice. Batch decisions leave unit state to the scheduler.
 The [HTTP contracts](docs/development/azure-platform.md#local-gate-and-quorum-http-contracts)
 describe the opt-in listener, Quorum edit identity and phase-specific recovery.
-Keep hosted controls disabled until a durable host can consume and retry signals.
+The [Quorum guide](docs/development/azure-platform.md#quorum-dispatch-and-timeout-recovery)
+describes the dispatcher, stable retry keys and deadline checks. Keep hosted
+controls disabled until a durable host can consume and retry signals.
 The new activities use existing tables and leave worker grants unchanged.
 
 ## Confirmed decisions and constraints
@@ -194,6 +200,17 @@ The new activities use existing tables and leave worker grants unchanged.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+The parallel review and Quorum changes through `a3a47ea0` passed 635 focused
+tests across 26 files twice on 2026-12-17. Both runs used Node 22, a temporary
+Vitest configuration and the same disposable loopback PostgreSQL 17.7 and
+Azurite Blob 3.35.0 services. Coverage included signed worker access, solo and
+batch reviews, mode selection, document changes, role enforcement, simulated
+Quorum dispatch, concurrent retries, missed timers and local AWS durable replay.
+The Azure API, broker and Yjs builds, formatting, secret scan, strict docs
+checks and 31 docs tooling tests passed. Lint reported 93 warnings and the
+dependency check reported 36 warnings, both with zero errors. No frontend,
+full backend, DynamoDB, Gremlin or hosted runs were part of this iteration.
 
 On 2026-12-17 the local controller work through `b6b3e0df` passed 1,478 focused
 tests across 38 files twice against the same disposable PostgreSQL 17.7
