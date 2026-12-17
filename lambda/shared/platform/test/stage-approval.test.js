@@ -120,6 +120,16 @@ it.each([
     { result: 'INCONCLUSIVE', applicability: 'UNKNOWN', detail: { notApplicable: true } },
     ['request-changes', 'override-and-approve'],
   ],
+  [
+    'held despite a skip flag',
+    {
+      result: 'INCONCLUSIVE',
+      applicability: 'NOT_APPLICABLE',
+      held: true,
+      detail: { notApplicable: true },
+    },
+    ['request-changes', 'override-and-approve'],
+  ],
 ])('derives options from the current %s gate check', async (_, verdict, options) => {
   const f = await fixture();
   await f.sensor(verdict);
@@ -176,6 +186,13 @@ it('rejects stale approvals after a late sensor result, but still allows a revis
   expect(await f.answer('approve')).toBeNull();
   expect(await platform.outbox.claim({ executionId: f.input.executionId })).toEqual([]);
   expect(await f.answer('request-changes')).toMatchObject({ status: 'answered' });
+});
+
+it('refuses a passing verdict marked as held', async () => {
+  const f = await fixture();
+  await f.sensor({ result: 'PASS', held: true });
+  await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await f.gate()).toBeNull();
 });
 
 it('refuses missing, held write and replaced callback evidence', async () => {
@@ -289,8 +306,20 @@ it('freezes only reviewed stage inputs once, then records the learning from that
 
 it('writes one sensor receipt, approval and audit for a mixed override', async () => {
   const f = await fixture();
-  await f.sensor();
+  await f.sensor({
+    held: true,
+    applicability: 'APPLICABLE',
+    detail: {
+      files: [
+        { file: 'a.js', result: 'PASS' },
+        { file: 'b.js', result: 'FAIL', detail: { reason: 'Check imports' } },
+      ],
+    },
+  });
   await f.open({ policy: { planApproval: 'required', learnings: 'on' } });
+  expect((await f.gate()).findings).toContainEqual(
+    expect.objectContaining({ code: 'sensor_gate_blocking', quote: 'b.js: Check imports' }),
+  );
   const reason = 'Approved after inspection';
   await f.answer({ decision: 'override-and-approve', reason: '  ' + reason + '  ' });
   await f.resume();
@@ -311,7 +340,7 @@ it('writes one sensor receipt, approval and audit for a mixed override', async (
     reason,
     blockingSensorOverride: true,
     sensorIds: ['lint'],
-    sensors: [{ sensorId: 'lint', result: 'FAIL', reason: 'Check imports' }],
+    sensors: [{ sensorId: 'lint', result: 'FAIL', reason: 'b.js: Check imports' }],
   };
   expect(rows.find((row) => row.kind === 'stage-approval')).toMatchObject({
     ...common,

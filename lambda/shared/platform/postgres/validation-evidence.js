@@ -75,7 +75,9 @@ function gateVerdicts(declarations, rows) {
       throw conditionalFailure('Sensor result does not match the pinned check');
     observed.add(row.sensorId);
     const severity =
-      check.severity === 'blocking' || row.severity === 'blocking' ? 'blocking' : 'advisory';
+      row.held || check.severity === 'blocking' || row.severity === 'blocking'
+        ? 'blocking'
+        : 'advisory';
     if (row.plane === 'write') {
       if (
         row.held ||
@@ -89,15 +91,20 @@ function gateVerdicts(declarations, rows) {
         throw conditionalFailure('A write sensor held the stage');
       continue;
     }
-    if (integrityFailure && row.result === 'PASS')
-      throw conditionalFailure('Inconsistent release integrity result');
+    if ((integrityFailure || row.held) && row.result === 'PASS')
+      throw conditionalFailure('Inconsistent passing sensor result');
     // A skipped check needs positive applicability evidence. Unknown scope
     // and a stale detail flag cannot waive a blocking result.
-    const notApplicable =
-      row.applicability === SENSOR_APPLICABILITY.NOT_APPLICABLE &&
-      row.result === 'INCONCLUSIVE' &&
-      row.detail?.notApplicable === true;
-    verdicts.push({ ...row, severity, detail: { ...row.detail, notApplicable } });
+    const detail = { ...row.detail };
+    // Even a false top-level flag masks per-file script explanations.
+    if (
+      row.held ||
+      row.applicability !== SENSOR_APPLICABILITY.NOT_APPLICABLE ||
+      row.result !== 'INCONCLUSIVE' ||
+      detail.notApplicable !== true
+    )
+      delete detail.notApplicable;
+    verdicts.push({ ...row, severity, detail });
   }
   if (observed.size !== expected.size)
     throw conditionalFailure('Missing sensor evidence for this dispatch');
