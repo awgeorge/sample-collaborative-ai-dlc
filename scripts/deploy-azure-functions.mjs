@@ -57,6 +57,23 @@ function scmHost({ id, identity, target }, site) {
   return scm;
 }
 
+// A null ID records the interval between authorizing the POST and durably
+// capturing its response. Never guess which operation belongs to that ZIP.
+export function validateOperations(operations, complete = false) {
+  if (
+    !Array.isArray(operations) ||
+    operations.length > functionTargets.length ||
+    (complete && operations.length !== functionTargets.length) ||
+    !operations.every(
+      (entry, i) =>
+        entry?.target === functionTargets[i] &&
+        ((typeof entry.operation === 'string' && uuid.test(entry.operation)) ||
+          (!complete && i === operations.length - 1 && entry.operation === null)),
+    )
+  )
+    throw new Error('Invalid OneDeploy checkpoints');
+}
+
 export async function deployAzureFunctions({
   binding,
   digests,
@@ -66,8 +83,16 @@ export async function deployAzureFunctions({
   fetcher = fetch,
   wait = sleep,
   log = console.log,
+  resume = [],
+  supersede = [],
+  checkpoint = async () => {},
 }) {
   const sites = deploymentSites(binding);
+  validateOperations(resume);
+  validateOperations(supersede);
+  if (resume.length && supersede.length) throw new Error('Conflicting deployment attempts');
+  const prior = supersede.length ? supersede : resume;
+  if (prior.at(-1)?.operation === null) throw new Error('Unresolved OneDeploy submission');
   // Verify the entire approved set before authentication, and upload the
   // same bytes even if another process replaces the files during deployment.
   for (const site of sites) {
@@ -77,8 +102,9 @@ export async function deployAzureFunctions({
   }
   const issuer = credential ?? federatedCredential(binding, env);
   const signal = AbortSignal.timeout(15 * 60 * 1000);
-  async function request(url, bytes) {
+  async function request(url, bytes, beforeSend) {
     const { token } = await issuer.getToken(management + '/.default', { abortSignal: signal });
+    if (beforeSend) await beforeSend();
     return fetcher(url, {
       method: bytes ? 'POST' : 'GET',
       redirect: 'error',
@@ -97,26 +123,16 @@ export async function deployAzureFunctions({
     if (!response.ok) throw new Error('Site check failed for ' + site.target);
     return scmHost(site, await response.json());
   }
-  for (const site of sites) await check(site);
-  for (const site of sites) {
-    const host = await check(site);
-    log('Submitting ' + site.target);
-    const result = await request(
-      'https://' + host + '/api/publish?type=zip&remoteBuild=false',
-      site.bytes,
-    );
-    if (result.status !== 202) throw new Error('OneDeploy rejected ' + site.target);
-    const body = (await result.text()).trim();
-    const operation = body.startsWith('"') ? JSON.parse(body) : body;
-    if (!uuid.test(operation)) throw new Error('Missing OneDeploy operation ID');
-    log(site.target + ' operation ' + operation);
+  async function successful(site, operation) {
     for (;;) {
       await wait(3000, undefined, { signal });
       const response = await arm(site, '/deploymentStatus/' + operation);
       if (!response.ok) throw new Error('Unable to verify ' + site.target);
       const { properties } = await response.json();
       if (properties.deploymentId !== operation) throw new Error('Mismatched deployment ID');
-      if (properties.status === 'RuntimeSuccessful') break;
+      if (properties.status === 'RuntimeSuccessful') return true;
+      if (['BuildFailed', 'BuildAborted', 'RuntimeFailed'].includes(properties.status))
+        return false;
       if (
         ![
           'BuildRequestReceived',
@@ -129,9 +145,46 @@ export async function deployAzureFunctions({
       )
         throw new Error('Deployment requires review for ' + site.target);
     }
-    await check(site);
-    log('Verified ' + site.target);
   }
+
+  for (const site of sites) await check(site);
+  const operations = [];
+  // Only the tail can still be in flight. Recheck the whole prefix before
+  // skipping any upload or replacing a partial release with a rollback.
+  for (const [i, entry] of prior.entries()) {
+    const site = sites[i];
+    const done = await successful(site, entry.operation);
+    await check(site);
+    if (!done && i !== prior.length - 1)
+      throw new Error('Inconsistent deployment history for ' + site.target);
+    if (done && resume.length) {
+      operations.push(entry);
+      log('Verified ' + site.target);
+    }
+  }
+  for (const site of sites.slice(operations.length)) {
+    const { target } = site;
+    const host = await check(site);
+    log('Submitting ' + target);
+    const result = await request(
+      'https://' + host + '/api/publish?type=zip&remoteBuild=false',
+      site.bytes,
+      () => checkpoint([...operations, { target, operation: null }]),
+    );
+    if (result.status !== 202) throw new Error('OneDeploy rejected ' + target);
+    const body = (await result.text()).trim();
+    const operation = body.startsWith('"') ? JSON.parse(body) : body;
+    if (typeof operation !== 'string' || !uuid.test(operation))
+      throw new Error('Missing OneDeploy operation ID');
+    log(target + ' operation ' + operation);
+    operations.push({ target, operation });
+    await checkpoint([...operations]);
+    if (!(await successful(site, operation)))
+      throw new Error('Deployment requires review for ' + target);
+    await check(site);
+    log('Verified ' + target);
+  }
+  return operations;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -93,15 +93,18 @@ export async function fixture(t, { changeSite, upload, status } = {}) {
         assert.equal(searchParams.get('remoteBuild'), 'false');
         sent.push(target);
         polls = 0;
-        return upload?.() ?? Response.json(operation, { status: 202 });
+        return upload?.(target) ?? Response.json(operation, { status: 202 });
       }
       assert.equal(request.method, 'GET');
       assert.equal(hostname, 'management.azure.com');
       if (pathname.includes('/deploymentStatus/')) {
-        assert.equal(pathname, binding.sites[sent.at(-1)] + '/deploymentStatus/' + operation);
+        const target = targets.find(
+          (name) => pathname === binding.sites[name] + '/deploymentStatus/' + operation,
+        );
+        assert.ok(target, 'expected an exact site and operation');
         polls++;
         return (
-          status?.() ??
+          status?.(target, sent) ??
           Response.json({
             properties: {
               deploymentId: operation,

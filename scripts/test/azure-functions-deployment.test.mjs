@@ -98,3 +98,91 @@ test('stops after the first submission on an ambiguous response, mismatched rece
     assert.doesNotMatch(messages.join(' '), /Verified|fixture|outside/);
   }
 });
+
+test('resumes only after polling the recorded sites and retries a confirmed failure once', async (t) => {
+  const polled = [];
+  const { options, sent } = await fixture(t, {
+    status(target, uploads) {
+      polled.push(target);
+      const failed = target === 'azure-broker' && uploads.length === 2;
+      return Response.json({
+        properties: {
+          deploymentId: operation,
+          status: failed ? 'BuildFailed' : 'RuntimeSuccessful',
+        },
+      });
+    },
+  });
+  const writes = [];
+  options.checkpoint = async (entries) => writes.push(entries);
+  await assert.rejects(deployAzureFunctions(options), /review/);
+  const [quorum, broker] = targets.map((target) => ({ target, operation }));
+  assert.deepEqual(writes, [
+    [{ ...quorum, operation: null }],
+    [quorum],
+    [quorum, { ...broker, operation: null }],
+    [quorum, broker],
+  ]);
+  const recovered = await deployAzureFunctions({ ...options, resume: writes.at(-1) });
+  assert.deepEqual(polled, [...targets.slice(0, 2), ...targets.slice(0, 2), ...targets.slice(1)]);
+  assert.deepEqual(sent, ['azure-quorum', 'azure-broker', 'azure-broker', 'azure-api']);
+  assert.deepEqual(
+    recovered,
+    targets.map((target) => ({ target, operation })),
+  );
+});
+
+test('a failed checkpoint, unknown POST outcome or malformed prefix cannot authorize another upload', async (t) => {
+  const { options, sent } = await fixture(t, {
+    upload() {
+      throw new Error('connection lost');
+    },
+  });
+  await assert.rejects(
+    deployAzureFunctions({
+      ...options,
+      checkpoint: async () => {
+        throw new Error('conflict');
+      },
+    }),
+    /conflict/,
+  );
+  assert.deepEqual(sent, []);
+  let recorded;
+  await assert.rejects(
+    deployAzureFunctions({
+      ...options,
+      checkpoint: async (entries) => {
+        recorded = entries;
+      },
+    }),
+    /connection lost/,
+  );
+  for (const key of ['resume', 'supersede']) {
+    await assert.rejects(deployAzureFunctions({ ...options, [key]: recorded }), /Unresolved/);
+    for (const invalid of [
+      [{ target: 'azure-api', operation }],
+      [{ target: 'azure-quorum', operation: '../latest' }],
+      [...recorded, { target: 'azure-broker', operation }],
+    ])
+      await assert.rejects(deployAzureFunctions({ ...options, [key]: invalid }), /checkpoints/);
+  }
+  assert.deepEqual(sent, ['azure-quorum']);
+});
+
+test('neither resume nor replacement can overtake an ambiguous operation', async (t) => {
+  for (const status of ['TimedOut', 'PostBuildRestartRequired', 'Unknown']) {
+    const { options, sent } = await fixture(t, {
+      status: () => Response.json({ properties: { deploymentId: operation, status } }),
+    });
+    for (const key of ['resume', 'supersede'])
+      await assert.rejects(
+        deployAzureFunctions({
+          ...options,
+          [key]: [{ target: 'azure-quorum', operation }],
+        }),
+        /review/,
+      );
+    assert.deepEqual(sent, []);
+  }
+});
