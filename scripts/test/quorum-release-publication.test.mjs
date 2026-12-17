@@ -1053,6 +1053,92 @@ test('reconciliation checks terminal status on both sides and never resubmits fa
   assert.deepEqual(complete.state.uploads, []);
 });
 
+test('reconciliation refuses absent or substituted version headers and denied historical reads', async (t) => {
+  const { journal, pins, options, state } = await legacyRollback(t);
+  const { version } = journal;
+  const send = journal.sendRequest.bind(journal);
+  for (const fault of ['unversioned', 'substituted', 'denied']) {
+    journal.sendRequest = async (request) => {
+      const historical = new URL(request.url).searchParams.has('versionid');
+      if (historical && fault === 'denied') journal.error = [403, 'AuthorizationFailure'];
+      const result = await send(request);
+      if (fault === 'unversioned') delete result.headers.toJson()['x-ms-version-id'];
+      if (historical && fault === 'substituted')
+        result.headers.toJson()['x-ms-version-id'] = pins.journal_version;
+      return result;
+    };
+    await assert.rejects(
+      publishQuorumRelease(options),
+      fault === 'denied' ? { statusCode: 403 } : /Stale Quorum journal|Unapproved Quorum journal/,
+    );
+  }
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('reconciliation checks both pools, destination routes and a fresh drain even on replay', async (t) => {
+  const { journal, options, second, worker, state } = await legacyRollback(t);
+  const { version } = journal;
+  const env = { ...options.env, QUORUM_DRAIN_BINDING: undefined };
+  await assert.rejects(publishQuorumRelease({ ...options, env }), /ZIP drain verifier/);
+  second.pool.scaleConfiguration.maxConcurrentSessions++;
+  await assert.rejects(publishQuorumRelease(options), /capacity or egress/);
+  second.pool.scaleConfiguration.maxConcurrentSessions--;
+  state.wrongRoute = 'aidlctest-api';
+  await assert.rejects(publishQuorumRelease(options), /Unverified restored route/);
+  state.wrongRoute = undefined;
+  assert.deepEqual(state.sessions, []);
+  for (const origin of [worker.pool_origin, options.binding.pool_origin]) {
+    state.busy = origin;
+    await assert.rejects(publishQuorumRelease(options), /work remains/);
+  }
+  state.busy = undefined;
+  state.sessions.length = 0;
+  state.messages = () => (state.sessions.length ? 1 : 0);
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(journal.version, version);
+  state.messages = undefined;
+  await publishQuorumRelease(options);
+  state.counts.signals = 1;
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.equal(journal.version, version + 1);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('a racing release invalidates the repair and its original approval even with identical bytes', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  const count = journal.writes.length;
+  state.messages = () => {
+    journal.retain(journal.state);
+    state.messages = undefined;
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(options), { statusCode: 412 });
+  await assert.rejects(publishQuorumRelease(options), /Stale Quorum journal/);
+  assert.equal(journal.writes.length, count);
+  assert.equal(journal.state.pending.zip_source, undefined);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('repair replay rejects changes during verification and later recovery progress', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  await publishQuorumRelease(options);
+  const count = journal.writes.length;
+  state.messages = () => {
+    const changed = structuredClone(journal.state);
+    changed.pending.operations.push({ target: targets[1], operation: rollbackId });
+    journal.retain(changed);
+    state.messages = undefined;
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(options), /changed during verification/);
+  await assert.rejects(publishQuorumRelease(options), /Stale Quorum journal/);
+  assert.equal(journal.writes.length, count);
+  assert.equal(journal.state.pending.operations.length, 2);
+  assert.deepEqual(state.uploads, []);
+});
+
 async function pairedReleases(t) {
   const first = await candidate(t);
   await publishQuorumRelease(first.apps);
