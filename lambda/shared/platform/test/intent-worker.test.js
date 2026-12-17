@@ -60,6 +60,8 @@ async function fixture(mode) {
     await writeFile(join(workspaceDir, '.aidlc', 'mcp-config.json'), grant);
     const sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
     await mkdir(sessions);
+    if (mode === 'unrelated thread')
+      await writeFile(join(sessions, 'another.jsonl'), 'other session');
     await writeFile(
       join(sessions, 'rollout-' + row.cliSessionId + '.jsonl'),
       JSON.stringify({
@@ -164,7 +166,7 @@ it('requires a stage-bound signature, consumes a racing start once and permits o
   expect(f.dispose).toHaveBeenCalledOnce();
   expect(await readdir(f.root)).toEqual([]);
 });
-it.each(['leak', 'corrupt', 'expired'])(
+it.each(['leak', 'corrupt', 'expired', 'unrelated thread'])(
   'discards unsafe %s evidence before returning any data',
   async (mode) => {
     const f = await fixture(mode);

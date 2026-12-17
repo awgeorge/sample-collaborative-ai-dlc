@@ -41,12 +41,22 @@ const executeStage = async (payload, deps) => {
   });
 };
 
-async function checkConversation({ cli, cliSessionId }, directory) {
+async function checkConversation({ cli, cliSessionId, entries }, directory) {
   if (!cliSessionId) return;
   // Only the validated rollout store is portable. Never export CODEX_HOME.
   if (cli !== 'codex') throw invalid();
   const rollout = await findCodexRollout({ homeDir: directory, threadId: cliSessionId });
-  if (!rollout.ok || rollout.truncated) throw invalid();
+  const files = entries.filter(
+    ([name, kind]) => name.startsWith('conversation/') && kind !== 'dir',
+  );
+  if (
+    !rollout.ok ||
+    rollout.truncated ||
+    files.length !== 1 ||
+    files[0][0] !== 'conversation/sessions/' + rollout.relativePath ||
+    files[0][1] !== 'file'
+  )
+    throw invalid();
 }
 
 async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
@@ -89,7 +99,7 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
     });
     if (payload.resumeFrom) {
       if (paths.cli !== prior.cli || paths.cliSessionId !== prior.cliSessionId) throw invalid();
-      await checkConversation(prior, paths.conversationDir);
+      await checkConversation(checkpoint, paths.conversationDir);
     }
     signal.throwIfAborted();
     const backend = createGatewayBackend({ endpoint: input.modelEndpoint });
@@ -157,7 +167,7 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
         cliSessionId: row.cliSessionId,
         secrets,
       });
-      await checkConversation(row, paths.conversationDir);
+      await checkConversation(saved, paths.conversationDir);
       const result = { stageInstanceId, stageCallbackId, state: row.state };
       for (const field of ['reviewVerdict', 'ensembleEvidence', 'changedInputs'])
         if (outcome?.[field] != null) result[field] = outcome[field];

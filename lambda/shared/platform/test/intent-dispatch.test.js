@@ -169,6 +169,13 @@ async function setup() {
       ...options,
       headers,
     });
+    if (
+      faults.cancelAtResult &&
+      path === '/intent/result' &&
+      (await response.clone().json()).state === 'COMPLETE'
+    ) {
+      await f.intent.cancel(f.scope);
+    }
     if (faults.start && path === '/intent/start') {
       await response.body.cancel();
       throw Error('lost start reply');
@@ -346,4 +353,29 @@ it('declines unsafe controller configuration', async () => {
     { credential: {} },
   ])
     expect(() => f.make(change)).toThrow();
+});
+
+it('never contacts the pool after a queued cancellation', async () => {
+  const f = await setup();
+  await f.start();
+  await f.intent.cancel(f.scope);
+  expect(await f.tick()).toBe('stopped');
+  expect(await f.tick()).toBe('idle');
+  expect(f.requests).toHaveLength(0);
+});
+
+it('does not publish an upload reservation when cancellation wins during collection', async () => {
+  const f = await setup();
+  await f.start();
+  f.faults.cancelAtResult = true;
+  expect(await f.tick()).toBe('pending');
+  await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), { interval: 10 });
+  expect(await f.step()).toEqual({ state: 'CANCELLED' });
+  const rows = await pool.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'INTENT_JOB#%'",
+    [f.executionId],
+  );
+  expect(rows.rows[0].data).not.toHaveProperty('reservation');
+  expect(rows.rows[0].data).not.toHaveProperty('checkpoint');
+  expect(servers.size).toBe(0);
 });

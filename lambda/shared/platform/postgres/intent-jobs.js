@@ -114,7 +114,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
   }
 
   // Lock execution before job throughout. Never hold either during I/O.
-  function prepare(ticket, { challenge, failed = false } = {}) {
+  function prepare(ticket, { probe, challenge, reservation, failed = false } = {}) {
     return transaction(pool, async (db) => {
       const { meta, run } = await load(db, ticket.scope);
       const job = await locked(db, ticket);
@@ -141,6 +141,26 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       if (failed || clock() >= job.deadline) {
         await abort({ db, meta, stage, run }, 'FAILED');
         return { job: await put(db, { ...job, state: 'stopping' }) };
+      }
+      if (probe) {
+        if (job.state !== 'queued') throw conditionalFailure();
+        return { job: await put(db, { ...job, probed: true }) };
+      }
+      // Record the result digest before starting an immutable upload.
+      // A later controller can recover a lost reply from Blob alone.
+      if (reservation) {
+        requireFields(reservation, ['sha256', 'bytes']);
+        if (
+          job.state !== 'sent' ||
+          job.deadline <= clock() ||
+          !/^[0-9a-f]{64}$/.test(reservation.sha256) ||
+          !Number.isSafeInteger(reservation.bytes) ||
+          reservation.bytes < 1 ||
+          reservation.bytes > intentSessionLimit ||
+          (job.reservation && !isDeepStrictEqual(job.reservation, reservation))
+        )
+          throw conditionalFailure();
+        return { job: await put(db, { ...job, reservation }) };
       }
       if (challenge !== undefined) {
         if (job.state !== 'queued' || !/^[a-f0-9]{64}$/.test(challenge)) throw conditionalFailure();
@@ -170,26 +190,6 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         checkpoint: run.checkpoint,
         validationGateId: run.validationGateId,
       };
-    });
-  }
-
-  // Pin the full result and checkpoint digest before the immutable upload.
-  // A lost response can be resolved from Blob alone, even after session loss.
-  function reserve(ticket, reservation) {
-    return transaction(pool, async (db) => {
-      const job = await locked(db, ticket);
-      requireFields(reservation, ['sha256', 'bytes']);
-      if (
-        job.state !== 'sent' ||
-        job.deadline <= clock() ||
-        !/^[0-9a-f]{64}$/.test(reservation.sha256) ||
-        !Number.isSafeInteger(reservation.bytes) ||
-        reservation.bytes < 1 ||
-        reservation.bytes > intentSessionLimit ||
-        (job.reservation && !isDeepStrictEqual(job.reservation, reservation))
-      )
-        throw conditionalFailure();
-      await put(db, { ...job, reservation });
     });
   }
 
@@ -251,7 +251,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     workers: Object.freeze({
       accept,
       claim,
-      reserve,
+      reserve: (ticket, reservation) => prepare(ticket, { reservation }),
       prepare,
       release,
       complete: (ticket, result, checkpoint) =>

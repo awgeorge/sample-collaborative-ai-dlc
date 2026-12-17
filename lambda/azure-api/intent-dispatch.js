@@ -198,7 +198,13 @@ export function createAzureIntentDispatcher({
           checkpoint.cliSessionId === prior.cliSessionId,
       );
     }
-    const probe = await post(job, 'challenge');
+    // A lost challenge may already have allocated the session. A job
+    // cancelled before this point has nothing in the pool to stop.
+    const probe = await post(job, 'challenge', undefined, async () => {
+      const marked = await workers.prepare(ticket, { probe: true });
+      return marked.job.state === 'queued';
+    });
+    if (!probe) return true;
     ensure(
       probe.runtimeVersion === runtimeVersion &&
         Object.entries(endpoints).every(([name, value]) => probe[name] === value) &&
@@ -257,7 +263,8 @@ export function createAzureIntentDispatcher({
       if (value.state === 'RUNNING') return false;
       evidence(value, dispatchId);
       const bytes = Buffer.from(JSON.stringify(value));
-      await workers.reserve(ticket, { sha256: hash(bytes), bytes: bytes.length });
+      const reserved = await workers.reserve(ticket, { sha256: hash(bytes), bytes: bytes.length });
+      if (reserved.job.state === 'stopping') return true;
       ref = await blobs.put(job.scope, bytes, { objectId: job.objectId });
     }
     const { checkpoint, result } = await readSaved(blobs, job.scope, ref, dispatchId);
@@ -308,10 +315,11 @@ export function createAzureIntentDispatcher({
     let stopped = false;
     try {
       if (!(await processJob(ticket))) return 'pending';
-      const { grantId, executionId, stageId, callback: stageCallbackId } = ticket;
+      const { job } = await workers.prepare(ticket);
+      const { grantId, executionId, stageId, callback: stageCallbackId } = job;
       const cleanup = await Promise.allSettled([
         grants.retireGrant({ grantId, executionId, stageId, stageCallbackId }),
-        post(ticket, 'stop'),
+        job.probed ? post(job, 'stop') : undefined,
       ]);
       stopped = cleanup.every((r) => r.status === 'fulfilled');
       return stopped ? 'stopped' : 'retry';
