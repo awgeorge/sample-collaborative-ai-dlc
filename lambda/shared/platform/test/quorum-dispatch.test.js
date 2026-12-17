@@ -433,3 +433,17 @@ it('drops raw provider diagnostics and refuses reflected lease material', async 
   expect(await s.dispatch()(shot(f.request))).toEqual({ ok: false });
   expect(JSON.stringify(await f.receipts())).not.toMatch(/private|gho_fixtureOnly/);
 });
+
+it('rejects a response that arrives after the credential expires even within the phase window', async () => {
+  const f = await pending();
+  await f.connect(f.actor, { expiresAt: f.now() + 5000 });
+  const s = await service(f);
+  s.invokeIsolated.mockImplementationOnce(async () => {
+    f.advance(5000);
+    return { ok: true, text: 'stale' };
+  });
+  const { grant } = await f.actions.reserveQuorumDispatch(f.request, 30000);
+  expect((await s.send(grant)).status).toBe(409);
+  expect(s.invokeIsolated.mock.calls[0][0].timeoutMs).toBe(5000);
+  expect((await f.receipts())[0].result).toBeNull();
+});

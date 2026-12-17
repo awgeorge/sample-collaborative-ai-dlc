@@ -2,7 +2,10 @@ import { app } from '@azure/functions';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
 import { azurePlatformConfiguration } from '../shared/platform/azure/configuration.js';
-import { quorumModelConfiguration } from '../shared/platform/azure/quorum-configuration.js';
+import {
+  isApplicationId,
+  quorumModelConfiguration,
+} from '../shared/platform/azure/quorum-configuration.js';
 import { createAzureSecretStore } from '../shared/platform/azure/secrets.js';
 import { createDatabase } from '../shared/platform/postgres/database.js';
 import { createCopilotAuthorizationRepository } from '../shared/platform/postgres/copilot-authorizations.js';
@@ -21,8 +24,12 @@ export async function registerQuorumModelHost({
     name: env.QUORUM_HUB_NAME,
     account: env.QUORUM_STORAGE_ACCOUNT,
   });
-  const clientId = env.AZURE_QUORUM_CLIENT_ID;
-  if (!clientId || clientId === config.clientId || clientId === env.AZURE_BROKER_CLIENT_ID)
+  const clientId = env.AZURE_QUORUM_CLIENT_ID?.toLowerCase();
+  if (
+    !isApplicationId(clientId) ||
+    clientId === config.clientId ||
+    clientId === env.AZURE_BROKER_CLIENT_ID?.toLowerCase()
+  )
     throw new TypeError('A separate private Quorum identity is required');
   const { database, binding, identity, blobs, businessRoleMappings } =
     azurePlatformConfiguration(env);

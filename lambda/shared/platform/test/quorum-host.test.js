@@ -309,7 +309,7 @@ it('registers only the private model route with a separate identity and an expli
   await expect(registerQuorumModelHost({ env, pool })).rejects.toThrow('isolated');
   await expect(
     registerQuorumModelHost({
-      env: { ...env, AZURE_QUORUM_CLIENT_ID: env.AZURE_CONTROL_CLIENT_ID },
+      env: { ...env, AZURE_QUORUM_CLIENT_ID: env.AZURE_CONTROL_CLIENT_ID.toUpperCase() },
       pool,
       invokeIsolated,
     }),
