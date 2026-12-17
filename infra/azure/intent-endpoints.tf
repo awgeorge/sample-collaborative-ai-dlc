@@ -8,6 +8,7 @@ variable "intent_private_endpoints" {
   validation {
     condition = var.intent_private_endpoints == null ? true : alltrue([
       for role, hostname in var.intent_private_endpoints :
+      !can(regex("[.](scm|privatelink)[.]azurewebsites[.]net$", hostname)) &&
       can(regex("^${var.name}-intent-${role}(-[a-z0-9]+)?([.][a-z0-9-]+)?[.]azurewebsites[.]net$", hostname))
     ])
     error_message = "Use the generated hostname for each dedicated <name>-intent-gateway and <name>-intent-broker site."

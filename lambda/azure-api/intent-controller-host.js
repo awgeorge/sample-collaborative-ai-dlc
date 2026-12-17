@@ -14,6 +14,7 @@ export async function startIntentController(env, { pool, getClient } = {}) {
   if (
     !isSessionPoolOrigin(poolOrigin) ||
     poolOrigin === env.QUORUM_SESSION_POOL_ORIGIN ||
+    taskHub.account === env.QUORUM_STORAGE_ACCOUNT ||
     env.QuorumStorage__blobServiceUri?.replace(/\/$/, '') ===
       env.IntentStorage__blobServiceUri.replace(/\/$/, '')
   )

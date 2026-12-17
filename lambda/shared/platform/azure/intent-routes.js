@@ -11,6 +11,7 @@ export function intentFunctionOrigin(origin) {
   if (
     typeof origin !== 'string' ||
     !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.azurewebsites\.net$/.test(origin) ||
+    /\.(?:scm|privatelink)\.azurewebsites\.net$/.test(origin) ||
     new URL(origin).origin !== origin
   )
     throw new TypeError('A pinned HTTPS intent Functions origin is required');

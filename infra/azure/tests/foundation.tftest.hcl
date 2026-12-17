@@ -938,3 +938,14 @@ run "reject_wrong_site_dns" {
   }
   expect_failures = [azurerm_private_endpoint.intent["gateway"]]
 }
+
+run "reject_publishing_endpoint_as_worker_route" {
+  command = plan
+  variables {
+    intent_private_endpoints = {
+      gateway = "aidlctest-intent-gateway.scm.azurewebsites.net"
+      broker  = "aidlctest-intent-broker.azurewebsites.net"
+    }
+  }
+  expect_failures = [var.intent_private_endpoints]
+}
