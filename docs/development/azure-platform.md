@@ -1421,8 +1421,9 @@ workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
 to match the dispatch commit on the default branch. Only `recover`,
-`rollback`, `readiness` and `restore` accept an earlier preparation from that
-branch. The runner always executes release tooling from the dispatch commit.
+`rollback`, `reconcile`, `readiness` and `restore` accept an earlier preparation
+from that branch. The runner always executes release tooling from the
+dispatch commit.
 
 **Separate identities.** The optional Terraform input
 `quorum_worker_publisher` takes the federated application `client_id`
@@ -1502,8 +1503,8 @@ off journal-managed sites.
 **Choose the source and target.** Keep the apps stopped and dispatch
 disabled. Review both hashes in the protected environment for that stage.
 Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
-`rollback` and `recover`. Hashes below are SHA-256 values of the original
-`release.json` files. Supply the target's original prepare run as
+`rollback`, `reconcile` and `recover`. Hashes below are SHA-256 values of
+the original `release.json` files. Supply the target's original prepare run as
 `candidate_run_id`.
 
 | Situation                             | Stage          | `QUORUM_RELEASE_FROM` | `QUORUM_APPROVED_SHA256` |
@@ -1513,6 +1514,7 @@ Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
 | Update A to B                         | `applications` | A                     | B                        |
 | Resume interrupted update to B        | `recover`      | A                     | B                        |
 | Restore A after partial or complete B | `rollback`     | B                     | A                        |
+| Recover B's pool on a rollback to A   | `reconcile`    | B                     | A                        |
 | Resume interrupted rollback to A      | `recover`      | B                     | A                        |
 
 **ZIP-only verification.** Configure `quorum-zip-recovery` with independent
@@ -1528,8 +1530,9 @@ requires the same approvals and a federated token file. These stages use
 The journal identifies the outgoing worker by `QUORUM_RELEASE_FROM`.
 Keep it and the destination pool available for ARM checks and session
 listings. The initial release has only one pool. Each distinct pool must
-be empty. When both records have `pool_settings`, their runtime route
-fingerprints must agree. The stopped API and model must already point to
+be empty. When the source record and destination binding have
+`pool_settings`, their runtime route fingerprints must agree, including
+on replay of an older receipt. The stopped API and model must already point to
 the destination. The runner holds the PostgreSQL admission lock, checks
 the database, task hub instances, queues, sessions and stopped routes
 before each new ZIP submission and verifies them again before the final
@@ -1572,15 +1575,61 @@ receipt. This contains the source hash, worker digest, pool origin and any
 recorded pool settings. Use the updated release tools together because
 older journal readers reject the extra field. Records predating
 `pool_settings` can still use ZIP recovery if the required workers can be
-identified and verified. An older interrupted rollback that lost the
-displaced worker and has no matching retained release fails closed.
-Reconcile the source against versioned journal history under change control
+identified and verified. If a rollback lost the displaced worker,
+[reconcile the legacy journal](#reconcile-a-legacy-quorum-zip-rollback)
 before retrying. Never substitute an arbitrary pool URL.
 
 If the Actions artifact has expired, the standalone publisher can use an
 independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
-to its full 40-character source commit for `recover`, `rollback`, `readiness`
-or `restore`. Rebuilding with different bytes invalidates the approval.
+to its full 40-character source commit for `recover`, `rollback`, `reconcile`,
+`readiness` or `restore`. Rebuilding with different bytes invalidates the
+approval.
+
+### Reconcile a legacy Quorum ZIP rollback
+
+Use `reconcile` only when an older ZIP rollback to A replaced a partial B
+and lost B's worker details. The pending rollback or completed receipt
+must still identify B by its release hash. If B is already retained or
+`zip_source` is present, use normal recovery.
+
+**Identify both versions.** Keep all sites stopped and dispatch disabled.
+Retain A's candidate, both pools and the [version history](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
+of the bound `quorum-releases/applications.json` blob. Review the
+history and release evidence to identify the last pending B immediately
+before rollback and the current legacy journal. The runner reads only
+the approved [Blob versions](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+and the live journal. Confirm independently that the source version
+includes every submission made before rollback.
+
+**Approve the repair.** Use A's original prepare run, destination binding and
+release hash, B's release hash for `QUORUM_RELEASE_FROM` and the same drain verifier
+as for `recover`. Set `QUORUM_JOURNAL_RECONCILIATION` in the protected
+`quorum-zip-recovery` environment to a JSON object with exactly the four
+string fields below. Use UTC version IDs with seven fractional digits
+and lowercase SHA-256 hashes of the raw downloaded bytes. Reformatting
+JSON or adding a newline changes the hash.
+
+| Field             | Value                                               |
+| ----------------- | --------------------------------------------------- |
+| `source_version`  | Earlier Blob version with B pending over verified A |
+| `source_sha256`   | Hash of that entire journal version                 |
+| `journal_version` | Current Blob version with the missing worker        |
+| `journal_sha256`  | Hash of that entire legacy journal version          |
+
+**Repair the journal.** Dispatch `reconcile`. It checks the release
+history, both attempts' exact OneDeploy IDs, live pools, stopped routes
+and drain evidence.
+A conditional write adds only `zip_source`. Operation IDs, previous
+receipts and pending status stay intact. There is no ZIP submission,
+image publication or Terraform step. If the runner loses the write
+response, repeat the same approvals. The runner verifies an exact match
+without another write. Any other journal change stops the retry.
+
+**Resume.** Clear the reconciliation variable after verification. Use `recover`
+with the same release approvals to resume or verify the rollback.
+Stop for separate investigation if history is missing, approvals are
+stale, operations are unresolved or IDs conflict. This stage cannot
+repair an unknown submission or a pool restoration.
 
 ### Quorum worker pool restoration
 

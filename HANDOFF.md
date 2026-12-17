@@ -102,7 +102,9 @@ revision. The published checkout contains migrations through
   The application deployer checkpoints OneDeploy IDs in a private versioned
   blob. ZIP-only recovery and rollback verify both workers and drain
   evidence before uploads and final receipts. A partial rollback keeps
-  the displaced pool identity for retry.
+  the displaced pool identity for retry. For older rollbacks, a separate
+  reconciliation stage can recover that identity from approved journal
+  versions without deploying anything.
   The protected readiness stage checks a retained pool rollback against
   PostgreSQL, task hub instances and queues, both pools and a saved
   Terraform plan. Restore repeats those checks and can resume after an
@@ -219,11 +221,13 @@ and staged release. The worker digest must be pinned by a separately
 approved infrastructure change before the applications stage. The
 [recovery and rollback guide](docs/development/azure-platform.md#quorum-release-recovery-and-rollback)
 covers the new `journal_url` binding, protected `QUORUM_RELEASE_FROM` value,
-retained candidates and interrupted submissions. ZIP-only `recover` and
-`rollback` require the protected `quorum-zip-recovery` environment,
-destination binding and drain verifier. Updated journal readers understand
-`zip_source` on rollbacks over partial updates. Missing source history
-requires reconciliation. The
+retained candidates and interrupted submissions. ZIP-only `recover`,
+`rollback` and `reconcile` require the protected `quorum-zip-recovery`
+environment, destination binding and drain verifier. The
+[legacy reconciliation guide](docs/development/azure-platform.md#reconcile-a-legacy-quorum-zip-rollback)
+covers `QUORUM_JOURNAL_RECONCILIATION` and the two independently approved
+Blob versions needed to repair a missing `zip_source`. Unknown submission
+IDs still require investigation. The
 [pool restoration guide](docs/development/azure-platform.md#quorum-worker-pool-restoration)
 covers retained worker selection and the separate `quorum-pool-restore`
 environment. The [drain and readiness guide](docs/development/azure-platform.md#quorum-drain-verification-and-rollback-readiness)
@@ -256,6 +260,16 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum legacy journal reconciliation through `0b132a95` passed 191
+focused release, workflow and packaging tests on 2026-12-17. Simulated
+Blob and OneDeploy responses covered lost acknowledgements, stale versions,
+reused operation IDs, missing history and resumed ZIPs. Tests also blocked
+route drift and work arriving during the drain. Actionlint passed. Lint
+and dependency checks reported 93 and 37 warnings with zero errors.
+The source version still needs independent review against the complete
+history. Azure version reads, identity grants and deployment remain
+unqualified.
 
 Quorum ZIP-only rollback and recovery through `0f94adb3` passed 169
 local release and packaging tests on 2026-12-17. The simulated release
