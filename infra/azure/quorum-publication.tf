@@ -64,3 +64,19 @@ output "quorum_worker_publication" {
   })
   depends_on = [azurerm_role_assignment.quorum_publisher, azurerm_private_endpoint.services]
 }
+
+# Keep release state outside the runtime containers covered by control_blobs.
+# Journal versions share the foundation's private, keyless storage and retention.
+resource "azurerm_storage_container" "quorum_releases" {
+  count                 = length(local.quorum_apps) > 0 ? 1 : 0
+  name                  = "quorum-releases"
+  storage_account_id    = azurerm_storage_account.artifacts.id
+  container_access_type = "private"
+}
+
+resource "azurerm_role_assignment" "quorum_releases" {
+  count                = length(azurerm_storage_container.quorum_releases)
+  scope                = azurerm_storage_container.quorum_releases[0].id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = var.deployer_object_id
+}

@@ -74,6 +74,8 @@ run "quorum_is_absent_by_default" {
       length(azurerm_user_assigned_identity.quorum_pull) == 0 &&
       length(azurerm_role_assignment.quorum_publisher) == 0 &&
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
+      length(azurerm_storage_container.quorum_releases) == 0 &&
+      length(azurerm_role_assignment.quorum_releases) == 0 &&
       output.quorum_worker_publication == null &&
       length(azurerm_container_app_environment.quorum) == 0 &&
       length(azurerm_key_vault_key.quorum) == 0 &&
@@ -244,6 +246,11 @@ run "quorum_private_host" {
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-pg", fqdn = "aidlctest-pg.postgres.database.azure.com" }
   }
   override_resource {
+    target          = azurerm_storage_container.quorum_releases[0]
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects/blobServices/default/containers/quorum-releases" }
+  }
+  override_resource {
     target          = azurerm_storage_account.artifacts
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects", primary_blob_endpoint = "https://aidlctestobjects.blob.core.windows.net/" }
@@ -337,6 +344,19 @@ run "quorum_private_host" {
     target          = azurerm_function_app_flex_consumption.quorum["private"]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-quorum", default_hostname = "aidlctest-quorum.region.azurewebsites.net" }
+  }
+  assert {
+    condition = (
+      output.quorum_deployment.journal_url == "https://aidlctestobjects.blob.core.windows.net/quorum-releases/applications.json" &&
+      azurerm_storage_container.quorum_releases[0].container_access_type == "private" &&
+      azurerm_storage_container.quorum_releases[0].storage_account_id == azurerm_storage_account.artifacts.id &&
+      azurerm_role_assignment.quorum_releases[0].principal_id == var.deployer_object_id &&
+      azurerm_role_assignment.quorum_releases[0].role_definition_name == "Storage Blob Data Contributor" &&
+      azurerm_role_assignment.quorum_releases[0].scope == azurerm_storage_container.quorum_releases[0].id &&
+      !contains(keys(azurerm_role_assignment.control_blobs), "quorum-releases") &&
+      !contains(keys(output.quorum_worker_publication), "journal_url")
+    )
+    error_message = "Only the application deployer gets release checkpoints, isolated from runtime data and image publication."
   }
   assert {
     condition = (
@@ -592,6 +612,8 @@ run "quorum_publisher_before_pool" {
     condition = (
       length(azurerm_resource_group_template_deployment.quorum) == 0 &&
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
+      length(azurerm_storage_container.quorum_releases) == 0 &&
+      length(azurerm_role_assignment.quorum_releases) == 0 &&
       output.quorum_worker_publication.client_id == var.quorum_worker_publisher.client_id &&
       toset([for role in azurerm_role_assignment.quorum_publisher : role.role_definition_name]) == toset(["AcrPush", "Reader"]) &&
       alltrue([for role in azurerm_role_assignment.quorum_publisher : role.principal_id == var.quorum_worker_publisher.object_id])

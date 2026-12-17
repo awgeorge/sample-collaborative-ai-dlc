@@ -98,9 +98,10 @@ output "quorum_deployment" {
   description = "Non-secret identifiers for a separate federated OneDeploy release. No package is published by Terraform."
   value = length(local.quorum_apps) == 0 ? null : merge(local.quorum_registry, {
     client_id     = var.deployer_client_id
+    journal_url   = "${azurerm_storage_account.artifacts.primary_blob_endpoint}${azurerm_storage_container.quorum_releases[0].name}/applications.json"
     worker_digest = var.quorum.worker_digest
     pool_origin   = local.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN
     sites         = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }
   })
-  depends_on = [azurerm_private_endpoint.quorum_model, azurerm_role_assignment.quorum_release_reader]
+  depends_on = [azurerm_private_endpoint.quorum_model, azurerm_role_assignment.quorum_release_reader, azurerm_role_assignment.quorum_releases]
 }
