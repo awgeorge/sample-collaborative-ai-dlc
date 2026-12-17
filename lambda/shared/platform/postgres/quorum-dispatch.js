@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { conditionalFailure, requireFields } from '../contracts.js';
+import { boundedQuorumResult, isPinnedQuorumModel, isQuorumPrompt } from '../quorum-model.js';
 import { quorumDispatchKey, quorumScope } from '../quorum-signals.js';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -18,25 +19,11 @@ function checkRequest(request, edit) {
     !(attempt === 1 || (phase === 'APPLYING' && attempt === 2)) ||
     idempotencyKey !== quorumDispatchKey(request) ||
     model !== edit.dispatchModel ||
-    typeof prompt !== 'string' ||
-    !prompt ||
-    Buffer.byteLength(prompt) > 2 * 1024 * 1024
+    !isPinnedQuorumModel(model) ||
+    !isQuorumPrompt(prompt)
   )
     throw unavailable();
   return hash(prompt);
-}
-
-function boundedResult(result) {
-  if (result?.ok === false) return { ok: false };
-  if (
-    result?.ok !== true ||
-    typeof result.text !== 'string' ||
-    !result.text.trim() ||
-    result.text.includes('\0') ||
-    Buffer.byteLength(result.text) > 256 * 1024
-  )
-    return { ok: false };
-  return { ok: true, text: result.text };
 }
 
 // All transitions take the same execution lock as a decision, timeout or
@@ -126,7 +113,7 @@ export function createQuorumDispatchActivities({ withEditor, clock, deadline }) 
         if (!row.started) throw unavailable();
         await db.query(
           'UPDATE quorum_dispatches SET result=$4 WHERE execution_id=$1 AND record_key=$2 AND dispatch_key=$3',
-          [...key, boundedResult(result)],
+          [...key, boundedQuorumResult(result)],
         );
         return true;
       });

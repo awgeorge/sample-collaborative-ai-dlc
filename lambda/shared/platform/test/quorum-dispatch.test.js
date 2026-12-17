@@ -89,6 +89,7 @@ it.each([
   {},
   { ...model, agentCli: 'other' },
   { agentCli: 'copilot', cliModels: { copilot: 'auto' } },
+  { agentCli: 'copilot', cliModels: { copilot: 'AuTo' } },
 ])(
   'requires an explicit captured Copilot model before recording a request %j',
   async (selection) => {

@@ -19,6 +19,7 @@ import {
 } from '../contracts.js';
 import { connectedCopilotBinding } from '../copilot-authorization.js';
 import { quorumCliModels } from '../../quorum-models.js';
+import { isPinnedQuorumModel } from '../quorum-model.js';
 import { quorumSignal } from '../quorum-signals.js';
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
@@ -62,12 +63,7 @@ async function readEdit(db, scope, editId, route) {
 async function captureDispatch(db, profile, meta, userId, now) {
   if (!profile) return { fields: {} };
   const model = quorumCliModels(meta)?.copilot;
-  if (
-    meta.agentCli !== 'copilot' ||
-    typeof model !== 'string' ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(model) ||
-    model === 'auto'
-  )
+  if (meta.agentCli !== 'copilot' || !isPinnedQuorumModel(model))
     throw new PlatformError(
       'QUORUM_MODEL_REQUIRED',
       'Select a pinned Copilot model for Quorum',
