@@ -1,10 +1,16 @@
 import path from 'node:path';
-import { publishQuorumRelease } from './publish-quorum-release.mjs';
+import {
+  historicalStage,
+  publicationStages,
+  publishQuorumRelease,
+} from './publish-quorum-release.mjs';
 
 // Never download arbitrary workflow artifacts onto the private release runner.
 export async function candidateArtifact(github, context, runId) {
   if (!/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId)))
     throw new Error('Supply the successful prepare run ID');
+  const stage = context.payload.inputs?.stage;
+  if (!publicationStages.includes(stage)) throw new Error('Unknown Quorum release stage');
   const { data } = await github.rest.actions.getWorkflowRun({
     ...context.repo,
     run_id: Number(runId),
@@ -15,14 +21,15 @@ export async function candidateArtifact(github, context, runId) {
     data.conclusion !== 'success' ||
     data.head_repository?.id !== context.payload.repository.id ||
     data.head_branch !== context.payload.repository.default_branch ||
-    data.head_sha !== context.sha ||
+    !/^[a-f0-9]{40}$/.test(data.head_sha) ||
+    (!historicalStage(stage) && data.head_sha !== context.sha) ||
     !Number.isSafeInteger(data.run_attempt) ||
     data.run_attempt < 1
   )
     throw new Error(
-      'Expected a successful Quorum preparation for this exact default-branch commit',
+      'Expected a successful Quorum preparation for the approved default-branch revision',
     );
-  return 'quorum-' + runId + '-' + data.run_attempt;
+  return { name: 'quorum-' + runId + '-' + data.run_attempt, revision: data.head_sha };
 }
 
 export async function publishFromActions(
@@ -32,16 +39,20 @@ export async function publishFromActions(
   publish = publishQuorumRelease,
 ) {
   try {
+    const stage = context.payload.inputs?.stage;
+    const revision = env.QUORUM_CANDIDATE_REVISION;
     if (
       context.eventName !== 'workflow_dispatch' ||
       context.ref !== 'refs/heads/' + context.payload.repository.default_branch ||
-      !['worker', 'applications'].includes(env.RELEASE_STAGE) ||
+      !publicationStages.includes(stage) ||
+      !/^[a-f0-9]{40}$/.test(revision) ||
+      (!historicalStage(stage) && revision !== context.sha) ||
       !/^[a-f0-9]{64}$/.test(env.QUORUM_APPROVED_SHA256)
     )
       throw new Error('Missing protected release settings');
     const receipt = await publish({
-      stage: env.RELEASE_STAGE,
-      revision: context.sha,
+      stage,
+      revision,
       directory: path.join(env.RUNNER_TEMP, 'quorum-candidate'),
       binding: JSON.parse(env.QUORUM_RELEASE_BINDING),
       approvedHash: env.QUORUM_APPROVED_SHA256,
@@ -55,7 +66,7 @@ export async function publishFromActions(
   } catch {
     // SDK failures can include request bodies or headers.
     core.setFailed(
-      'Quorum publication halted. Check the release binding, approval and any submitted operations before retrying.',
+      'Quorum publication halted. Check the approved source, candidate, binding and release journal before recovery.',
     );
   }
 }

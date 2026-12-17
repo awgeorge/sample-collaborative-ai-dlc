@@ -6,11 +6,11 @@ on:
       stage:
         description: Prepare a candidate or publish an independently approved stage
         type: choice
-        options: [prepare, worker, applications]
+        options: [prepare, worker, applications, recover, rollback]
         default: prepare
         required: true
       candidate_run_id:
-        description: Successful prepare run ID for either publication stage
+        description: Original successful prepare run ID for the target candidate
         type: string
         required: false
 
@@ -58,7 +58,7 @@ jobs:
   publish:
     if: >-
       vars.QUORUM_RELEASES_ENABLED == 'true' &&
-      (inputs.stage == 'worker' || inputs.stage == 'applications') &&
+      (inputs.stage == 'worker' || inputs.stage == 'applications' || inputs.stage == 'recover' || inputs.stage == 'rollback') &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     environment: ${{ inputs.stage == 'worker' && 'quorum-worker' || 'quorum-applications' }}
     runs-on: [self-hosted, linux, x64, quorum-release]
@@ -89,7 +89,9 @@ jobs:
             const { candidateArtifact } = await import(
               `${process.env.GITHUB_WORKSPACE}/scripts/quorum-release-workflow.mjs`
             );
-            core.setOutput('name', await candidateArtifact(github, context, process.env.CANDIDATE_RUN_ID));
+            const candidate = await candidateArtifact(github, context, process.env.CANDIDATE_RUN_ID);
+            core.setOutput('name', candidate.name);
+            core.setOutput('revision', candidate.revision);
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ steps.candidate.outputs.name }}
@@ -99,7 +101,8 @@ jobs:
       - name: Verify the approved bytes and publish only the selected stage
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          RELEASE_STAGE: ${{ inputs.stage }}
+          QUORUM_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
+          QUORUM_RELEASE_FROM: ${{ vars.QUORUM_RELEASE_FROM }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}

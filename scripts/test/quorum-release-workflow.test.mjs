@@ -8,7 +8,7 @@ import { revision } from './helpers/quorum-release.mjs';
 
 const context = {
   repo: { owner: 'example', repo: 'project' },
-  payload: { repository: { id: 111, default_branch: 'main' } },
+  payload: { inputs: { stage: 'worker' }, repository: { id: 111, default_branch: 'main' } },
   sha: revision,
   ref: 'refs/heads/main',
   eventName: 'workflow_dispatch',
@@ -21,6 +21,17 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
   assert.equal(workflow.on.workflow_dispatch.inputs.stage.default, 'prepare');
   assert.equal(workflow.on.workflow_dispatch.inputs.approved_sha256, undefined);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.stage.options, [
+    'prepare',
+    'worker',
+    'applications',
+    'recover',
+    'rollback',
+  ]);
+  assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
+    'stage',
+    'candidate_run_id',
+  ]);
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   const { prepare, publish } = workflow.jobs;
   assert.equal(prepare.permissions, undefined);
@@ -30,6 +41,9 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.equal(publish.concurrency['cancel-in-progress'], false);
   assert.match(publish.if, /QUORUM_RELEASES_ENABLED == 'true'/);
   assert.match(publish.environment, /quorum-worker.*quorum-applications/);
+  assert.match(publish.if, /inputs.stage == 'recover'/);
+  assert.match(publish.if, /inputs.stage == 'rollback'/);
+  assert.equal(publish.steps[0].with.ref, undefined);
   for (const job of [prepare, publish]) {
     assert.match(job.if, /default_branch/);
     for (const step of job.steps) {
@@ -42,6 +56,8 @@ test('only manual protected publication can request OIDC and the build only prod
   const last = publish.steps.at(-1);
   assert.equal(last.env.QUORUM_APPROVED_SHA256, '${{ vars.QUORUM_APPROVED_SHA256 }}');
   assert.equal(last.env.QUORUM_RELEASE_BINDING, '${{ vars.QUORUM_RELEASE_BINDING }}');
+  assert.equal(last.env.QUORUM_RELEASE_FROM, '${{ vars.QUORUM_RELEASE_FROM }}');
+  assert.equal(last.env.QUORUM_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });
 
@@ -55,7 +71,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
     head_sha: revision,
     run_attempt: 2,
   };
-  const check = (changes, runId = '123') =>
+  const check = (changes, runId = '123', stage = 'worker') =>
     candidateArtifact(
       {
         rest: {
@@ -67,10 +83,27 @@ test('download is pinned to the successful prepare attempt on the same repositor
           },
         },
       },
-      context,
+      { ...context, payload: { ...context.payload, inputs: { stage } } },
       runId,
     );
-  assert.equal(await check({}), 'quorum-123-2');
+  assert.deepEqual(await check({}), { name: 'quorum-123-2', revision });
+  const older = 'b'.repeat(40);
+  await assert.rejects(check({ head_sha: older }, '123', 'applications'), /successful Quorum/);
+  for (const stage of ['recover', 'rollback']) {
+    assert.deepEqual(await check({ head_sha: older }, '123', stage), {
+      name: 'quorum-123-2',
+      revision: older,
+    });
+    for (const change of [
+      { head_sha: 'refs/heads/main' },
+      { head_branch: 'fork' },
+      { head_repository: { id: 999 } },
+      { path: 'other.yml' },
+      { conclusion: 'failure' },
+      { run_attempt: 0 },
+    ])
+      await assert.rejects(check(change, '123', stage), /successful Quorum/);
+  }
   for (const change of [
     { path: 'untrusted.yml' },
     { event: 'pull_request' },
@@ -87,7 +120,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
 test('requests the Entra assertion lazily and reports only the verified release receipt', async () => {
   const env = {
     RUNNER_TEMP: '/runner-temp',
-    RELEASE_STAGE: 'worker',
+    QUORUM_CANDIDATE_REVISION: revision,
     QUORUM_APPROVED_SHA256: 'b'.repeat(64),
     QUORUM_RELEASE_BINDING: JSON.stringify({ prefix: 'aidlctest' }),
   };
@@ -124,6 +157,25 @@ test('requests the Entra assertion lazily and reports only the verified release 
   assert.deepEqual(failures, []);
   assert.deepEqual(audiences, ['api://AzureADTokenExchange']);
   assert.deepEqual(summaries, [receipt]);
+  const older = 'c'.repeat(40);
+  const restore = { ...env, QUORUM_CANDIDATE_REVISION: older, QUORUM_RELEASE_FROM: 'd'.repeat(64) };
+  for (const stage of ['recover', 'rollback']) {
+    const historical = { ...context, payload: { ...context.payload, inputs: { stage } } };
+    await publishFromActions(core, historical, restore, async (options) => {
+      assert.equal(options.stage, stage);
+      assert.equal(options.revision, older);
+      assert.equal(options.env.QUORUM_RELEASE_FROM, restore.QUORUM_RELEASE_FROM);
+      assert.equal(options.approvedHash, env.QUORUM_APPROVED_SHA256);
+      return { stage, revision: older };
+    });
+  }
+  assert.deepEqual(failures, []);
+  const expected = [
+    receipt,
+    { stage: 'recover', revision: older },
+    { stage: 'rollback', revision: older },
+  ];
+  assert.deepEqual(summaries, expected);
   let attempts = 0;
   const fail = async () => {
     attempts++;
@@ -131,9 +183,10 @@ test('requests the Entra assertion lazily and reports only the verified release 
   };
   await publishFromActions(core, { ...context, ref: 'refs/heads/topic' }, env, fail);
   await publishFromActions(core, context, { ...env, QUORUM_APPROVED_SHA256: '' }, fail);
+  await publishFromActions(core, context, restore, fail);
   await publishFromActions(core, context, env, fail);
   assert.equal(attempts, 1);
-  assert.equal(failures.length, 3);
+  assert.equal(failures.length, 4);
   assert.doesNotMatch(failures.join(' '), /private provider message|fixture-assertion/);
-  assert.deepEqual(summaries, [receipt]);
+  assert.deepEqual(summaries, expected);
 });
