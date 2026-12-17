@@ -6,7 +6,8 @@ on:
       stage:
         description: Prepare, publish, verify or reconcile a Quorum release
         type: choice
-        options: [prepare, worker, applications, recover, rollback, history, reconcile, readiness, restore]
+        options:
+          [prepare, worker, applications, recover, rollback, history, reconcile, readiness, restore]
         default: prepare
         required: true
       candidate_run_id:

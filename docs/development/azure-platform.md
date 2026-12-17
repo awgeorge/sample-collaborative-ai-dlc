@@ -1421,9 +1421,9 @@ workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
 to match the dispatch commit on the default branch. Only `recover`,
-`rollback`, `reconcile`, `readiness` and `restore` accept an earlier preparation
-from that branch. The runner always executes release tooling from the
-dispatch commit.
+`rollback`, `history`, `reconcile`, `readiness` and `restore` accept an earlier
+preparation from that branch. The runner always executes release tooling
+from the dispatch commit.
 
 **Separate identities.** The optional Terraform input
 `quorum_worker_publisher` takes the federated application `client_id`
@@ -1503,8 +1503,8 @@ off journal-managed sites.
 **Choose the source and target.** Keep the apps stopped and dispatch
 disabled. Review both hashes in the protected environment for that stage.
 Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
-`rollback`, `reconcile` and `recover`. Hashes below are SHA-256 values of
-the original `release.json` files. Supply the target's original prepare run as
+`rollback`, `history`, `reconcile` and `recover`. Hashes below are SHA-256 values
+of the original `release.json` files. Supply the target's original prepare run as
 `candidate_run_id`.
 
 | Situation                             | Stage          | `QUORUM_RELEASE_FROM` | `QUORUM_APPROVED_SHA256` |
@@ -1514,7 +1514,8 @@ the original `release.json` files. Supply the target's original prepare run as
 | Update A to B                         | `applications` | A                     | B                        |
 | Resume interrupted update to B        | `recover`      | A                     | B                        |
 | Restore A after partial or complete B | `rollback`     | B                     | A                        |
-| Recover B's pool on a rollback to A   | `reconcile`    | B                     | A                        |
+| Identify B's final pending version    | `history`      | B                     | A                        |
+| Repair B's missing worker details     | `reconcile`    | B                     | A                        |
 | Resume interrupted rollback to A      | `recover`      | B                     | A                        |
 
 **ZIP-only verification.** Configure `quorum-zip-recovery` with independent
@@ -1581,9 +1582,9 @@ before retrying. Never substitute an arbitrary pool URL.
 
 If the Actions artifact has expired, the standalone publisher can use an
 independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
-to its full 40-character source commit for `recover`, `rollback`, `reconcile`,
-`readiness` or `restore`. Rebuilding with different bytes invalidates the
-approval.
+to its full 40-character source commit for `recover`, `rollback`, `history`,
+`reconcile`, `readiness` or `restore`. Rebuilding with different bytes
+invalidates the approval.
 
 ### Reconcile a legacy Quorum ZIP rollback
 
@@ -1592,44 +1593,59 @@ and lost B's worker details. The pending rollback or completed receipt
 must still identify B by its release hash. If B is already retained or
 `zip_source` is present, use normal recovery.
 
-**Identify both versions.** Keep all sites stopped and dispatch disabled.
+**Select the source.** Keep all sites stopped and dispatch disabled.
 Retain A's candidate, both pools and the [version history](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
-of the bound `quorum-releases/applications.json` blob. Review the
-history and release evidence to identify the last pending B immediately
-before rollback and the current legacy journal. The runner reads only
-the approved [Blob versions](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
-and the live journal. Confirm independently that the source version
-includes every submission made before rollback.
+of `quorum-releases/applications.json`. Dispatch `history` with A's original
+prepare run, destination binding and release hash, B's release hash for
+`QUORUM_RELEASE_FROM` and the same drain verifier as for `recover`. This
+stage is read-only. It ignores any existing repair approval.
 
-**Approve the repair.** Use A's original prepare run, destination binding and
-release hash, B's release hash for `QUORUM_RELEASE_FROM` and the same drain verifier
-as for `recover`. Set `QUORUM_JOURNAL_RECONCILIATION` in the protected
-`quorum-zip-recovery` environment to a JSON object with exactly the four
-string fields below. Use UTC version IDs with seven fractional digits
-and lowercase SHA-256 hashes of the raw downloaded bytes. Reformatting
-JSON or adding a newline changes the hash.
+The application deployer [lists versions](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs)
+in its existing private container, including soft-deleted entries. Only the
+exact journal name counts. It orders the version IDs and [reads each version](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+back to the last complete baseline. The runner pairs each submission
+marker with its accepted ID and checks the order of sites, successful
+prefixes, worker details and retained receipts. A replaced ID must have
+a confirmed failure at that site. The source is the final pending B
+immediately before the first rollback marker. A later unresolved marker
+blocks selection even if an older B looks valid.
 
-| Field             | Value                                               |
-| ----------------- | --------------------------------------------------- |
-| `source_version`  | Earlier Blob version with B pending over verified A |
-| `source_sha256`   | Hash of that entire journal version                 |
-| `journal_version` | Current Blob version with the missing worker        |
-| `journal_sha256`  | Hash of that entire legacy journal version          |
+The runner verifies OneDeploy statuses, live pools, stopped routes and
+drain evidence, then repeats the inventory and checks the live ETag.
+It stops if the listing exceeds 64 pages of up to 256 entries or the
+rollback needs more than 64 versions including its baseline. Keep every
+version through recovery. The listing cannot prove the absence of
+permanently deleted writes. Investigate any known loss of history before
+using these results.
 
-**Repair the journal.** Dispatch `reconcile`. It checks the release
-history, both attempts' exact OneDeploy IDs, live pools, stopped routes
-and drain evidence.
-A conditional write adds only `zip_source`. Operation IDs, previous
-receipts and pending status stay intact. There is no ZIP submission,
-image publication or Terraform step. If the runner loses the write
-response, repeat the same approvals. The runner verifies an exact match
-without another write. Any other journal change stops the retry.
+**Approve the repair.** Review the `history` receipt, including
+`versionsChecked`, the release hashes and the `reconciliation` object.
+After independent approval, set `QUORUM_JOURNAL_RECONCILIATION` in
+`quorum-zip-recovery` to that object alone. Its four string fields use
+UTC version IDs with seven fractional digits and lowercase SHA-256 hashes
+of the exact journal bytes.
+
+| Field             | Value                                        |
+| ----------------- | -------------------------------------------- |
+| `source_version`  | Last pending B immediately before rollback   |
+| `source_sha256`   | Hash of that entire journal version          |
+| `journal_version` | Current Blob version with the missing worker |
+| `journal_sha256`  | Hash of that entire legacy journal version   |
+
+**Repair the journal.** Dispatch `reconcile`. It repeats selection and
+verification and requires an exact match to the approved values. Previously
+prepared approvals use the same format and now require the full checkpoint
+sequence. A conditional write adds only `zip_source`, preserving operation
+IDs, previous receipts and pending status. Neither stage submits ZIPs,
+publishes images or runs Terraform. If the write response is lost, retry
+`reconcile` with the same approvals. Only an exact repair immediately
+following the approved journal version can replay without another write.
 
 **Resume.** Clear the reconciliation variable after verification. Use `recover`
-with the same release approvals to resume or verify the rollback.
-Stop for separate investigation if history is missing, approvals are
-stale, operations are unresolved or IDs conflict. This stage cannot
-repair an unknown submission or a pool restoration.
+with the same release approvals to resume or verify the rollback. Missing
+history, stale approvals, unresolved operations or conflicting IDs require
+separate investigation. This stage cannot repair an unknown submission
+or a pool restoration.
 
 ### Quorum worker pool restoration
 
