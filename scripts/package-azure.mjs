@@ -4,31 +4,34 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const targets = {
+  'azure-api': { owner: 'azure-api', entry: 'index.js', durable: true },
+  'azure-broker': { owner: 'azure-broker', entry: 'index.js' },
+  'azure-quorum': { owner: 'azure-broker', entry: 'quorum-host.js', output: '.build-quorum' },
+  'azure-intent-broker': {
+    owner: 'azure-broker',
+    entry: 'intent-host.js',
+    output: '.build-intent',
+  },
+  'azure-intent-controller': {
+    owner: 'azure-api',
+    entry: 'intent-controller-host.js',
+    output: '.build/intent-controller',
+    durable: true,
+  },
+  'azure-intent-gateway': {
+    owner: 'azure-api',
+    entry: 'intent-gateway-host.js',
+    output: '.build/intent-gateway',
+  },
+  'yjs-azure': { owner: 'yjs-server', entry: 'server-azure.js', output: '.build/azure' },
+};
 export async function packageAzure(target, destination) {
-  if (
-    !['azure-api', 'azure-intent-broker', 'azure-broker', 'azure-quorum', 'yjs-azure'].includes(
-      target,
-    )
-  )
-    throw new Error('Unknown Azure package target');
+  if (!Object.hasOwn(targets, target)) throw new Error('Unknown Azure package target');
+  const { owner, entry, output = '.build', durable } = targets[target];
   const yjs = target === 'yjs-azure';
   const quorum = target === 'azure-quorum';
-  const intent = target === 'azure-intent-broker';
-  const owner = yjs ? 'yjs-server' : quorum || intent ? 'azure-broker' : target;
-  const entry = intent
-    ? 'intent-host.js'
-    : yjs
-      ? 'server-azure.js'
-      : quorum
-        ? 'quorum-host.js'
-        : 'index.js';
-  const directory =
-    destination ??
-    path.join(
-      root,
-      `lambda/${owner}/${quorum ? '.build-quorum' : intent ? '.build-intent' : '.build'}`,
-      ...(yjs ? ['azure'] : []),
-    );
+  const directory = destination ?? path.join(root, 'lambda', owner, output);
   await mkdir(directory, { recursive: true });
   const result = await build({
     entryPoints: [path.join(root, `lambda/${owner}/${entry}`)],
@@ -63,7 +66,7 @@ export async function packageAzure(target, destination) {
   );
   const host = JSON.parse(await readFile(path.join(root, `lambda/${owner}/package.json`), 'utf8'));
   const hostDependencies = yjs ? ['ws', 'yjs', 'lib0', 'y-protocols'] : ['@azure/functions'];
-  if (target === 'azure-api') hostDependencies.push('durable-functions');
+  if (durable) hostDependencies.push('durable-functions');
   await writeFile(
     path.join(directory, 'package.json'),
     `${JSON.stringify(

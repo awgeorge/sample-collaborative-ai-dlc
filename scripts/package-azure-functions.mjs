@@ -92,6 +92,13 @@ export const packageAzureFunctions = (output = releaseDirectory) =>
 // Keep private redemption out of the Quorum manifest and deployment pipeline.
 export const packageIntentBroker = (output = path.join(root, 'lambda/dist/intent-broker')) =>
   packageTargets(output, ['azure-intent-broker']);
+export const packageIntentFunctions = (output = path.join(root, 'lambda/dist/intent')) =>
+  packageTargets(output, [
+    'azure-intent-controller',
+    'azure-intent-gateway',
+    'azure-intent-broker',
+  ]);
+
 async function packageTargets(output, targets) {
   const digests = {};
   for (const target of targets) {
@@ -115,7 +122,9 @@ async function packageTargets(output, targets) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  console.log(
-    await (process.argv[2] === '--intent-broker' ? packageIntentBroker() : packageAzureFunctions()),
-  );
+  const flag = process.argv[2];
+  if (flag === '--intent') console.log(await packageIntentFunctions());
+  else if (flag === '--intent-broker') console.log(await packageIntentBroker());
+  else if (flag === undefined) console.log(await packageAzureFunctions());
+  else throw new Error('Unknown Azure Functions package option');
 }
