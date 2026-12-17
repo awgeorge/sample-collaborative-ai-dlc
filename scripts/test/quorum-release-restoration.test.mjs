@@ -18,16 +18,22 @@ const binding = (digest) => ({
 });
 const source = binding('b');
 const target = binding('a');
+const routes = { 'azure-api': source.pool_origin, 'azure-quorum': source.pool_origin };
 
 test('only a complete saved plan changing the two stopped routes is eligible', () => {
-  const check = (plan, retry = false) => checkRestorationPlan(plan, source, target, retry);
+  const check = (plan, retry = false, live = routes) =>
+    checkRestorationPlan(plan, source, target, retry, live);
   assert.equal(check(restorePlan(source, target)), true);
   const partial = restorePlan(source, target);
   const done = restorePlan(source, target, target);
   partial.resource_changes[0] = done.resource_changes[0];
   assert.throws(() => check(partial), /stopped/);
-  assert.equal(check(partial, true), true);
-  assert.equal(check(done, true), false);
+  assert.throws(() => check(partial, true), /Unverified restored route/);
+  assert.equal(check(partial, true, { ...routes, 'azure-quorum': target.pool_origin }), true);
+  assert.equal(
+    check(done, true, { 'azure-api': target.pool_origin, 'azure-quorum': target.pool_origin }),
+    false,
+  );
   for (const mutate of [
     (plan) => {
       plan.complete = false;
@@ -100,6 +106,7 @@ test('stages the locked modules and applies only the inspected plan with isolate
     target,
     env,
     verifier: drainBinding(source),
+    routes,
     getAssertion: async () => 'fixture-assertion',
     beforeApply: async () => commands.push('reserve'),
     execute: async (name, args, options) => {
@@ -140,6 +147,7 @@ test('refuses substituted backends, unconfigured pools and stale version reserva
     target,
     env,
     verifier: drainBinding(source),
+    routes,
     getAssertion: async () => 'assertion',
     beforeApply: async () => {
       throw new Error('journal conflict');
@@ -151,6 +159,16 @@ test('refuses substituted backends, unconfigured pools and stale version reserva
     },
   };
   for (const overrides of [
+    ...[
+      { quorum_host: { hub_name: 'OtherHub' } },
+      { quorum_host: { hub_name: 'QuorumEditV1', partition_count: 2 } },
+      { quorum_drain_verifier: { client_id: 'other' } },
+    ].map((change) => ({
+      QUORUM_RESTORE_TFVARS: JSON.stringify({
+        ...JSON.parse(env.QUORUM_RESTORE_TFVARS),
+        ...change,
+      }),
+    })),
     {
       QUORUM_RESTORE_BACKEND: JSON.stringify({
         ...JSON.parse(env.QUORUM_RESTORE_BACKEND),

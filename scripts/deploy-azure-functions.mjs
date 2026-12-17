@@ -178,7 +178,8 @@ export async function deployAzureFunctions({
   async function stopped() {
     for (const site of sites) await check(site);
   }
-  async function verifyRoutes(origins = [binding.pool_origin]) {
+  async function verifyRoutes({ allowed = [binding.pool_origin], expected } = {}) {
+    const routes = {};
     for (const site of sites) {
       if (site.target === 'azure-broker') continue;
       // The list operation is a read-only POST. Never log or retain settings.
@@ -187,14 +188,21 @@ export async function deployAzureFunctions({
         { method: 'POST' },
       );
       const settings = result.ok && (await result.json()).properties;
-      verifyDrainRoute(site.target, settings, verifier, origins);
+      verifyDrainRoute(
+        site.target,
+        settings,
+        verifier,
+        expected ? [expected[site.target]] : allowed,
+      );
+      routes[site.target] = settings.QUORUM_SESSION_POOL_ORIGIN;
     }
+    return routes;
   }
-  async function verifyRestoration(origins) {
+  async function verifyRestoration(expected) {
     const drain = await verifyDrain();
     // A long inventory or status scan can outlive a host change.
     await stopped();
-    await verifyRoutes(origins);
+    await verifyRoutes({ expected });
     return drain;
   }
   await stopped();

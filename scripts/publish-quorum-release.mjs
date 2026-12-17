@@ -189,31 +189,34 @@ async function restoreApplications(
     verifier,
     preview,
     async restorePool(preflight, verifyRoutes) {
-      await verifyRoutes(origins);
-      await preflight(origins);
+      // A retry can start with a partial switch. Pin each site's observed
+      // origin until the inspected plan explicitly changes that site.
+      const routes = await verifyRoutes({ allowed: origins });
+      await preflight(routes);
       const switchRequired = await restoreQuorumPool({
         env,
         source: binding,
         target: destination,
         retry: plan.restoration.retry,
+        routes,
         getAssertion,
         execute: terraformExecutor,
         preview,
         verifier,
         beforeApply: async () => {
           if (plan.resume?.length) throw new Error('Pool changed after rollback uploads began');
-          await preflight(origins);
+          await preflight(routes);
           await plan.checkpoint([]);
           // A reservation is durable and resumable. Recheck after the blob
           // write before allowing a saved plan to change either route.
-          await preflight(origins);
+          await preflight(routes);
           await plan.verifyVersion();
         },
       });
       if (preview) {
         if (switchRequired && plan.resume?.length)
           throw new Error('Pool changed after rollback uploads began');
-        const drain = await preflight(switchRequired ? origins : [destination.pool_origin]);
+        const drain = await preflight(routes);
         await plan.verifyVersion();
         return {
           ready: true,

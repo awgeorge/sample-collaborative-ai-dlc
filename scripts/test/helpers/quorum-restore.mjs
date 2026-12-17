@@ -52,6 +52,8 @@ export function restoreEnvironment(source, target) {
       subscription_id: source.subscription_id,
       tenant_id: source.tenant_id,
       deployer_client_id: source.client_id,
+      quorum_host: { hub_name: drainBinding(source).hub_name },
+      quorum_drain_verifier: { client_id: drainBinding(source).client_id },
       quorum: {
         worker_digest: target.worker_digest,
         max_sessions: target.pool_settings.max_sessions,

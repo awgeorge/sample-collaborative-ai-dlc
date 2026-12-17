@@ -856,6 +856,45 @@ test('the stopped hosts and both sides of the plan must agree with the drain ver
   assert.deepEqual(state.uploads, []);
 });
 
+test('a retry requires the saved plan to match each stopped host even on a split route', async (t) => {
+  const { first, second, options, state } = await pairedReleases(t);
+  // Leave a reserved switch, then simulate a previous apply that updated
+  // only the model host. The saved plan must identify which host moved.
+  state.onApply = () => {
+    throw new Error('interrupted');
+  };
+  await assert.rejects(publishQuorumRelease(options), /interrupted/);
+  state.onApply = undefined;
+  state.active = second.apps.binding;
+  const { version } = first.journal;
+  state.onPlan = (plan) => {
+    const done = restorePlan(second.apps.binding, first.apps.binding, first.apps.binding);
+    plan.resource_changes[0] = done.resource_changes[0];
+  };
+  for (const stage of ['readiness', 'restore'])
+    await assert.rejects(publishQuorumRelease({ ...options, stage }), /Unverified restored route/);
+  assert.equal(first.journal.version, version);
+  assert.equal(state.commands.filter((c) => c === 'apply').length, 1);
+  assert.deepEqual(state.uploads, []);
+  state.active = first.apps.binding;
+  state.wrongRoute = 'aidlctest-api';
+  state.onPlan = (plan) => {
+    const partial = restorePlan(second.apps.binding, first.apps.binding);
+    partial.resource_changes[0] = plan.resource_changes[0];
+    Object.assign(plan, partial);
+  };
+  assert.equal(
+    (await publishQuorumRelease({ ...options, stage: 'readiness' })).switchRequired,
+    true,
+  );
+  assert.equal(first.journal.version, version);
+  state.onApply = () => {
+    state.wrongRoute = undefined;
+  };
+  await publishQuorumRelease(options);
+  assert.equal(state.uploads.length, 3);
+});
+
 test('a changed Terraform drain output after apply blocks uploads and a no-op retry', async (t) => {
   const { options, state, first } = await pairedReleases(t);
   state.onApply = () => {

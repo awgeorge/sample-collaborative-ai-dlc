@@ -54,7 +54,7 @@ function assertRouteOnly(resource, source, target, retry) {
 
 // Inspect the complete saved plan. Never use -target, suppress refresh or
 // permit an unrelated replacement, even if the output binding looks correct.
-export function checkRestorationPlan(plan, source, target, retry) {
+export function checkRestorationPlan(plan, source, target, retry, routes) {
   const binding = plan.output_changes?.quorum_deployment;
   if (
     !plan.format_version?.startsWith('1.') ||
@@ -77,6 +77,9 @@ export function checkRestorationPlan(plan, source, target, retry) {
       throw new Error('Unexpected Terraform move or import');
     if (remaining.delete(resource.address)) {
       assertRouteOnly(resource, source, target, retry);
+      const site = hosts.get(resource.address);
+      if (routes?.[site] !== resource.change.before.app_settings[route])
+        throw new Error('Unverified restored route for ' + site);
       if (resource.change.actions[0] === 'update') update = true;
     } else if (!equal(resource.change.actions, ['no-op'])) {
       throw new Error('Unexpected infrastructure changes during Quorum restoration');
@@ -87,7 +90,7 @@ export function checkRestorationPlan(plan, source, target, retry) {
   return update;
 }
 
-function restoreInputs(env, source, target) {
+function restoreInputs(env, source, target, verifier) {
   const backend = JSON.parse(env.QUORUM_RESTORE_BACKEND);
   const variables = JSON.parse(env.QUORUM_RESTORE_TFVARS);
   const { quorum } = variables;
@@ -104,6 +107,10 @@ function restoreInputs(env, source, target) {
     variables.subscription_id !== source.subscription_id ||
     variables.tenant_id !== source.tenant_id ||
     variables.deployer_client_id !== source.client_id ||
+    !verifier ||
+    variables.quorum_drain_verifier?.client_id !== verifier.client_id ||
+    variables.quorum_host?.hub_name !== verifier.hub_name ||
+    (variables.quorum_host?.partition_count ?? 4) !== verifier.partition_count ||
     limit(source.worker_digest) !== source.pool_settings.max_sessions ||
     limit(target.worker_digest) !== target.pool_settings.max_sessions ||
     (quorum.copilot_egress ?? 'disabled') !== target.pool_settings.copilot_egress
@@ -118,13 +125,14 @@ export async function restoreQuorumPool({
   source,
   target,
   retry,
+  routes,
   beforeApply,
   preview = false,
   verifier,
   getAssertion,
   execute = run,
 }) {
-  const { backend, variables } = restoreInputs(env, source, target);
+  const { backend, variables } = restoreInputs(env, source, target, verifier);
   const cwd = await mkdtemp(path.join(tmpdir(), 'quorum-restore-'));
   async function terraform(...args) {
     const assertion = getAssertion
@@ -165,10 +173,9 @@ export async function restoreQuorumPool({
     );
     await terraform('plan', '-input=false', '-out=restore.tfplan');
     const plan = JSON.parse(await terraform('show', '-json', 'restore.tfplan'));
-    const switchRequired = checkRestorationPlan(plan, source, target, retry);
+    const switchRequired = checkRestorationPlan(plan, source, target, retry, routes);
     const drain = plan.output_changes?.quorum_drain;
     if (
-      !verifier ||
       !equal(drain?.before, verifier) ||
       !equal(drain.after, verifier) ||
       unknown(drain.after_unknown)
