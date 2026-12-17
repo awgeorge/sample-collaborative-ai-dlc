@@ -1,25 +1,32 @@
-# The optional qualification environment has no outbound worker access.
+# The optional qualification environment defaults to no outbound worker access.
 # Keep the application and pool off the default foundation plan.
 variable "quorum" {
   description = "Explicit Quorum qualification inputs. Omit to create no Quorum resources."
   type = object({
-    worker_digest = string
-    max_sessions  = number
+    worker_digest  = string
+    max_sessions   = number
+    copilot_egress = optional(string, "disabled")
   })
   default = null
   validation {
     condition = var.quorum == null ? true : (
       can(regex("^sha256:[0-9a-f]{64}$", var.quorum.worker_digest)) &&
+      contains(["disabled", "standard", "business", "enterprise", "individual"], var.quorum.copilot_egress) &&
       var.quorum.max_sessions >= 1 && floor(var.quorum.max_sessions) == var.quorum.max_sessions
     )
-    error_message = "Pin the Linux worker by lowercase SHA-256 digest and specify a positive integer session limit."
+    error_message = "Pin the Linux worker by lowercase SHA-256 digest and specify a positive integer session limit. Choose disabled, standard, business, enterprise or individual egress."
   }
 }
 
 locals {
   quorum = var.quorum == null ? {} : { private = var.quorum }
-  # An image change selects a new origin and therefore a new dispatch route.
-  quorum_pool_name = var.quorum == null ? null : "${var.name}quorum${substr(var.quorum.worker_digest, 7, 40)}"
+  # Preserve the original route for offline pools. A new destination set
+  # must never silently retarget an edit pinned to a previous pool.
+  quorum_pool_name = var.quorum == null ? null : "${var.name}quorum${substr(local.quorum_revision, 0, 40)}"
+  quorum_revision = var.quorum == null ? null : (
+    length(local.quorum_egress) == 0 ? trimprefix(var.quorum.worker_digest, "sha256:") :
+    sha256(jsonencode([var.quorum.worker_digest, local.quorum_copilot_hosts, local.quorum_platform_hosts]))
+  )
 }
 
 resource "azurerm_user_assigned_identity" "quorum" {
@@ -150,7 +157,7 @@ resource "azurerm_resource_group_template_deployment" "quorum" {
         containerType               = "CustomContainer"
         poolManagementType          = "Dynamic"
         managedIdentitySettings     = [{ identity = "[parameters('pullIdentity')]", lifecycle = "None" }]
-        sessionNetworkConfiguration = { status = "EgressDisabled" }
+        sessionNetworkConfiguration = { status = contains(keys(local.quorum_egress), each.key) ? "EgressEnabled" : "EgressDisabled" }
         scaleConfiguration          = { maxConcurrentSessions = each.value.max_sessions, readySessionInstances = 0 }
         dynamicPoolConfiguration = {
           lifecycleConfiguration = { lifecycleType = "Timed", cooldownPeriodInSeconds = 600 }
@@ -186,7 +193,11 @@ resource "azurerm_resource_group_template_deployment" "quorum" {
       error_message = "The session endpoint must match the image-specific pool and its private DNS domain."
     }
   }
-  depends_on = [azurerm_role_assignment.quorum_pull, azurerm_private_endpoint.services]
+  depends_on = [
+    azurerm_role_assignment.quorum_pull, azurerm_private_endpoint.services,
+    azurerm_subnet_route_table_association.quorum,
+    azurerm_subnet_network_security_group_association.quorum,
+  ]
 }
 
 resource "azurerm_role_assignment" "quorum_executor" {

@@ -94,6 +94,10 @@ run "quorum_qualification" {
       azurerm_container_app_environment.quorum["private"].internal_load_balancer_enabled &&
       azurerm_container_app_environment.quorum["private"].public_network_access == "Disabled" &&
       !azurerm_subnet.quorum_pool["private"].default_outbound_access_enabled &&
+      length(azurerm_firewall.quorum) == 0 &&
+      length(azurerm_public_ip.quorum_firewall) == 0 &&
+      length(azurerm_subnet_route_table_association.quorum) == 0 &&
+      length(azurerm_subnet_network_security_group_association.quorum) == 0 &&
       azurerm_key_vault_key.quorum["private"].curve == "P-256" &&
       azurerm_key_vault_key.quorum["private"].name != azurerm_key_vault_key.gateway.name &&
       azurerm_role_assignment.quorum_executor["private"].role_definition_name == "Azure ContainerApps Session Executor" &&
@@ -325,4 +329,81 @@ run "quorum_rejects_another_pool" {
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://other.fixture.region.azurecontainerapps.io\"}}" }
   }
   expect_failures = [azurerm_resource_group_template_deployment.quorum]
+}
+
+run "quorum_rejects_custom_egress" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 1, copilot_egress = "*.example.org" }
+  }
+  expect_failures = [var.quorum]
+}
+
+run "quorum_business_egress" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 1, copilot_egress = "business" }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.services["registry"]
+    override_during = plan
+    values = {
+      private_dns_zone_configs = [{
+        record_sets = [
+          { type = "A", ip_addresses = ["10.240.0.8"] },
+          { type = "A", ip_addresses = ["10.240.0.9"] },
+        ]
+      }]
+    }
+  }
+  override_resource {
+    target          = azurerm_subnet.quorum_pool["private"]
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Network/virtualNetworks/aidlctest/subnets/quorum-pool" }
+  }
+  assert {
+    condition = (
+      jsondecode(azurerm_resource_group_template_deployment.quorum["private"].template_content).resources[0].properties.sessionNetworkConfiguration.status == "EgressEnabled" &&
+      azurerm_resource_group_template_deployment.quorum["private"].name != "aidlctestquorum4ade06f924a4931043b4c62b7214f2469606d1fb" &&
+      !azurerm_route_table.quorum["private"].bgp_route_propagation_enabled &&
+      one(azurerm_route_table.quorum["private"].route).address_prefix == "0.0.0.0/0" &&
+      one(azurerm_route_table.quorum["private"].route).next_hop_type == "VirtualAppliance" &&
+      azurerm_subnet_route_table_association.quorum["private"].subnet_id == azurerm_subnet.quorum_pool["private"].id &&
+      azurerm_subnet_network_security_group_association.quorum["private"].subnet_id == azurerm_subnet.quorum_pool["private"].id
+    )
+    error_message = "Restricted sessions must use a distinct origin and route through the appliance on the pool subnet."
+  }
+  assert {
+    condition = (
+      length(azurerm_firewall_policy_rule_collection_group.quorum["private"].network_rule_collection) == 0 &&
+      length(azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection) == 2 &&
+      alltrue([for collection in azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection :
+        collection.action == "Allow" ? (
+          collection.priority == 100 && length(collection.rule) == 2 &&
+          alltrue([for rule in collection.rule : (
+            one(rule.source_addresses) == "10.240.4.0/23" &&
+            one(rule.protocols).type == "Https" && one(rule.protocols).port == 443 &&
+            toset(rule.destination_fqdns) == toset(rule.name == "copilot" ? ["api.github.com", "api.business.githubcopilot.com"] : [
+              "mcr.microsoft.com", "*.data.mcr.microsoft.com", "packages.aks.azure.com", "acs-mirror.azureedge.net",
+              "login.microsoft.com", "login.microsoftonline.com", "*.identity.azure.net", "*.login.microsoftonline.com", "*.login.microsoft.com"
+            ])
+          )])
+        ) : collection.priority == 200 && one(one(collection.rule).destination_fqdns) == "*"
+      ])
+    )
+    error_message = "Allow only the selected GitHub and platform HTTPS destinations before the explicit deny."
+  }
+  assert {
+    condition = (
+      length(azurerm_network_security_group.quorum["private"].security_rule) == 5 &&
+      alltrue([for rule in azurerm_network_security_group.quorum["private"].security_rule : rule.direction == "Outbound" && (
+        rule.name == "private-registry" ? rule.access == "Allow" && rule.destination_port_range == "443" && toset(rule.destination_address_prefixes) == toset(["10.240.0.8", "10.240.0.9"]) :
+        rule.name == "environment" ? rule.destination_address_prefix == "10.240.4.0/23" :
+        rule.name == "routed-https" ? rule.destination_address_prefix == "Internet" && rule.protocol == "Tcp" && rule.destination_port_range == "443" :
+        rule.name == "deny-imds" ? rule.access == "Deny" && rule.destination_address_prefix == "AzurePlatformIMDS" :
+        rule.access == "Deny" && rule.destination_address_prefix == "*" && rule.priority < 65000
+      )])
+    )
+    error_message = "Block metadata and private service bypasses while retaining same-subnet traffic and private ACR pulls."
+  }
 }

@@ -78,6 +78,7 @@ try {
   for (const name of [
     'main.tf',
     'quorum.tf',
+    'quorum-egress.tf',
     'quorum-host.tf',
     'variables.tf',
     'outputs.tf',
