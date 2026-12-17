@@ -642,3 +642,43 @@ it('stops a delayed application before generating another rewrite or publishing 
       .revision,
   ).toBe(1);
 });
+
+it.each(['gated', 'autonomous'])(
+  'uses the %s choice to determine the remaining batch review scope',
+  async (mode) => {
+    const f = await parallelReview();
+    await f.openSolo();
+    await f.answer(f.solo, 'approve');
+    await f.resume(f.solo);
+    await f.openLadder();
+    await f.answer(f.ladder, mode);
+    await f.resume(f.ladder);
+    await platform.execution.updateUnitState({
+      executionId: f.executionId,
+      sectionIndex: 0,
+      slug: 'api',
+      state: 'MERGED',
+    });
+    const unitPlan = await platform.execution.getUnitPlan(f.executionId);
+    const task = { ...f.ladder, humanTaskId: 'batch' };
+    const open = () =>
+      platform.controllerActivities.openEngineGate({
+        ...task,
+        kind: 'approval',
+        batch: { batchIndex: 0, unitPlan },
+      });
+    if (mode === 'autonomous') {
+      await expect(open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      expect((await platform.execution.getExecution(f.executionId)).status).toBe('RUNNING');
+      return;
+    }
+    await open();
+    await f.answer(task, 'request-changes');
+    const { gate } = await f.resume(task);
+    expect(gate.detail.unitSlugs).toEqual(['api']);
+    const event = (await platform.execution.listEvents(f.executionId)).find(
+      (row) => row.eventType === 'v2.units.batch_revision_requested',
+    );
+    expect(event.detail.unitSlugs).toEqual(['api']);
+  },
+);

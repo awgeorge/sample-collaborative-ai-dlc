@@ -75,7 +75,16 @@ export async function recordSectionMode(db, meta, gate, { read, put, clock, ids 
   const plan = await reviewedPlan(db, meta, gate, read);
   if (!choice || !plan) throw conditionalFailure('Section decision changed');
   const now = clock();
-  await put(db, { ...plan, autonomyMode: choice, updatedAt: now });
+  await put(db, {
+    ...plan,
+    autonomyMode: choice,
+    updatedAt: now,
+    autonomyDecision: {
+      sectionIndex: gate.sectionIndex,
+      humanTaskId: gate.humanTaskId,
+      skeletonTaskId: gate.detail.skeletonTaskId,
+    },
+  });
   await put(
     db,
     buildEventRow({

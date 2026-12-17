@@ -41,6 +41,15 @@ async function batchEvidence(db, meta, sectionIndex, batchIndex, skeleton) {
     slugs.some((slug) => !order.includes(slug))
   )
     return null;
+  // A solo increment is already reviewed. Leave it in the integration
+  // checks, but never send it back for a sibling's batch revision.
+  const decision = plan.autonomyDecision;
+  const reviewed =
+    decision?.sectionIndex === sectionIndex && decision.skeletonTaskId
+      ? effectiveSkeleton(plan)
+      : null;
+  const unitSlugs = skeleton ? [skeleton] : waves[batchIndex].filter((slug) => slug !== reviewed);
+  if (!unitSlugs.length || (!skeleton && plan.autonomyMode === 'autonomous')) return null;
   const through = new Set(skeleton ? [skeleton] : waves.slice(0, batchIndex + 1).flat());
   const units = records.filter((row) => row.sk.startsWith('UNIT#') && through.has(row.slug));
   const unitPrs = records.filter(
@@ -64,7 +73,7 @@ async function batchEvidence(db, meta, sectionIndex, batchIndex, skeleton) {
     meta.intentId,
   ).filter((head) => head.section_index === sectionIndex && through.has(head.unit_slug));
   return {
-    unitSlugs: skeleton ? [skeleton] : waves[batchIndex],
+    unitSlugs,
     planHash: digest(plan),
     evidenceHash: digest({
       plan,
