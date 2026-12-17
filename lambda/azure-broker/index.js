@@ -31,6 +31,10 @@ try {
     adminRole: required('ENTRA_PLATFORM_ADMIN_ROLE'),
     identities: createIdentityRepository(pool),
   });
+  const vaultUrl = required('AZURE_KEY_VAULT_URL');
+  const tokenVault = process.env.AZURE_COPILOT_TOKEN_VAULT_URL;
+  if (tokenVault !== undefined && new URL(tokenVault).origin === new URL(vaultUrl).origin)
+    throw new TypeError('Copilot user tokens require a separate vault when configured');
   const authorization = createCopilotAuthorization({
     clientId: required('COPILOT_OAUTH_CLIENT_ID'),
     clientSecretReference: {
@@ -39,7 +43,11 @@ try {
     },
     redirectUri: required('COPILOT_OAUTH_REDIRECT_URI'),
     repository: createCopilotAuthorizationRepository(pool),
-    secrets: createAzureSecretStore({ vaultUrl: required('AZURE_KEY_VAULT_URL'), credential }),
+    secrets: createAzureSecretStore({ vaultUrl, credential }),
+    tokenSecrets:
+      tokenVault === undefined
+        ? undefined
+        : createAzureSecretStore({ vaultUrl: tokenVault, credential }),
   });
   app.http('copilot-consent', {
     route: 'agent-auth/copilot/{*operation}',

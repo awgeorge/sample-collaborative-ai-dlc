@@ -41,6 +41,7 @@ export function createCopilotAuthorization({
   redirectUri,
   repository,
   secrets,
+  tokenSecrets = secrets,
   fetcher = fetch,
   now = Date.now,
   authorizeInvocation,
@@ -55,7 +56,8 @@ export function createCopilotAuthorization({
     redirect.hash ||
     !clientSecretReference ||
     !repository ||
-    !secrets
+    !secrets ||
+    !tokenSecrets
   )
     throw new PlatformError(
       'COPILOT_CONFIGURATION_REQUIRED',
@@ -206,7 +208,7 @@ export function createCopilotAuthorization({
       const connectionId = randomUUID();
       // Refresh tokens are intentionally not persisted until rotating-refresh
       // recovery is implemented. Expired/ambiguous authorization requires consent.
-      const secretReference = await secrets.put(
+      const secretReference = await tokenSecrets.put(
         `copilot-user-${connectionId}`,
         token.access_token,
         expiresAt ? { expiresAt } : {},
@@ -243,7 +245,7 @@ export function createCopilotAuthorization({
         )
           return publicBinding(committed);
         if (error.name === 'ConditionalCheckFailedException' || error.code === 'USER_DELETING')
-          await secrets.discard(secretReference);
+          await tokenSecrets.discard(secretReference);
         throw error;
       }
     },
@@ -251,7 +253,12 @@ export function createCopilotAuthorization({
       const current = await repository.get(requireIdentifier(userId, 'userId'));
       return connectedCopilotBinding(current, now());
     },
-    lease: createCopilotLeaseIssuer({ repository, secrets, now, authorizeInvocation }),
+    lease: createCopilotLeaseIssuer({
+      repository,
+      secrets: tokenSecrets,
+      now,
+      authorizeInvocation,
+    }),
     async revoke(userId, expectedRevision) {
       await repository.revoke({ userId: requireIdentifier(userId, 'userId'), expectedRevision });
     },
