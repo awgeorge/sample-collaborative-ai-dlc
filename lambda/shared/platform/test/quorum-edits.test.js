@@ -687,3 +687,45 @@ it('a delayed planning timer observes the full decision window after the phase c
     deadlineAt: new Date(Date.parse(planned.updatedAt) + 72 * 3600_000).toISOString(),
   });
 });
+
+it('recovers missed timers across restarts and releases a parked gate only on the owning host', async () => {
+  const f = await humanArtifactScope(platform);
+  const executionId = f.scope.intentId;
+  const orchestratorRunId = 'parked-for-review';
+  await platform.execution.updateExecution({ executionId, orchestratorRunId, status: 'RUNNING' });
+  const task = { ...f.scope, executionId, orchestratorRunId, humanTaskId: 'approval' };
+  await platform.controllerActivities.openEngineGate({ ...task, kind: 'approval' });
+  const edit = await pending(f);
+  const plan = await edit.review();
+  const answer = () =>
+    platform.execution.answerHumanTask({
+      executionId,
+      humanTaskId: task.humanTaskId,
+      status: 'approved',
+      answeredBy: f.actor.userId,
+    });
+  await expect(answer()).rejects.toMatchObject({ code: 'quorum_edit_active' });
+  const due = Date.parse(plan.updatedAt) + 72 * 3600_000;
+  const options = { projectId: f.scope.projectId, limit: 1 };
+  const otherHost = createPostgresArtifactRepository(pool, {
+    binding: { ...platform.binding, workflowVersion: 'another-host' },
+    clock: () => new Date(due).toISOString(),
+  }).quorumActivities;
+  expect(await otherHost.expireDueQuorumEdits(options)).toEqual({ checked: 0, expired: 0 });
+  expect(await atTime(due - 1).quorumActivities.expireDueQuorumEdits(options)).toEqual({
+    checked: 0,
+    expired: 0,
+  });
+  const recover = () => atTime(due).quorumActivities.expireDueQuorumEdits(options);
+  const results = await Promise.all([recover(), recover()]);
+  expect(results.reduce((count, row) => count + row.expired, 0)).toBe(1);
+  expect(await recover()).toEqual({ checked: 0, expired: 0 });
+  expect(await edit.read()).toMatchObject({
+    state: 'CANCELLED',
+    failureReason: 'decision_timeout',
+  });
+  expect((await platform.execution.getExecution(executionId)).status).toBe('WAITING');
+  expect((await answer()).status).toBe('approved');
+  await platform.controllerActivities.resumeHumanTask(task);
+  expect((await platform.execution.getExecution(executionId)).status).toBe('RUNNING');
+});

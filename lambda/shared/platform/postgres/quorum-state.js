@@ -1,5 +1,11 @@
 import { activeQuorumEdit, editBlockReason } from '../../artifact-impact.js';
-import { PlatformError } from '../contracts.js';
+import { QUORUM_PHASE_HOURS } from '../../quorum-edit-timing.js';
+import {
+  PlatformError,
+  requireFields,
+  requireIdentifier,
+  validatePlatformBinding,
+} from '../contracts.js';
 
 // Run under the execution lock shared by gate answers, starts and edits.
 // Read just the lifecycle state. A plan can contain many documents.
@@ -20,4 +26,33 @@ export async function checkEditWindow(db, meta, { editing = false } = {}) {
       'A Quorum edit is in progress for this intent',
       409,
     );
+}
+
+// Recovery after a missed wake-up. This is only a shortlist. The activity
+// rechecks the binding, edit, phase and clock under the execution lock.
+export async function dueQuorumEdits(pool, binding, now, options = {}) {
+  requireFields(options, ['limit', 'projectId']);
+  const { limit = 20, projectId = null } = options;
+  if (projectId !== null) requireIdentifier(projectId, 'projectId');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+    throw new PlatformError('INVALID_LIMIT', 'Expected 1 to 100 edits');
+  const cutoffs = Object.fromEntries(
+    Object.entries(QUORUM_PHASE_HOURS).map(([state, hours]) => [
+      state,
+      new Date(Date.parse(now) - hours * 3600_000).toISOString(),
+    ]),
+  );
+  const { rows } = await pool.query(
+    `SELECT e.project_id AS "projectId", e.execution_id AS "intentId",
+            q.data->>'editId' AS "editId", q.data->>'workflowRunId' AS "runId"
+       FROM process_records q JOIN executions e USING (execution_id)
+      WHERE q.record_key LIKE 'QEDIT#%' AND q.data->>'workflowRunId' IS NOT NULL
+        AND e.data->'platform'=$1::jsonb AND e.data->>'intentId'=e.execution_id
+        AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
+        AND ($2::text IS NULL OR e.project_id=$2)
+        AND q.data->>'updatedAt' <= ($3::jsonb->>(q.data->>'state'))
+      ORDER BY q.data->>'updatedAt',q.execution_id,q.record_key LIMIT $4`,
+    [validatePlatformBinding(binding), projectId, cutoffs, limit],
+  );
+  return rows;
 }

@@ -47,11 +47,15 @@ export function createQuorumSignalHandler({ activities, oneShot }) {
   if (typeof oneShot !== 'function') throw new TypeError('A Quorum dispatcher is required');
   const inFlight = new Map();
   const run = async (scope, phase) => {
+    const current = async () => (await activities.checkQuorumDeadline(scope)).state === phase;
+    if (!(await current())) return { accepted: true };
     const work = await activities.readQuorumWork({ ...scope, phase });
     // A rejected decision or a replay of an already completed phase.
     if (!work) return { accepted: true };
-    const generate = (prompt, artifactId, attempt) =>
-      oneShot({
+    let active = true;
+    const generate = async (prompt, artifactId, attempt) => {
+      if (!active) return null;
+      const result = await oneShot({
         idempotencyKey: createHash('sha256')
           .update(JSON.stringify([scope.runId, scope.editId, phase, artifactId, attempt]))
           .digest('hex'),
@@ -60,13 +64,19 @@ export function createQuorumSignalHandler({ activities, oneShot }) {
         cliModels: quorumCliModels(work),
         timeoutMs: 300_000,
       });
+      // A timeout or another host may have resolved this phase during the call.
+      active = await current();
+      return active ? result : null;
+    };
     if (phase === 'PLANNING') {
       const out = await generate(buildPlanPrompt(work), work.artifact.id, 1);
+      if (!active) return { accepted: true };
       const plan = out?.ok && typeof out.text === 'string' ? extractJsonObject(out.text) : null;
       if (Array.isArray(plan?.items)) await activities.recordQuorumPlan({ ...scope, plan });
       else await activities.closeQuorumEdit({ ...scope, fromState: phase });
     } else {
       const rewrites = await generateCandidates(work, generate);
+      if (!active) return { accepted: true };
       if (rewrites) await activities.applyQuorumEdit({ ...scope, rewrites });
       else await activities.closeQuorumEdit({ ...scope, fromState: phase });
     }

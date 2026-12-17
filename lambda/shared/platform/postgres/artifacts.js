@@ -454,6 +454,7 @@ export function createPostgresArtifactRepository(
   return Object.freeze({
     ...createQuorumEdits({
       pool,
+      binding,
       clock,
       ids,
       lockScope,

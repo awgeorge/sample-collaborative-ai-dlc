@@ -20,7 +20,7 @@ import {
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
 import { readQuorumDocuments } from './quorum-documents.js';
-import { checkEditWindow } from './quorum-state.js';
+import { checkEditWindow, dueQuorumEdits } from './quorum-state.js';
 
 const digest = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const activityFields = ['projectId', 'intentId', 'editId', 'runId'];
@@ -92,6 +92,7 @@ async function notifyWorkflow(db, scope, edit, action) {
 
 export function createQuorumEdits({
   pool,
+  binding,
   clock,
   ids,
   lockScope,
@@ -348,6 +349,12 @@ export function createQuorumEdits({
     },
     quorumActivities: {
       checkQuorumDeadline,
+      async expireDueQuorumEdits(options) {
+        const due = await dueQuorumEdits(pool, binding, clock(), options);
+        let expired = 0;
+        for (const scope of due) if ((await checkQuorumDeadline(scope)).expired) expired += 1;
+        return { checked: due.length, expired };
+      },
       readQuorumEdit: (input) =>
         activity(input, [], async (_db, _meta, edit) => mapQuorumEdit(edit)),
       async readQuorumWork(input) {

@@ -618,3 +618,27 @@ it.each(['plan', 'source', 'downstream'])(
     expect(f.log.warn).not.toHaveBeenCalled();
   },
 );
+
+it('stops a delayed application before generating another rewrite or publishing late content', async () => {
+  const oneShot = vi.fn();
+  const signal = vi.fn(dispatch(oneShot));
+  const f = await client(signal);
+  const plan = { items: [{ artifactId: f.consumer.logicalKey, action: 'update' }] };
+  oneShot
+    .mockResolvedValueOnce(generated(JSON.stringify(plan)))
+    .mockImplementationOnce(async () => {
+      const scope = signal.mock.calls[0][0].payload;
+      await platform.controllerActivities.closeQuorumEdit({ ...scope, fromState: 'APPLYING' });
+      return generated('# Late candidate');
+    });
+  const {
+    body: { editId },
+  } = await f.start();
+  await f.decide(editId, { decision: 'approve' });
+  expect(oneShot).toHaveBeenCalledTimes(2);
+  expect(f.log.warn).not.toHaveBeenCalled();
+  expect(
+    (await platform.knowledge.getArtifactContent(f.scope, { artifactId: f.source.logicalKey }))
+      .revision,
+  ).toBe(1);
+});
