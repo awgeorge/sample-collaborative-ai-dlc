@@ -17,6 +17,7 @@ import {
   requireFields,
   requireIdentifier,
 } from '../contracts.js';
+import { quorumSignal } from '../quorum-signals.js';
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
 import { readQuorumDocuments } from './quorum-documents.js';
@@ -76,17 +77,14 @@ async function transition(db, edit, state, fields, now) {
 
 // The edit has a dedicated workflow, including on a completed intent. Only
 // identifiers cross the outbox. The listener reads the committed plan/decision.
-async function notifyWorkflow(db, scope, edit, action) {
-  const { editId, workflowRunId: runId } = edit;
+async function notifyWorkflow(db, { projectId, intentId }, { editId, workflowRunId }, phase) {
+  const { id, executionId, runId, name, payload } = quorumSignal(
+    { projectId, intentId, editId, runId: workflowRunId },
+    phase,
+  );
   await db.query(
     'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
-    [
-      `quorum:${editId}:${action}`,
-      scope.intentId,
-      runId,
-      `quorum-edit-${action}`,
-      { projectId: scope.projectId, intentId: scope.intentId, editId, runId },
-    ],
+    [id, executionId, runId, name, payload],
   );
 }
 
@@ -282,7 +280,7 @@ export function createQuorumEdits({
           `Quorum edit requested for "${edit.artifactTitle || reference}"`,
           now,
         );
-        await notifyWorkflow(db, scope, edit, 'requested');
+        await notifyWorkflow(db, scope, edit, 'PLANNING');
         return mapQuorumEdit(edit);
       });
     },
@@ -343,7 +341,7 @@ export function createQuorumEdits({
             : 'Quorum plan rejected',
           now,
         );
-        await notifyWorkflow(db, scope, edit, 'decided');
+        await notifyWorkflow(db, scope, edit, 'APPLYING');
         return result;
       });
     },

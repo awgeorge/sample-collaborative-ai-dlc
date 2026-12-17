@@ -7,7 +7,7 @@ import {
   buildDownstreamRewritePrompt,
   generateQuorumRewrite,
 } from '../quorum-edit-prompts.js';
-import { requireFields, requireIdentifier } from './contracts.js';
+import { parseQuorumSignal } from './quorum-signals.js';
 
 async function generateCandidates({ artifact, changeDescription, updates }, generate) {
   const rewrite = (doc, buildPrompt) =>
@@ -82,25 +82,15 @@ export function createQuorumSignalHandler({ activities, oneShot }) {
     }
     return { accepted: true };
   };
-  return async ({ id, name, runId, executionId, payload }) => {
-    const planning = name === 'quorum-edit-requested';
-    if (!planning && name !== 'quorum-edit-decided') return { accepted: false };
-    const keys = ['projectId', 'intentId', 'editId', 'runId'];
-    requireFields(payload, keys);
-    for (const key of keys) requireIdentifier(payload[key], key);
-    const { projectId, intentId, editId } = payload;
-    if (
-      executionId !== intentId ||
-      payload.runId !== runId ||
-      id !== 'quorum:' + editId + (planning ? ':requested' : ':decided')
-    )
-      return { accepted: false };
-    const key = JSON.stringify([projectId, intentId, runId, id]);
+  return async (message) => {
+    const signal = parseQuorumSignal(message);
+    if (!signal) return { accepted: false };
+    const { scope, phase } = signal;
+    const key = JSON.stringify([scope.projectId, scope.intentId, scope.runId, message.id]);
     if (!inFlight.has(key)) {
-      const phase = planning ? 'PLANNING' : 'APPLYING';
       inFlight.set(
         key,
-        run({ projectId, intentId, editId, runId }, phase).finally(() => inFlight.delete(key)),
+        run(scope, phase).finally(() => inFlight.delete(key)),
       );
     }
     return inFlight.get(key);

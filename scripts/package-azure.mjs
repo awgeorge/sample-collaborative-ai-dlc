@@ -24,6 +24,7 @@ const result = await build({
   },
   external: [
     '@azure/*',
+    'durable-functions',
     '@cedar-policy/cedar-wasm/nodejs',
     'pg',
     'jose',
@@ -42,6 +43,8 @@ const provider = JSON.parse(
   await readFile(path.join(root, 'lambda/shared/platform/package.json'), 'utf8'),
 );
 const host = JSON.parse(await readFile(path.join(root, `lambda/${owner}/package.json`), 'utf8'));
+const hostDependencies = yjs ? ['ws', 'yjs', 'lib0', 'y-protocols'] : ['@azure/functions'];
+if (target === 'azure-api') hostDependencies.push('durable-functions');
 await writeFile(
   path.join(directory, 'package.json'),
   `${JSON.stringify(
@@ -52,12 +55,7 @@ await writeFile(
       main: 'index.js',
       dependencies: {
         ...provider.dependencies,
-        ...Object.fromEntries(
-          (yjs ? ['ws', 'yjs', 'lib0', 'y-protocols'] : ['@azure/functions']).map((name) => [
-            name,
-            host.dependencies[name],
-          ]),
-        ),
+        ...Object.fromEntries(hostDependencies.map((name) => [name, host.dependencies[name]])),
       },
     },
     null,
