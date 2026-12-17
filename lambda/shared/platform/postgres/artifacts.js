@@ -17,6 +17,7 @@ import { validateStructuredBlock, REGISTRY } from '../../artifact-extractors.js'
 import { compactArtifact } from '../../graph-rows.js';
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
+import { createQuorumEdits } from './quorum-edits.js';
 import { checkEditWindow } from './quorum-state.js';
 import { evaluateStageAccess } from '../../stage-access.js';
 import { buildEventRow, buildSteeringRow, isNativeExecution } from '../../v2-process-keys.js';
@@ -447,7 +448,7 @@ export function createPostgresArtifactRepository(
           projectId: scope.projectId,
           intentId: scope.intentId,
           sprintId: scope.intentId,
-          noteType: type,
+          noteType: type.startsWith('v2.quorum_edit.') ? 'v2.quorum_edit.updated' : type,
           summary,
         },
       ],
@@ -455,6 +456,18 @@ export function createPostgresArtifactRepository(
   };
 
   return Object.freeze({
+    ...createQuorumEdits({
+      pool,
+      clock,
+      ids,
+      lockScope,
+      lockEditor,
+      authorizeHeads,
+      currentHead,
+      downstream,
+      changed,
+      appendProcess,
+    }),
     async mirrorArtifactDerivations(
       scope,
       { artifactId, logicalKey = null, sourceHash, ownership },

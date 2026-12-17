@@ -1,0 +1,301 @@
+import { createHash } from 'node:crypto';
+import { artifactLogicalKeyFromRow } from '../../artifact-identity.js';
+import { isExecutionActive } from '../../artifact-impact.js';
+import { mapQuorumEdit } from '../../intent-detail-dto.js';
+import { sanitizePlan } from '../../quorum-edit.js';
+import {
+  buildQuorumEditRow,
+  executionTypeStateIndex,
+  quorumEditKey,
+} from '../../v2-process-keys.js';
+import { canonicalJson } from '../../workflow-checkpoint.js';
+import {
+  conditionalFailure,
+  PlatformError,
+  requireFields,
+  requireIdentifier,
+} from '../contracts.js';
+import { readArtifactEntries } from './artifact-rows.js';
+import { transaction } from './database.js';
+import { checkEditWindow } from './quorum-state.js';
+
+const digest = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+const activityFields = ['projectId', 'intentId', 'editId', 'runId'];
+const terminal = new Set(['REJECTED', 'FAILED', 'SUCCEEDED', 'CANCELLED']);
+
+async function readEdit(db, scope, editId) {
+  const key = quorumEditKey(scope.intentId, requireIdentifier(editId, 'editId'));
+  const edit = (
+    await db.query('SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2', [
+      scope.intentId,
+      key.sk,
+    ])
+  ).rows[0]?.data;
+  if (!edit || edit.executionId !== scope.intentId || edit.editId !== editId || !edit.workflowRunId)
+    throw new PlatformError('QUORUM_EDIT_NOT_FOUND', 'Quorum edit not found', 404);
+  return edit;
+}
+
+async function transition(db, edit, state, fields, now) {
+  const next = {
+    ...edit,
+    ...fields,
+    state,
+    updatedAt: now,
+    ...(terminal.has(state) ? { completedAt: now } : {}),
+    ...executionTypeStateIndex({
+      executionId: edit.executionId,
+      type: 'QEDIT',
+      state,
+      id: edit.editId,
+    }),
+  };
+  const result = await db.query(
+    "UPDATE process_records SET data=$3 WHERE execution_id=$1 AND record_key=$2 AND data->>'state'=$4",
+    [edit.executionId, edit.sk, next, edit.state],
+  );
+  if (!result.rowCount) throw conditionalFailure('Quorum edit changed');
+  return mapQuorumEdit(next);
+}
+
+// The edit has a dedicated workflow, including on a completed intent. Only
+// identifiers cross the outbox. The listener reads the committed plan/decision.
+async function notifyWorkflow(db, scope, edit, action) {
+  const { editId, workflowRunId: runId } = edit;
+  await db.query(
+    'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
+    [
+      `quorum:${editId}:${action}`,
+      scope.intentId,
+      runId,
+      `quorum-edit-${action}`,
+      { projectId: scope.projectId, intentId: scope.intentId, editId, runId },
+    ],
+  );
+}
+
+export function createQuorumEdits({
+  pool,
+  clock,
+  ids,
+  lockScope,
+  lockEditor,
+  authorizeHeads,
+  currentHead,
+  downstream,
+  changed,
+  appendProcess,
+}) {
+  const snapshot = async (db, scope, artifactId) => {
+    const all = await readArtifactEntries(db, scope);
+    const head = currentHead(all, scope, artifactId);
+    const reference = artifactLogicalKeyFromRow(head.view);
+    const closure = await downstream(db, scope, reference);
+    const targets = new Map([
+      [reference, head],
+      ...closure.map((item) => [item.id, currentHead(all, scope, item.id)]),
+    ]);
+    // Include generation, revision, content hash, relationship and verification
+    // metadata. Even a same-content replacement invalidates a pending plan.
+    return {
+      head,
+      reference,
+      closure,
+      targets,
+      hash: digest({ closure, rows: [...targets.values()] }),
+    };
+  };
+  const reviewed = async (db, scope, meta, edit) => {
+    if (
+      isExecutionActive(meta) ||
+      (meta.orchestratorRunId ?? null) !== edit.intentRunId ||
+      meta.status !== edit.intentStatus
+    )
+      throw conditionalFailure('Intent changed since the edit was requested');
+    const state = await snapshot(db, scope, edit.artifactId);
+    if (state.hash !== edit.snapshotHash) throw conditionalFailure('Quorum documents changed');
+    return state;
+  };
+  const activity = (input, extra, run) => {
+    requireFields(input, [...activityFields, ...extra]);
+    requireIdentifier(input.runId, 'runId');
+    return transaction(pool, async (db) => {
+      const meta = await lockScope(db, input);
+      if (!meta || meta.intentId !== input.intentId) throw conditionalFailure();
+      const edit = await readEdit(db, input, input.editId);
+      if (edit.workflowRunId !== input.runId) throw conditionalFailure('Quorum workflow changed');
+      return run(db, meta, edit);
+    });
+  };
+  return {
+    async requestQuorumEdit(scope, { actor, artifactId, changeDescription }) {
+      if (
+        typeof changeDescription !== 'string' ||
+        !changeDescription.trim() ||
+        Buffer.byteLength(changeDescription) > 32768
+      )
+        throw new PlatformError(
+          'INVALID_CHANGE',
+          'Describe the requested change in at most 32 KiB',
+        );
+      return transaction(pool, async (db) => {
+        const editor = await lockEditor(db, scope, actor);
+        const { meta } = editor;
+        await checkEditWindow(db, meta, { editing: true });
+        if (meta.intentId !== scope.intentId) throw conditionalFailure();
+        const { head, reference, hash } = await snapshot(db, scope, artifactId);
+        await authorizeHeads(db, scope, editor, [head]);
+        const now = clock();
+        const edit = {
+          ...buildQuorumEditRow({
+            executionId: scope.intentId,
+            editId: 'qe-' + ids(),
+            artifactId: reference,
+            artifactType: head.data.artifactType,
+            artifactTitle: head.data.title,
+            changeDescription: changeDescription.trim(),
+            requestedBy: actor.userId,
+            requestedByName: actor.displayName,
+            now,
+          }),
+          workflowRunId: ids(),
+          intentRunId: meta.orchestratorRunId ?? null,
+          intentStatus: meta.status,
+          snapshotHash: hash,
+        };
+        await appendProcess(db, edit);
+        await changed(
+          db,
+          scope,
+          actor,
+          'v2.quorum_edit.requested',
+          `Quorum edit requested for "${edit.artifactTitle || reference}"`,
+          now,
+        );
+        await notifyWorkflow(db, scope, edit, 'requested');
+        return mapQuorumEdit(edit);
+      });
+    },
+    async decideQuorumEdit(scope, { actor, editId, decision, approvedArtifactIds }) {
+      if (
+        !['approve', 'reject'].includes(decision) ||
+        (approvedArtifactIds !== undefined && !Array.isArray(approvedArtifactIds))
+      )
+        throw new PlatformError(
+          'INVALID_DECISION',
+          'Expected approve or reject and an optional list of artifact IDs',
+        );
+      return transaction(pool, async (db) => {
+        const editor = await lockEditor(db, scope, actor);
+        const edit = await readEdit(db, scope, editId);
+        if (edit.state !== 'AWAITING_APPROVAL')
+          throw conditionalFailure('Quorum is not awaiting approval');
+        const approve = decision === 'approve';
+        const selected = new Set(
+          approvedArtifactIds ?? edit.plan.items.map((item) => item.artifactId),
+        );
+        const approved = approve
+          ? edit.plan.items.map((item) => item.artifactId).filter((id) => selected.has(id))
+          : [];
+        // Rejecting is still possible after a document changes.
+        const heads = approve
+          ? (await reviewed(db, scope, editor.meta, edit)).targets
+          : new Map([
+              [
+                edit.artifactId,
+                currentHead(await readArtifactEntries(db, scope), scope, edit.artifactId),
+              ],
+            ]);
+        await authorizeHeads(
+          db,
+          scope,
+          editor,
+          [edit.artifactId, ...approved].map((id) => heads.get(id)),
+        );
+        const now = clock();
+        const result = await transition(
+          db,
+          edit,
+          approve ? 'APPLYING' : 'REJECTED',
+          {
+            approvedArtifactIds: approved,
+            decidedBy: actor.userId,
+            decidedByName: actor.displayName ?? null,
+            decidedAt: now,
+          },
+          now,
+        );
+        await changed(
+          db,
+          scope,
+          actor,
+          'v2.quorum_edit.decided',
+          approve
+            ? `Quorum plan approved for ${approved.length} downstream document(s)`
+            : 'Quorum plan rejected',
+          now,
+        );
+        await notifyWorkflow(db, scope, edit, 'decided');
+        return result;
+      });
+    },
+    quorumActivities: {
+      readQuorumEdit: (input) =>
+        activity(input, [], async (_db, _meta, edit) => mapQuorumEdit(edit)),
+      recordQuorumPlan: (input) =>
+        activity(input, ['plan'], async (db, meta, edit) => {
+          if (!Array.isArray(input.plan?.items))
+            throw new PlatformError('INVALID_PLAN', 'Expected plan items');
+          const planHash = digest(input.plan);
+          if (edit.planHash === planHash) return mapQuorumEdit(edit);
+          if (edit.state !== 'PLANNING') throw conditionalFailure('Quorum planning is closed');
+          const { closure } = await reviewed(db, input, meta, edit);
+          const plan = sanitizePlan({ parsed: input.plan, downstream: closure });
+          const now = clock();
+          const result = await transition(db, edit, 'AWAITING_APPROVAL', { plan, planHash }, now);
+          await changed(
+            db,
+            input,
+            { userId: 'quorum' },
+            'v2.quorum_edit.plan_ready',
+            `Quorum proposed a plan for ${plan.items.length} downstream document(s)`,
+            now,
+          );
+          return result;
+        }),
+      closeQuorumEdit: (input) =>
+        activity(input, ['fromState'], async (db, _meta, edit) => {
+          const from = input.fromState;
+          if (!['PLANNING', 'AWAITING_APPROVAL', 'APPLYING'].includes(from))
+            throw conditionalFailure();
+          if (edit.closedFrom === from) return mapQuorumEdit(edit);
+          if (edit.state !== from) throw conditionalFailure('Quorum phase changed');
+          const timeout = from === 'AWAITING_APPROVAL';
+          const now = clock();
+          const result = await transition(
+            db,
+            edit,
+            timeout ? 'CANCELLED' : 'FAILED',
+            {
+              closedFrom: from,
+              failureReason: timeout
+                ? 'decision_timeout'
+                : from === 'PLANNING'
+                  ? 'plan_failed'
+                  : 'apply_failed',
+            },
+            now,
+          );
+          await changed(
+            db,
+            input,
+            { userId: 'quorum' },
+            timeout ? 'v2.quorum_edit.cancelled' : 'v2.quorum_edit.failed',
+            timeout ? 'Quorum review timed out' : 'Quorum edit failed',
+            now,
+          );
+          return result;
+        }),
+    },
+  };
+}

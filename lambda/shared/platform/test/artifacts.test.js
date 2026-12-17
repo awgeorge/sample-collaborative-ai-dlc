@@ -1,3 +1,4 @@
+import { artifactScope, humanArtifactScope, artifact } from './artifact-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
@@ -27,75 +28,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await pool?.end();
 });
-const scopeFor = async () => {
-  const scope = { projectId: randomUUID(), intentId: randomUUID() };
-  await platform.knowledge.createProject({
-    projectId: scope.projectId,
-    name: 'Artifact contracts',
-  });
-  await platform.knowledge.ensureIntent({ ...scope, title: 'Artifact identity' });
-  return scope;
-};
-const artifact = (id, stage, content = '# Original\n') => ({
-  id,
-  artifactType: 'plan',
-  title: id,
-  content,
-  provenance: { stageInstanceId: stage },
-});
-const humanScope = async () => {
-  const scope = await scopeFor();
-  const owner = await platform.identities.resolve({
-    issuer: 'https://edit.example.invalid',
-    subject: randomUUID(),
-  });
-  const viewer = await platform.identities.resolve({
-    issuer: 'https://edit.example.invalid',
-    subject: randomUUID(),
-  });
-  await platform.membership.change({
-    spaceId: scope.projectId,
-    userId: owner,
-    actorId: owner,
-    role: 'owner',
-    action: 'space-created',
-  });
-  await platform.membership.change({
-    spaceId: scope.projectId,
-    userId: viewer,
-    actorId: owner,
-    role: 'viewer',
-    action: 'member-added',
-  });
-  await platform.membership.setStageRoleOverride({
-    spaceId: scope.projectId,
-    actorId: owner,
-    override: false,
-  });
-  await platform.execution.createExecution({
-    executionId: scope.intentId,
-    ...scope,
-    status: 'WAITING',
-  });
-  const source = await platform.knowledge.createArtifact(scope, artifact('source', 'source-stage'));
-  const consumer = await platform.knowledge.createArtifact(
-    scope,
-    artifact('consumer', 'consumer-stage'),
-  );
-  await platform.knowledge.linkArtifacts(scope, {
-    sourceId: consumer.logicalKey,
-    targetId: source.logicalKey,
-    relation: 'CONSUMES',
-    provenance: { fixture: true },
-  });
-  return {
-    scope,
-    actor: { userId: owner, displayName: 'Editor' },
-    viewer: { userId: viewer },
-    source,
-    consumer,
-  };
-};
+const scopeFor = () => artifactScope(platform);
+const humanScope = () => humanArtifactScope(platform);
 
 it('bounds aggregate archive snapshots before any write and accepts a bounded retry', async () => {
   const scope = await scopeFor();

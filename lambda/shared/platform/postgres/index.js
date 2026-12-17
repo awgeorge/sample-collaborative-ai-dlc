@@ -59,13 +59,16 @@ export async function createPostgresPlatform({
       clock,
       ids,
     });
-  const { recordGateLearning, ...knowledge } = createPostgresKnowledgeRepository(pool, {
-    clock,
-    ids,
-    binding: pinned,
-    library,
-    roles,
-  });
+  const { recordGateLearning, quorumActivities, ...knowledge } = createPostgresKnowledgeRepository(
+    pool,
+    {
+      clock,
+      ids,
+      binding: pinned,
+      library,
+      roles,
+    },
+  );
   const platform = {
     provider,
     binding: pinned,
@@ -138,6 +141,7 @@ export async function createPostgresPlatform({
       resumeHumanTask,
       recordStageApproval,
       recordGateLearning,
+      ...quorumActivities,
     }),
     catalog: createPostgresCatalogRepository(pool),
     discussions: createPostgresDiscussionRepository(pool, {

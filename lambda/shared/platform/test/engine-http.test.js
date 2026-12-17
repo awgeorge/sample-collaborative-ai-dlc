@@ -1275,6 +1275,8 @@ it('keeps controller writes out of the worker store without blocking stage evide
     'v2.gate.override',
     'v2.stage.validated',
     'v2.learning.recorded',
+    'v2.quorum_edit.decided',
+    'v2.quorum_edit.succeeded',
     'v2.units.batch_approved',
     'v2.units.batch_revision_requested',
   ]) {
