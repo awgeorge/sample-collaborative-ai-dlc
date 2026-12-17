@@ -1,15 +1,20 @@
 import { overridableFindings } from '../../gate-preconditions.js';
 import { buildEventRow, buildReceiptRow, receiptKey } from '../../v2-process-keys.js';
-import { buildOverrideEvidence, stageApprovalDetail } from '../../validation-approval.js';
+import {
+  approvalLearning,
+  buildOverrideEvidence,
+  offeredValidationChoice,
+  stageApprovalDetail,
+} from '../../validation-approval.js';
 import { buildGateOptions } from '../../workflow-decisions.js';
 import { conditionalFailure } from '../contracts.js';
-import { offeredValidationChoice, readValidationEvidence } from './validation-evidence.js';
+import { readValidationEvidence } from './validation-evidence.js';
 
 // Called under the execution lock. The consumed task is the only source of
 // reviewer identity, approval choice, override reason and learning disposition.
 export async function recordStageApproval(db, input, gate, stage, { read, put, clock, ids }) {
   const { executionId, stageInstanceId, attempt, humanTaskId } = input;
-  const choice = offeredValidationChoice(gate, gate);
+  const choice = offeredValidationChoice(gate);
   if (!choice) throw conditionalFailure('No valid human decision');
   if (!['approve', 'override-and-approve'].includes(choice)) return { ok: false, reason: choice };
   if (!buildGateOptions({ findings: gate.findings }).includes(choice))
@@ -80,8 +85,7 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
     detail: stageApprovalDetail({
       stageInstanceId,
       producedHeads: evidence.heads,
-      gate,
-      learningsRitual: gate.learningsRitual === true,
+      learning: approvalLearning(gate),
       stageApprovalOverride: override?.stageApprovalOverride,
     }),
   });

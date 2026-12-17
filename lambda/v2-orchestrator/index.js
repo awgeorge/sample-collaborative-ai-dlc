@@ -128,10 +128,11 @@ import {
   releaseUnusedGateCallback,
   unparkGate,
 } from './gate-callback.js';
-import { gateLearnings } from '../shared/gate-answer.js';
 import {
   validationChoice,
+  approvalLearning,
   buildOverrideEvidence,
+  learningRitualEnabled,
   stageApprovalDetail,
 } from '../shared/validation-approval.js';
 import { intentSessionIdFor } from '../shared/runtime-session-ids.js';
@@ -1949,7 +1950,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           // stages for a question with no decision content. Only release mode
           // with `learnings: on` runs it, and only a gated stage — a stage with
           // no human gate has nowhere to ask, which matches upstream.
-          const learningsRitual = stage.policy?.learnings === 'on';
+          const learningsRitual = learningRitualEnabled(stage.policy);
           // The candidate lookup reads CONSISTENTLY and reports a failed read as
           // such. An unread list is not an empty one: the waiver below halts on
           // a candidate, so a swallowed read error would waive the gate that was
@@ -2493,6 +2494,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
               'v2.stage.validated',
               `Stage ${stage.stageId} approved by human validation`,
             );
+            const offeredLearning = approvalLearning(validation.gate, learningsRitual);
             // Change control, recording half: the approval FREEZES
             // the fingerprints of what this stage produced. A later stage that
             // consumes one of them compares against this row to decide whether its
@@ -2513,9 +2515,8 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
                   const boundedDetail = stageApprovalDetail({
                     stageInstanceId: stage.stageInstanceId,
                     producedHeads: outcome.result?.producedHeads,
-                    gate: validation.gate,
+                    learning: offeredLearning,
                     autoApprove,
-                    learningsRitual,
                     stageApprovalOverride,
                   });
                   await store.putReceipt({
@@ -2535,7 +2536,6 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
             // The learning itself is written by the container (no Neptune access
             // here). A failure is recorded there and NEVER fails the run — the
             // stage is already approved and the human's decision stands.
-            const offeredLearning = learningsRitual ? gateLearnings(validation.gate?.answer) : '';
             if (offeredLearning) {
               await runtimeStep(
                 ctx,

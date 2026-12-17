@@ -5,12 +5,12 @@ import {
   HUMAN_TASK_KINDS,
   isHumanTaskAnswerStatus,
 } from '../../v2-process-keys.js';
+import { offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { recordStageApproval } from './stage-approval-activity.js';
 import {
-  offeredValidationChoice,
   prepareValidation,
   readValidationEvidence,
   validationRequestHash,

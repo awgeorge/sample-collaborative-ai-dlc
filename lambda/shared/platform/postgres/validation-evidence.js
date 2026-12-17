@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto';
 import { artifactHeadHashes } from '../../artifact-identity.js';
-import { GATE_CHOICES, parseChoice } from '../../gate-answer.js';
 import {
   evaluateGatePreconditions,
   mergeFindings,
   GATE_EVIDENCE_EVENTS,
 } from '../../gate-preconditions.js';
 import { SENSOR_APPLICABILITY, SENSOR_RESULTS, severityGate } from '../../v2-sensor-contract.js';
-import { validationChoice } from '../../validation-approval.js';
+import { learningRitualEnabled } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { buildGateOptions } from '../../workflow-decisions.js';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
@@ -134,6 +133,9 @@ export async function prepareValidation(db, input, stage) {
     (validation.validationRound ?? 0) < 0
   )
     throw conditionalFailure('Expected the successful dispatch and its pinned validation policy');
+  const learningsRitual = learningRitualEnabled(validation.policy);
+  if (input.learningsRitual !== undefined && input.learningsRitual !== learningsRitual)
+    throw conditionalFailure('Learning ritual differs from pinned policy');
   const evidence = await readValidationEvidence(db, input, stage);
   if (evidence.receipts.some((row) => ['stage-approval', 'sensor-override'].includes(row.kind)))
     throw conditionalFailure('Attempt already has approval evidence');
@@ -153,25 +155,9 @@ export async function prepareValidation(db, input, stage) {
   const findings = mergeFindings(input.findings ?? [], evaluation.findings);
   return {
     findings,
+    ...(learningsRitual ? { learningsRitual: true } : {}),
     options: buildGateOptions({ findings, loopBackOffered: Boolean(input.loopBackTarget) }),
     validationOwnerHash: stageOwnerHash(stage),
     validationEvidenceHash: evidence.hash,
   };
-}
-
-// New policy-evaluated gates require a recognized human decision. Keep the
-// legacy unparsed-answer fallback confined to existing workflow histories.
-export function offeredValidationChoice(gate, { status, answer, answeredBy }) {
-  if (typeof answeredBy !== 'string' || !answeredBy.trim()) return null;
-  const choice =
-    parseChoice(answer, GATE_CHOICES) ??
-    (answer == null && status === 'approved' ? 'approve' : null);
-  if (
-    !choice ||
-    !gate.options.includes(choice) ||
-    (choice === 'override-and-approve' && typeof answer?.reason !== 'string') ||
-    (status === 'rejected' && choice !== 'request-changes')
-  )
-    return null;
-  return validationChoice({ status, answer }, gate.options) === choice ? choice : null;
 }

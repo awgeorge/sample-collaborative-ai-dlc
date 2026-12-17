@@ -219,10 +219,9 @@ it('carries a signed sensor result through human override, delivery, receipt and
   await controller.openEngineGate({
     ...input,
     kind: 'validation',
-    learningsRitual: true,
     validation: {
       stageCallbackId,
-      policy: {},
+      policy: { learnings: 'on' },
       outputArtifacts: [],
       sensors: [{ sensorId: 'lint', severity: 'blocking', fireOn: 'gate' }],
     },

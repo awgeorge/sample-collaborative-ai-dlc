@@ -858,6 +858,8 @@ and `sensors`. It can also supply the validation round, reviewer verdict,
 ensemble evidence and changed inputs captured by the runner. The controller
 derives the options from the shared preconditions, the stage findings and
 the stored evidence. It refuses a caller-supplied option list for these gates.
+The pinned policy enables the learning ritual only when `learnings` is `on`.
+The controller rejects a contradictory gate flag.
 
 An absent check, a different dispatch or a held write sensor prevents this
 gate from opening. An ordinary blocking gate verdict requires a reasoned

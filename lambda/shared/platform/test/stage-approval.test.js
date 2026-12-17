@@ -82,10 +82,9 @@ async function fixture() {
     platform.controllerActivities.openEngineGate({
       ...input,
       kind: 'validation',
-      learningsRitual: true,
       validation: {
         stageCallbackId,
-        policy: {},
+        policy: { learnings: 'on' },
         outputArtifacts: [],
         sensors: [check],
         ...evidence,
@@ -291,7 +290,7 @@ it('freezes only reviewed stage inputs once, then records the learning from that
 it('writes one sensor receipt, approval and audit for a mixed override', async () => {
   const f = await fixture();
   await f.sensor();
-  await f.open({ policy: { planApproval: 'required' } });
+  await f.open({ policy: { planApproval: 'required', learnings: 'on' } });
   const reason = 'Approved after inspection';
   await f.answer({ decision: 'override-and-approve', reason: '  ' + reason + '  ' });
   await f.resume();
@@ -331,6 +330,24 @@ it('writes one sensor receipt, approval and audit for a mixed override', async (
       findingCodes: ['plan_approval_missing', 'sensor_gate_blocking'],
       receiptKinds: ['stage-approval', 'sensor-override'],
     },
+  });
+});
+
+it('cannot enable the learning ritual through gate fields or an answer when the pinned policy disables it', async () => {
+  const f = await fixture();
+  await f.sensor({ result: 'PASS' });
+  const policy = { learnings: 'off' };
+  await expect(f.open({ policy }, { learningsRitual: true })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await f.open({ policy });
+  await f.answer({ decision: 'approve', learnings: 'Not requested' });
+  await f.resume();
+  expect(await approve(f)).toEqual({ ok: true, choice: 'approve' });
+  const [receipt] = await platform.execution.listReceipts(f.input.executionId);
+  expect(receipt.detail).not.toHaveProperty('learnings');
+  await expect(platform.controllerActivities.recordGateLearning(f.input)).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
   });
 });
 

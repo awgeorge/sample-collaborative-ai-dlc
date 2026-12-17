@@ -1,4 +1,4 @@
-import { gateLearnings, gateOverrideReason, parseChoice } from './gate-answer.js';
+import { GATE_CHOICES, gateLearnings, gateOverrideReason, parseChoice } from './gate-answer.js';
 import { AUTONOMOUS_GATE_INPUT } from './construction-autonomy.js';
 
 const MAX_STAGE_APPROVAL_DETAIL_BYTES = 300 * 1024;
@@ -18,6 +18,30 @@ export function validationChoice(gate, gateOptions) {
     (gate?.status !== 'rejected' && gateOptions.includes('approve') ? 'approve' : 'request-changes')
   );
 }
+
+// New policy-evaluated gates require a recognized human decision. Keep the
+// legacy unparsed-answer fallback confined to existing workflow histories.
+export function offeredValidationChoice(gate, { status, answer, answeredBy } = gate) {
+  if (typeof answeredBy !== 'string' || !answeredBy.trim()) return null;
+  const choice =
+    parseChoice(answer, GATE_CHOICES) ??
+    (answer == null && status === 'approved' ? 'approve' : null);
+  if (
+    !choice ||
+    !gate.options.includes(choice) ||
+    (choice === 'override-and-approve' && typeof answer?.reason !== 'string') ||
+    (status === 'rejected' && choice !== 'request-changes')
+  )
+    return null;
+  return validationChoice({ status, answer }, gate.options) === choice ? choice : null;
+}
+
+export const learningRitualEnabled = (policy) => policy?.learnings === 'on';
+
+// null means the ritual was disabled. An empty string records that the
+// reviewer had nothing to add. Only a nonempty lesson triggers a write.
+export const approvalLearning = (gate, enabled = gate?.learningsRitual) =>
+  enabled ? gateLearnings(gate?.answer) : null;
 
 export function buildOverrideEvidence(gate, stageId, overridable) {
   const codes = overridable.map((item) => item.code);
@@ -95,9 +119,8 @@ export function buildOverrideEvidence(gate, stageId, overridable) {
 export function stageApprovalDetail({
   stageInstanceId,
   producedHeads,
-  gate,
+  learning = null,
   autoApprove = false,
-  learningsRitual = false,
   stageApprovalOverride,
 }) {
   // `producedHeads` is an INTENT-WIDE observation (the container
@@ -136,11 +159,7 @@ export function stageApprovalDetail({
     ...(observedHeads.length > stageHeads.length
       ? { observedInputsOutOfScope: observedHeads.length - stageHeads.length }
       : {}),
-    ...(learningsRitual
-      ? {
-          learnings: gateLearnings(gate?.answer) ? 'offered' : 'none',
-        }
-      : {}),
+    ...(learning !== null ? { learnings: learning ? 'offered' : 'none' } : {}),
   };
   let boundedDetail = detail;
   if (Buffer.byteLength(JSON.stringify(detail), 'utf8') > MAX_STAGE_APPROVAL_DETAIL_BYTES) {
