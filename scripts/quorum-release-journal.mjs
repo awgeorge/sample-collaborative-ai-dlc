@@ -188,7 +188,20 @@ async function readJournal(response, scope) {
     state,
     version: response.versionId,
     sha256: createHash('sha256').update(bytes).digest('hex'),
+    parent: response.metadata?.quorumparent,
+    recordedHash: response.metadata?.quorumsha256,
   };
+}
+
+function verifySnapshot(snapshot, item) {
+  if (
+    snapshot.version !== item.version ||
+    snapshot.parent !== item.parent ||
+    snapshot.recordedHash !== item.sha256
+  )
+    throw new Error('Unapproved Quorum journal version or metadata');
+  if (item.sha256 && snapshot.sha256 !== item.sha256)
+    throw new Error('Quorum journal content changed');
 }
 
 // A prefix listing can contain siblings. Only the exact bound journal
@@ -275,15 +288,14 @@ async function openJournal(binding, credential, httpClient, anchor) {
   let head = live.version;
   const listVersions = () => listJournalVersions(container, head);
   const versions = await listVersions();
-  let root = verifyChain(scope, versions, live, anchor);
+  let root = verifyChain(scope, versions, anchor);
+  if (response) verifySnapshot(live, versions[0]);
   async function readVersion(version) {
-    const snapshot =
-      version === live.version
-        ? live
-        : await readJournal(await downloadJournal(blob.withVersion(version)), scope);
+    if (version === live.version) return live;
     const item = versions.find((entry) => entry.version === version);
-    if (!item || snapshot.version !== version || (item.sha256 && item.sha256 !== snapshot.sha256))
-      throw new Error('Unapproved Quorum journal version or content');
+    if (!item) throw new Error('Unapproved Quorum journal version');
+    const snapshot = await readJournal(await downloadJournal(blob.withVersion(version)), scope);
+    verifySnapshot(snapshot, item);
     return snapshot;
   }
   async function save(next) {

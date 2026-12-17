@@ -10,14 +10,14 @@ export function advanceChain(parent, version, sha256) {
   return digest([parent, version, sha256 ?? null]);
 }
 
-export function verifyChain(scope, versions, live, anchor) {
+export function verifyChain(scope, versions, anchor) {
   let root = digest(['quorum-journal-v1', scope]);
   let linked = false;
   let anchored = !anchor;
   for (const { version, parent, sha256, deleted } of versions.toReversed()) {
     if (deleted) throw new Error('Deleted Quorum journal history');
     if (linked || parent !== undefined || sha256 !== undefined) {
-      if (parent !== root || !/^[a-f0-9]{64}$/.test(sha256))
+      if (parent !== root || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256))
         throw new Error('Broken Quorum journal chain');
       linked = true;
     }
@@ -27,8 +27,6 @@ export function verifyChain(scope, versions, live, anchor) {
     if (linked && anchor?.version === version && anchor.chain_sha256 === root) anchored = true;
   }
   if (!anchored) throw new Error('Missing or conflicting protected Quorum journal anchor');
-  if (linked && live.sha256 !== versions[0].sha256)
-    throw new Error('Quorum journal content changed');
   return root;
 }
 

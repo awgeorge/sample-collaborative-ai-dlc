@@ -135,6 +135,11 @@ function releaseStorage() {
           {
             etag,
             'x-ms-version-id': version ?? this.versionId,
+            ...Object.fromEntries(
+              Object.entries(this.metadata.get(version ?? this.versionId) ?? {}).map(
+                ([key, value]) => ['x-ms-meta-' + key, value],
+              ),
+            ),
             'content-length': String(bytes.length),
           },
           { readableStreamBody: Readable.from(bytes) },
@@ -749,6 +754,27 @@ test('the runner withholds a receipt if committed metadata is missing from the f
   await assert.rejects(publishQuorumRelease(apps), /history changed/);
   assert.deepEqual(sent, targets);
   await assert.rejects(publishQuorumRelease(apps), /Broken Quorum journal chain/);
+  assert.deepEqual(sent, targets);
+});
+
+test('stripped metadata in either the inventory or download cannot downgrade a linked journal', async (t) => {
+  const { journal, apps, sent } = await candidate(t);
+  await publishQuorumRelease(apps);
+  const send = journal.sendRequest.bind(journal);
+  for (const stripListing of [true, false]) {
+    journal.sendRequest = async (request) => {
+      const result = await send(request);
+      if (stripListing && result.bodyAsText)
+        result.bodyAsText = result.bodyAsText.replaceAll(/<Metadata>.*?<\/Metadata>/g, '');
+      if (!stripListing) delete result.headers.toJson()['x-ms-meta-quorumparent'];
+      return result;
+    };
+    await assert.rejects(
+      publishQuorumRelease(apps),
+      /Unapproved Quorum journal version or metadata/,
+    );
+  }
+  assert.equal(journal.writes.length, 7);
   assert.deepEqual(sent, targets);
 });
 

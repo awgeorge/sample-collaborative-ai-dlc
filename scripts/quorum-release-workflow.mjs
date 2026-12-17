@@ -74,7 +74,7 @@ export async function publishFromActions(
     }
     if (stage === 'reconcile') {
       core.setFailed(
-        'Quorum journal reconciliation halted. Check both approved Blob versions and hashes, operation IDs, stopped routes and drain evidence.',
+        'Quorum journal reconciliation halted. Check the approved Blob versions, history digest, operation IDs, stopped routes and drain evidence.',
       );
       return;
     }
