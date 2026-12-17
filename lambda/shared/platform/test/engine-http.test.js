@@ -110,7 +110,7 @@ const graphFixture = async () => {
   const scope = { projectId: randomUUID(), intentId: randomUUID() };
   const ownership = {
     orchestratorRunId: 'run-a',
-    stageCallbackId: 'cb-a',
+    stageCallbackId: 'graph-stage-callback-a',
     stageInstanceId: stageInstanceId('workflow@1', 'code', 'api', 0),
   };
   await platform.knowledge.createProject({
@@ -137,7 +137,7 @@ const graphFixture = async () => {
     ownership,
     stageInstanceId: ownership.stageInstanceId,
     stageId: 'code',
-    stageCallbackId: 'cb-a',
+    stageCallbackId: ownership.stageCallbackId,
     sectionIndex: 0,
     unitSlug: 'api',
     state: 'RUNNING',
@@ -152,7 +152,7 @@ const graphFixture = async () => {
       unitSlug: 'api',
       sectionIndex: 0,
       orchestratorRunId: 'run-a',
-      stageCallbackId: 'cb-a',
+      stageCallbackId: ownership.stageCallbackId,
     },
     grantId,
   );
