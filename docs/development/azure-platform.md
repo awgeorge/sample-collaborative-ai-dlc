@@ -827,6 +827,12 @@ or mark the execution complete. The AWS store retains its existing grant
 contract. No running Azure workers need a transition because hosted dispatch
 remains disabled.
 
+The worker may claim an unassigned stage or repeat its own signed callback.
+To replace a callback on a parked stage, the controller must first claim the
+new callback through the trusted repository with the captured previous
+`ifStageCallbackId`. The stage save preserves the signed callback and
+the stored attempt number. A worker cannot reset the attempt after rewind.
+
 An owned worker progress update can repeat the current status and pending
 task. It cannot replace the execution's wait. Competing linear parks commit
 only one gate. A worker with a signed unit must include that unit on its

@@ -34,10 +34,10 @@ const matchesAttempt = (stage, gate) =>
     sectionIndex: stage.sectionIndex,
   });
 
+const ownsQuestion = (stage, gate) =>
+  stage?.stageCallbackId === gate.stageCallbackId && stage.pendingHumanTaskId === gate.humanTaskId;
+
 export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, active, saveMeta }) {
-  const ownsQuestion = (stage, gate) =>
-    stage?.stageCallbackId === gate.stageCallbackId &&
-    stage.pendingHumanTaskId === gate.humanTaskId;
   const lockController = async (db, input) => {
     for (const name of required) requireIdentifier(input[name], name);
     const meta = await lock(db, input.executionId);

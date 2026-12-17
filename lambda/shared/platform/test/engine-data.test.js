@@ -30,7 +30,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await pool?.end();
 });
-const fixture = async () => {
+const fixture = async ({ claimed = true } = {}) => {
   const executionId = randomUUID();
   const instanceId = stageInstanceId('workflow@1', 'stage');
   const scope = {
@@ -57,15 +57,17 @@ const fixture = async () => {
     orchestratorRunId: 'run-1',
     customMcpServers: { private: { env: { TOKEN: 'test-only-secret' } } },
   });
-  await platform.execution.claimStageAttempt({ executionId, ownership, stageId: 'stage' });
-  await platform.execution.putStage({
-    executionId,
-    ownership,
-    stageInstanceId: instanceId,
-    stageId: 'stage',
-    stageCallbackId: 'callback-1',
-    state: 'RUNNING',
-  });
+  if (claimed) {
+    await platform.execution.claimStageAttempt({ executionId, ownership, stageId: 'stage' });
+    await platform.execution.putStage({
+      executionId,
+      ownership,
+      stageInstanceId: instanceId,
+      stageId: 'stage',
+      stageCallbackId: 'callback-1',
+      state: 'RUNNING',
+    });
+  }
   const grant = await issueGatewayGrant(scope, {
     keyId,
     sign: async (bytes) => sign('sha256', bytes, keys.privateKey),
@@ -144,4 +146,88 @@ it('fences a late output atomically when cancellation lands after gateway author
     }),
   ).toMatchObject({ error: { name: 'ConditionalCheckFailedException' } });
   expect(await platform.execution.getOutputs(f.executionId)).toEqual([]);
+});
+
+it('allows an initial signed claim and keeps the callback on an owned stage save', async () => {
+  const f = await fixture({ claimed: false });
+  const gateway = f.gateway();
+  const input = { executionId: f.executionId, ownership: f.ownership, stageId: 'stage' };
+  const claim = () => gateway({ op: 'store.claimStageAttempt', grant: f.grant, args: [input] });
+  expect(await claim()).toMatchObject({ ok: true });
+  expect(
+    await gateway({
+      op: 'store.putStage',
+      grant: f.grant,
+      args: [{ ...input, stageInstanceId: f.instanceId, state: 'RUNNING' }],
+    }),
+  ).toMatchObject({ ok: true, result: { stageCallbackId: f.ownership.stageCallbackId } });
+  expect(await claim()).toMatchObject({ ok: true });
+});
+
+it('keeps the controller attempt when a worker saves a stage after rewind', async () => {
+  const f = await fixture({ claimed: false });
+  const input = { executionId: f.executionId, stageInstanceId: f.instanceId, stageId: 'stage' };
+  await platform.execution.putStage({ ...input, attempt: 2, state: 'PENDING' });
+  await platform.execution.claimStageAttempt({
+    executionId: f.executionId,
+    ownership: f.ownership,
+  });
+  const gateway = f.gateway();
+  const save = (fields) =>
+    gateway({
+      op: 'store.putStage',
+      grant: f.grant,
+      args: [{ ...input, state: 'RUNNING', ownership: f.ownership, ...fields }],
+    });
+  expect(await save({ attempt: 0 })).toMatchObject({ error: { code: 'CONDITION_FAILED' } });
+  expect(await save({})).toMatchObject({ ok: true, result: { attempt: 2 } });
+});
+
+it('does not let a delayed worker reclaim the callback after a new claim wins the race', async () => {
+  const f = await fixture();
+  const claim = (gateway) =>
+    gateway({
+      op: 'store.claimStageAttempt',
+      grant: f.grant,
+      args: [{ executionId: f.executionId, ownership: f.ownership, stageId: 'stage' }],
+    });
+  expect(await claim(f.gateway())).toMatchObject({ ok: true });
+  const gate = await platform.execution.createHumanTask({
+    executionId: f.executionId,
+    ownership: f.ownership,
+    stageInstanceId: f.instanceId,
+    kind: 'question',
+  });
+  const replacement = { ...f.ownership, stageCallbackId: 'callback-2' };
+  const gateway = f.gateway({
+    ...platform.execution,
+    claimStageAttempt: async (input) => {
+      await platform.execution.claimStageAttempt({
+        executionId: f.executionId,
+        ownership: replacement,
+        ifStageCallbackId: f.ownership.stageCallbackId,
+      });
+      return platform.execution.claimStageAttempt(input);
+    },
+  });
+  expect(await claim(gateway)).toMatchObject({ error: { code: 'CONDITION_FAILED' } });
+  await expect(
+    platform.execution.claimStageAttempt({
+      executionId: f.executionId,
+      ownership: { ...replacement, stageCallbackId: 'callback-3' },
+      ifStageCallbackId: f.ownership.stageCallbackId,
+    }),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await platform.execution.getStage(f.executionId, f.instanceId)).toMatchObject({
+    stageCallbackId: replacement.stageCallbackId,
+    pendingHumanTaskId: gate.humanTaskId,
+  });
+  expect(
+    await platform.execution.answerHumanTask({
+      executionId: f.executionId,
+      humanTaskId: gate.humanTaskId,
+      status: 'answered',
+      answer: 'late',
+    }),
+  ).toBeNull();
 });

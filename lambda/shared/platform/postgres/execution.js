@@ -76,6 +76,18 @@ export function createPostgresExecutionRepository(
     ]);
     return clean(item);
   };
+  const ownedStage = async (db, meta, ownership) => {
+    for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
+      requireIdentifier(ownership[name], name);
+    const stage = await read(meta.executionId, `STAGE#${ownership.stageInstanceId}`, db);
+    if (
+      !active(meta) ||
+      meta.orchestratorRunId !== ownership.orchestratorRunId ||
+      stage?.stageCallbackId !== ownership.stageCallbackId
+    )
+      throw conditionalFailure();
+    return stage;
+  };
   const lock = async (db, executionId, ownership) => {
     const row = value(
       (
@@ -86,17 +98,7 @@ export function createPostgresExecutionRepository(
     );
     if (!row) throw conditionalFailure('Execution does not exist');
     assertExecutionPlatform(row, binding);
-    if (ownership) {
-      for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
-        requireIdentifier(ownership[name], name);
-      const stage = await read(executionId, `STAGE#${ownership.stageInstanceId}`, db);
-      if (
-        !active(row) ||
-        row.orchestratorRunId !== ownership.orchestratorRunId ||
-        stage?.stageCallbackId !== ownership.stageCallbackId
-      )
-        throw conditionalFailure();
-    }
+    if (ownership) await ownedStage(db, row, ownership);
     return row;
   };
   const indexedMeta = (meta) => {
@@ -299,7 +301,13 @@ export function createPostgresExecutionRepository(
         return saveMeta(db, indexedMeta({ ...before, ...fields }));
       });
     },
-    async claimStageAttempt({ executionId, ownership, stageId = null, phase = null }) {
+    async claimStageAttempt({
+      executionId,
+      ownership,
+      stageId = null,
+      phase = null,
+      ifStageCallbackId,
+    }) {
       for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
         requireIdentifier(ownership?.[name], name);
       return transaction(pool, async (db) => {
@@ -307,7 +315,12 @@ export function createPostgresExecutionRepository(
         if (!active(meta) || meta.orchestratorRunId !== ownership.orchestratorRunId)
           throw conditionalFailure();
         const before = await read(executionId, `STAGE#${ownership.stageInstanceId}`, db);
-        if (before?.state === 'RUNNING' && before.stageCallbackId !== ownership.stageCallbackId)
+        if (
+          before?.stageCallbackId !== ownership.stageCallbackId &&
+          (before?.state === 'RUNNING' ||
+            (ifStageCallbackId !== undefined &&
+              (before?.stageCallbackId ?? null) !== ifStageCallbackId))
+        )
           throw conditionalFailure();
         await put(db, {
           ...before,
@@ -328,11 +341,17 @@ export function createPostgresExecutionRepository(
         throw conditionalFailure('Stage scope mismatch');
       const item = buildStageRow({ ...input, now: clock() });
       return transaction(pool, async (db) => {
-        await lock(db, input.executionId, ownership);
-        return put(db, {
-          ...item,
-          ...(ownership ? { orchestratorRunId: ownership.orchestratorRunId } : {}),
-        });
+        const meta = await lock(db, input.executionId);
+        if (ownership) {
+          const before = await ownedStage(db, meta, ownership);
+          const attempt = before.attempt ?? 0;
+          if (input.attempt !== undefined && input.attempt !== attempt)
+            throw conditionalFailure('Stage attempt changed');
+          item.attempt = attempt;
+          item.orchestratorRunId = ownership.orchestratorRunId;
+          item.stageCallbackId = ownership.stageCallbackId;
+        }
+        return put(db, item);
       });
     },
     async updateStageState(input) {

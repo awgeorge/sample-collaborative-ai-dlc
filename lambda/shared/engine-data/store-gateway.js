@@ -302,6 +302,9 @@ export const createStoreGateway = ({
       )
         deny('op_not_allowed');
       if (!grant.orchestratorRunId || !grant.stageCallbackId) deny('ownership_required');
+      // A worker can establish or repeat its signed claim. Replacing a
+      // callback is a controller operation, even while the stage is parked.
+      if (method === 'claimStageAttempt') input.ifStageCallbackId = null;
       return {
         orchestratorRunId: grant.orchestratorRunId,
         stageCallbackId: grant.stageCallbackId,
