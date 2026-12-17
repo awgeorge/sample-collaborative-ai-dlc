@@ -256,7 +256,9 @@ export function createApplicationHttp({
     }
     const workflowAction =
       method === 'POST' &&
-      /^(?:artifacts\/([^/]+)\/quorum-edit|quorum-edits\/([^/]+)\/decision)$/.exec(part);
+      /^(?:artifacts\/(?<artifactId>[^/]+)\/quorum-edit|quorum-edits\/(?<editId>[^/]+)\/decision|gates\/(?<humanTaskId>[^/]+)\/answer)$/.exec(
+        part,
+      );
     if (workflowAction) {
       if (!workflowActions) return unavailable();
       await readIntent(projectId, intentId, user);
@@ -264,7 +266,11 @@ export function createApplicationHttp({
         request,
         user,
         { projectId, intentId },
-        workflowAction.slice(1).map((value) => value && segment(value)),
+        Object.fromEntries(
+          Object.entries(workflowAction.groups)
+            .filter(([, value]) => value)
+            .map(([key, value]) => [key, segment(value)]),
+        ),
       );
     }
     const artifactRoute = /^artifacts\/([^/]+)\/versions(?:\/([^/]+))?$/.exec(part);

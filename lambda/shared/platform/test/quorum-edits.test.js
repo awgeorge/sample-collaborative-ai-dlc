@@ -1,3 +1,4 @@
+import { generateStagePolicies } from '../../stage-responsibilities.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createPostgresArtifactRepository } from '../postgres/artifacts.js';
@@ -380,4 +381,68 @@ it('rechecks the deciding member before committing a delayed application', async
   await expect(apply(f, [candidate(f.source)])).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
   expect((await readDocument(f, f.source)).revision).toBe(1);
   await f.close('APPLYING');
+});
+
+it('checks pinned decision permissions for every approved downstream document', async () => {
+  const f = await pending();
+  await f.review();
+  const spaceId = f.scope.projectId;
+  const executionId = f.scope.intentId;
+  await platform.membership.setStageRoleOverride({
+    spaceId,
+    actorId: f.actor.userId,
+    override: true,
+  });
+  await platform.membership.change({
+    spaceId,
+    userId: f.viewer.userId,
+    actorId: f.actor.userId,
+    role: 'member',
+    action: 'role-changed',
+    before: await platform.membership.get(spaceId, f.viewer.userId),
+  });
+  const placements = ['source', 'consumer'].map((stageId) => ({
+    stageId,
+    permissions: {
+      decisionMakerRoles: [stageId === 'source' ? 'developer' : 'product-owner'],
+      contributorRoles: [],
+    },
+  }));
+  for (const { stageId } of placements)
+    await platform.execution.putStage({
+      executionId,
+      stageId,
+      stageInstanceId: stageId + '-stage',
+      state: 'SUCCEEDED',
+    });
+  const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
+  const roles = {
+    members: async (id, { db, lock }) => {
+      expect(id).toBe(spaceId);
+      expect(db).toBeTruthy();
+      expect(lock).toBe(true);
+      return [
+        { userId: f.actor.userId, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
+        { userId: f.viewer.userId, membershipRole: 'member', effectiveRoles: ['developer'] },
+      ];
+    },
+  };
+  const repo = createPostgresArtifactRepository(pool, {
+    binding: platform.binding,
+    library: { loadLibrary: async () => ({ workflow }) },
+    roles,
+  });
+  const decide = (approvedArtifactIds) =>
+    repo.decideQuorumEdit(f.scope, {
+      actor: f.viewer,
+      editId: f.edit.editId,
+      decision: 'approve',
+      approvedArtifactIds,
+    });
+  await expect(decide([f.consumer.logicalKey])).rejects.toMatchObject({
+    code: 'STAGE_PERMISSION_DENIED',
+  });
+  expect((await f.read()).state).toBe('AWAITING_APPROVAL');
+  expect(await signals(f)).toHaveLength(0);
+  expect(await decide([])).toMatchObject({ state: 'APPLYING', approvedArtifactIds: [] });
 });

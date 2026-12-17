@@ -1,5 +1,6 @@
 import {
   buildHumanTaskRow,
+  buildSteeringRow,
   executionTypeStateIndex,
   humanTaskMatchesOwner,
   HUMAN_TASK_KINDS,
@@ -8,6 +9,7 @@ import {
 import { offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
+import { forbidden, lockReviewer, requireStageDecision } from './stage-decisions.js';
 import { checkEditWindow } from './quorum-state.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
@@ -53,7 +55,18 @@ const matchesAttempt = (stage, gate) =>
 const ownsQuestion = (stage, gate) =>
   stage?.stageCallbackId === gate.stageCallbackId && stage.pendingHumanTaskId === gate.humanTaskId;
 
-export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, active, saveMeta }) {
+export function createHumanTaskRepository({
+  library,
+  roles,
+  pool,
+  clock,
+  ids,
+  read,
+  put,
+  lock,
+  active,
+  saveMeta,
+}) {
   const lockController = async (db, input) => {
     for (const name of required) requireIdentifier(input[name], name);
     const meta = await lock(db, input.executionId);
@@ -194,7 +207,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         return insertGate(db, meta, item, park);
       });
     },
-    async answerHumanTask(input) {
+    async answerHumanTask(input, review) {
       requireFields(input, [
         'executionId',
         'humanTaskId',
@@ -210,10 +223,37 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       if (!isHumanTaskAnswerStatus(input.status))
         throw new PlatformError('INVALID_ANSWER_STATUS', 'Unsupported human-task answer status');
       return transaction(pool, async (db) => {
+        const reviewer = review ? await lockReviewer(db, review.projectId, input.answeredBy) : null;
         const meta = await lock(db, input.executionId);
         const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
         if (!gate || gate.status !== 'pending') return null;
         await checkEditWindow(db, meta);
+        if (reviewer) {
+          if (meta.projectId !== review.projectId || meta.intentId !== input.executionId)
+            throw forbidden();
+          if (!gate.validationEvidenceHash && !gate.batchEvidenceHash)
+            throw new PlatformError(
+              'UNSUPPORTED_GATE',
+              'This gate requires another answer handler',
+              501,
+            );
+          const choice = offeredValidationChoice(gate, input);
+          if (!choice)
+            throw new PlatformError(
+              'INVALID_GATE_ANSWER',
+              'Expected a decision offered by this gate and a reason for any override',
+            );
+          const override = choice === 'override-and-approve';
+          if (override && reviewer.member.membershipRole !== 'owner') throw forbidden();
+          if (!override || review.steering)
+            await requireStageDecision(
+              db,
+              { library, roles },
+              { ...reviewer, meta },
+              [gate.stageInstanceId],
+              gate.batchEvidenceHash ? gate : null,
+            );
+        }
         // Preconditions can narrow the saved owner, never redirect its signal.
         const { orchestratorRunId: runId, stageCallbackId: callback } = gate;
         if (
@@ -286,6 +326,25 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
               },
             ],
           );
+        if (review) {
+          const steering = review.steering
+            ? await put(
+                db,
+                buildSteeringRow({
+                  executionId: input.executionId,
+                  steerId: ids(),
+                  kind: 'gate-steer',
+                  message: review.steering,
+                  targetGateId: gate.humanTaskId,
+                  createdBy: input.answeredBy,
+                  createdByName: input.answeredByName,
+                  now: updated.answeredAt,
+                }),
+                true,
+              )
+            : null;
+          return { gate: saved, steering };
+        }
         return saved;
       });
     },

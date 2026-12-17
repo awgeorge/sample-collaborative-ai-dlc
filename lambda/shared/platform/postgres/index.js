@@ -55,6 +55,8 @@ export async function createPostgresPlatform({
   // gateway is composed from the remaining repositories and its allowlists.
   const { openEngineGate, resumeHumanTask, recordStageApproval, ...execution } =
     createPostgresExecutionRepository(pool, {
+      library,
+      roles,
       binding: pinned,
       clock,
       ids,

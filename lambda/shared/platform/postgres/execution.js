@@ -37,7 +37,7 @@ const clean = (input) => JSON.parse(JSON.stringify(input));
 
 export function createPostgresExecutionRepository(
   pool,
-  { binding, clock = () => new Date().toISOString(), ids = randomUUID },
+  { binding, library, roles, clock = () => new Date().toISOString(), ids = randomUUID },
 ) {
   const getExecution = async (executionId, _options, db = pool) =>
     value(
@@ -694,6 +694,8 @@ export function createPostgresExecutionRepository(
   return Object.freeze({
     ...repo,
     ...createHumanTaskRepository({
+      library,
+      roles,
       pool,
       clock,
       ids,

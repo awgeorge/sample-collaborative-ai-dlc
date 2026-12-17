@@ -1,4 +1,6 @@
-import { requireFields } from './contracts.js';
+import { mapHumanTask } from '../intent-detail-dto.js';
+import { mapSteering } from '../intent-dto.js';
+import { conditionalFailure, PlatformError, requireFields } from './contracts.js';
 import { readHttpJson } from './http.js';
 import { deliverWorkflowSignals } from './workflow-signals.js';
 
@@ -6,10 +8,42 @@ import { deliverWorkflowSignals } from './workflow-signals.js';
 // listener would leave a PLANNING record blocking every other edit and resume.
 export function createWorkflowHttp({ platform, workflow, log }) {
   if (typeof workflow?.signal !== 'function') return null;
-  return async (request, actor, scope, [artifactId, editId]) => {
-    const input = await readHttpJson(request);
+  return async (request, actor, scope, { artifactId, editId, humanTaskId }) => {
+    const input = await readHttpJson(request, humanTaskId ? 96 * 1024 : undefined);
     let result;
-    if (artifactId) {
+    if (humanTaskId) {
+      requireFields(input, ['answer', 'status', 'steering', 'attachmentIds']);
+      if (
+        input.attachmentIds != null &&
+        (!Array.isArray(input.attachmentIds) || input.attachmentIds.length)
+      )
+        throw new PlatformError(
+          'GATE_ATTACHMENTS_UNAVAILABLE',
+          'Gate attachments are not supported',
+          409,
+        );
+      if (input.steering != null && typeof input.steering !== 'string')
+        throw new PlatformError('INVALID_STEERING', 'Expected a steering message');
+      const answered = await platform.execution.answerHumanTask(
+        {
+          executionId: scope.intentId,
+          humanTaskId,
+          status: input.status ?? 'answered',
+          answer: input.answer,
+          answeredBy: actor.userId,
+          answeredByName: actor.displayName,
+        },
+        { projectId: scope.projectId, steering: input.steering?.trim() },
+      );
+      if (!answered) throw conditionalFailure('Gate or reviewed evidence changed');
+      result = {
+        status: 200,
+        body: {
+          ...mapHumanTask(answered.gate),
+          steering: answered.steering ? mapSteering(answered.steering) : null,
+        },
+      };
+    } else if (artifactId) {
       requireFields(input, ['changeDescription']);
       const body = await platform.knowledge.requestQuorumEdit(scope, {
         ...input,

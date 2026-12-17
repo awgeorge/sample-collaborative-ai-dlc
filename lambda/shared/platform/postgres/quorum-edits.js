@@ -145,7 +145,7 @@ export function createQuorumEdits({
         await checkEditWindow(db, meta, { editing: true });
         if (meta.intentId !== scope.intentId) throw conditionalFailure();
         const { head, reference, hash } = await snapshot(db, scope, artifactId);
-        await authorizeHeads(db, scope, editor, [head]);
+        await authorizeHeads(db, editor, [head]);
         const now = clock();
         const edit = {
           ...buildQuorumEditRow({
@@ -203,13 +203,12 @@ export function createQuorumEdits({
           const { targets } = await reviewed(db, scope, editor.meta, edit);
           await authorizeHeads(
             db,
-            scope,
             editor,
             [edit.artifactId, ...approved].map((id) => targets.get(id)),
           );
         } else {
           const head = currentHead(await readArtifactEntries(db, scope), scope, edit.artifactId);
-          await authorizeHeads(db, scope, editor, [head]);
+          await authorizeHeads(db, editor, [head]);
         }
         const now = clock();
         const result = await transition(
@@ -288,7 +287,6 @@ export function createQuorumEdits({
           const { targets } = await reviewed(db, input, editor.meta, edit);
           await authorizeHeads(
             db,
-            input,
             editor,
             [edit.artifactId, ...edit.approvedArtifactIds].map((id) => targets.get(id)),
           );

@@ -20,8 +20,8 @@ import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
 import { applyQuorumDocuments } from './quorum-documents.js';
 import { createQuorumEdits } from './quorum-edits.js';
 import { checkEditWindow } from './quorum-state.js';
-import { evaluateStageAccess } from '../../stage-access.js';
-import { buildEventRow, buildSteeringRow, isNativeExecution } from '../../v2-process-keys.js';
+import { lockReviewer, requireStageDecision } from './stage-decisions.js';
+import { buildEventRow, buildSteeringRow } from '../../v2-process-keys.js';
 import { mapSteering } from '../../intent-dto.js';
 import {
   collectDownstreamClosure,
@@ -36,7 +36,7 @@ import {
   conditionalFailure,
 } from '../contracts.js';
 import { transaction } from './database.js';
-import { requireIntentAccess, requireSpaceAccess } from './access.js';
+import { requireIntentAccess } from './access.js';
 import { createArtifactDerivations, canonicalCitationEdges } from './derivations.js';
 import { readKnowledgeGraph, readUnitProjection, boundedItemEdges } from './graph.js';
 import { buildItemCoverage } from '../../artifact-item-graph.js';
@@ -334,71 +334,18 @@ export function createPostgresArtifactRepository(
     });
   };
   const lockEditor = async (db, scope, actor) => {
-    requireIdentifier(actor?.userId, 'actor.userId');
-    const policy = (
-      await db.query(
-        'SELECT stage_role_override FROM membership_scopes WHERE space_id=$1 FOR SHARE',
-        [requireIdentifier(scope.projectId, 'projectId')],
-      )
-    ).rows[0];
-    const member = await requireSpaceAccess(db, scope.projectId, actor.userId, 'write');
+    const reviewer = await lockReviewer(db, scope.projectId, actor?.userId);
     const meta = await lockScope(db, scope);
     if (!meta) throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found', 404);
-    return { meta, member, actor, policy };
+    return { ...reviewer, meta };
   };
-  const authorizeHeads = async (db, scope, { meta, member, actor, policy }, heads) => {
-    if (policy?.stage_role_override !== false && !isNativeExecution(meta)) {
-      if (!library)
-        throw new PlatformError(
-          'CATALOG_UNAVAILABLE',
-          'Pinned workflow storage is not configured',
-          503,
-        );
-      const { workflow } = await library.loadLibrary({
-        workflowId: meta.workflowId,
-        workflowVersion: meta.workflowVersion,
-        methodologyPins: meta.methodologyPins,
-        methodologyRelease: meta.methodologyRelease,
-        aidlcRepoRef: meta.aidlcRepoRef,
-      });
-      if (!workflow)
-        throw new PlatformError('WORKFLOW_UNAVAILABLE', 'Pinned workflow not found', 503);
-      const keys = heads.map((head) =>
-        head.data.provenance?.stageInstanceId
-          ? 'STAGE#' + head.data.provenance.stageInstanceId
-          : null,
-      );
-      const { rows } = await db.query(
-        "SELECT record_key,data->>'stageId' AS stage_id FROM process_records WHERE execution_id=$1 AND record_key=ANY($2::text[])",
-        [scope.intentId, keys],
-      );
-      const stageIds = new Map(rows.map((row) => [row.record_key, row.stage_id]));
-      const allowed = await evaluateStageAccess({
-        workflow,
-        stageIds: keys.map((key) => stageIds.get(key)),
-        userId: actor.userId,
-        role: member.membershipRole,
-        action: 'decide',
-        loadMembers: async () => {
-          if (!roles)
-            throw new PlatformError(
-              'ROLE_MAPPING_REQUIRED',
-              'Explicit business-role mappings are required',
-              503,
-            );
-          // Scope, memberships, users and claims stay locked through the mutation,
-          // including the other members that determine contributor/owner fallback.
-          return roles.members(scope.projectId, { db, lock: true });
-        },
-      });
-      if (!allowed)
-        throw new PlatformError(
-          'STAGE_PERMISSION_DENIED',
-          'You do not have permission for this stage',
-          403,
-        );
-    }
-  };
+  const authorizeHeads = (db, editor, heads) =>
+    requireStageDecision(
+      db,
+      { library, roles },
+      editor,
+      heads.map((head) => head.data.provenance?.stageInstanceId),
+    );
   const currentHead = (all, scope, artifactId) => {
     const head = headFor(all, scope, artifactId);
     if (!head) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
@@ -416,7 +363,7 @@ export function createPostgresArtifactRepository(
     if (editing) await checkEditWindow(db, meta, { editing: true });
     const all = await entries(db, scope);
     const head = currentHead(all, scope, artifactId);
-    await authorizeHeads(db, scope, editor, [head]);
+    await authorizeHeads(db, editor, [head]);
     return { meta, all, head, before: await load(db, scope, head.artifact_id) };
   };
   const appendProcess = (db, record) =>

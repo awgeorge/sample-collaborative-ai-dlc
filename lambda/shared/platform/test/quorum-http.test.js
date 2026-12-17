@@ -141,3 +141,164 @@ it('keeps a committed request recoverable when immediate delivery fails', async 
   expect(signal.mock.calls).toEqual(first.mock.calls);
   expect(await platform.execution.listQuorumEdits(executionId)).toHaveLength(1);
 });
+
+async function prepareLane() {
+  const signal = vi.fn(async () => ({ accepted: true }));
+  const f = await client(signal);
+  const executionId = f.scope.intentId;
+  const orchestratorRunId = 'captured-run';
+  await platform.execution.updateExecution({ executionId, status: 'RUNNING', orchestratorRunId });
+  const lane = { stageInstanceId: 'design-api', unitSlug: 'api', sectionIndex: 0 };
+  const ownership = {
+    stageInstanceId: lane.stageInstanceId,
+    stageCallbackId: randomUUID(),
+    orchestratorRunId,
+  };
+  const task = { ...f.scope, executionId, orchestratorRunId, ...lane, humanTaskId: 'review-api' };
+  await platform.execution.putStage({
+    executionId,
+    ...lane,
+    stageId: 'design',
+    attempt: 1,
+    state: 'PENDING',
+  });
+  await platform.execution.claimStageAttempt({ executionId, ownership });
+  await platform.execution.updateStageState({
+    executionId,
+    ownership,
+    stageInstanceId: lane.stageInstanceId,
+    state: 'SUCCEEDED',
+  });
+  const check = { sensorId: 'lint', severity: 'blocking', fireOn: 'gate' };
+  await platform.execution.recordSensorRun({
+    executionId,
+    ownership,
+    ...lane,
+    sensorId: 'lint',
+    severity: 'blocking',
+    kind: 'script',
+    result: 'FAIL',
+    plane: 'gate',
+    held: true,
+  });
+  await platform.controllerActivities.openEngineGate({
+    ...task,
+    kind: 'validation',
+    laneGate: true,
+    attempt: 1,
+    validation: {
+      stageCallbackId: ownership.stageCallbackId,
+      policy: {},
+      sensors: [check],
+      outputArtifacts: [],
+    },
+  });
+  const answer = (data, token) => f.post('gates/review-api/answer', data, token);
+  const spaceId = f.scope.projectId;
+  await platform.membership.change({
+    spaceId,
+    userId: f.viewer.userId,
+    actorId: f.actor.userId,
+    role: 'member',
+    before: await platform.membership.get(spaceId, f.viewer.userId),
+    action: 'role-changed',
+  });
+  return { ...f, task, answer, signal };
+}
+
+it('records only authenticated owner overrides on evaluated lane gates', async () => {
+  const f = await prepareLane();
+  const decision = {
+    status: 'approved',
+    answer: { decision: 'override-and-approve', reason: 'Reviewed failure' },
+  };
+  expect((await f.answer(decision, 'viewer')).status).toBe(403);
+  expect((await f.answer(decision, 'admin')).status).toBe(403);
+  expect((await f.answer({ ...decision, answeredBy: 'someone' })).status).toBe(400);
+  expect((await f.answer({ status: 'approved', answer: 'approve' })).status).toBe(400);
+  expect(
+    (await f.answer({ ...decision, answer: { ...decision.answer, reason: 'a'.repeat(301) } }))
+      .status,
+  ).toBe(400);
+  expect((await f.answer({ ...decision, attachmentIds: ['attachment'] })).status).toBe(409);
+  expect(f.signal).not.toHaveBeenCalled();
+  const result = await f.answer(decision);
+  expect(result).toMatchObject({
+    status: 200,
+    body: { unitSlug: 'api', sectionIndex: 0, answeredBy: f.actor.userId },
+  });
+  expect(result.body).not.toHaveProperty('validationOwnerHash');
+  expect((await f.answer(decision)).status).toBe(409);
+  expect(f.signal).toHaveBeenCalledOnce();
+  await platform.controllerActivities.resumeHumanTask(f.task);
+  await platform.controllerActivities.recordStageApproval({ ...f.task, attempt: 1 });
+  const receipts = await platform.execution.listReceipts(f.scope.intentId);
+  expect(receipts).toHaveLength(2);
+  expect(receipts.every((row) => row.decidedBy === f.actor.userId && row.unitSlug === 'api')).toBe(
+    true,
+  );
+});
+
+it('allows a member to return a lane for changes with one gate-scoped steering record', async () => {
+  const f = await prepareLane();
+  const revision = {
+    answer: { decision: 'request-changes', feedback: 'Revise' },
+    status: 'rejected',
+    steering: ' Check the API contract. ',
+  };
+  const results = await Promise.all([f.answer(revision, 'viewer'), f.answer(revision, 'viewer')]);
+  expect(results.map((r) => r.status).toSorted()).toEqual([200, 409]);
+  expect(f.signal).toHaveBeenCalledOnce();
+  const records = await platform.execution.getExecutionRecords(f.scope.intentId);
+  expect(records.steering).toMatchObject([
+    {
+      message: 'Check the API contract.',
+      kind: 'gate-steer',
+      targetGateId: f.task.humanTaskId,
+      createdBy: f.viewer.userId,
+    },
+  ]);
+  expect((await platform.controllerActivities.resumeHumanTask(f.task)).gate.status).toBe(
+    'rejected',
+  );
+  expect(
+    await platform.controllerActivities.recordStageApproval({ ...f.task, attempt: 1 }),
+  ).toEqual({ ok: false, reason: 'request-changes' });
+});
+
+it('checks an entire batch at its answer route and rejects unsupported gate kinds', async () => {
+  const f = await client(async () => ({ accepted: true }));
+  const executionId = f.scope.intentId;
+  const scope = { ...f.scope, executionId, orchestratorRunId: 'run' };
+  await platform.execution.updateExecution({
+    executionId,
+    status: 'RUNNING',
+    orchestratorRunId: 'run',
+  });
+  const units = [{ slug: 'api' }];
+  const unitPlan = await platform.execution.putUnitPlan({ executionId, units, batches: [['api']] });
+  await platform.execution.syncUnitRows({ executionId, units, sectionIndexes: [0] });
+  await platform.execution.updateUnitState({
+    executionId,
+    sectionIndex: 0,
+    slug: 'api',
+    state: 'MERGED',
+  });
+  const task = { ...scope, sectionIndex: 0, humanTaskId: 'batch' };
+  await platform.controllerActivities.openEngineGate({
+    ...task,
+    kind: 'approval',
+    batch: { batchIndex: 0, unitPlan },
+  });
+  expect(
+    (await f.post('gates/batch/answer', { answer: 'approve', status: 'approved' })).status,
+  ).toBe(200);
+  await platform.controllerActivities.resumeHumanTask(task);
+  await platform.controllerActivities.openEngineGate({
+    ...scope,
+    humanTaskId: 'other',
+    kind: 'approval',
+  });
+  expect((await f.post('gates/other/answer', { answer: 'approve' })).status).toBe(501);
+  expect((await platform.execution.getHumanTask(executionId, 'other')).status).toBe('pending');
+});

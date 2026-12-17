@@ -1,4 +1,13 @@
-import { GATE_CHOICES, gateLearnings, gateOverrideReason, parseChoice } from './gate-answer.js';
+import {
+  GATE_ANSWER_MAX_BYTES,
+  gateAnswerBytes,
+  LOOP_BACK_OPTION,
+  OVERRIDE_REASON_MAX,
+  GATE_CHOICES,
+  gateLearnings,
+  gateOverrideReason,
+  parseChoice,
+} from './gate-answer.js';
 import { AUTONOMOUS_GATE_INPUT } from './construction-autonomy.js';
 
 const MAX_STAGE_APPROVAL_DETAIL_BYTES = 300 * 1024;
@@ -22,15 +31,22 @@ export function validationChoice(gate, gateOptions) {
 // New policy-evaluated gates require a recognized human decision. Keep the
 // legacy unparsed-answer fallback confined to existing workflow histories.
 export function offeredValidationChoice(gate, { status, answer, answeredBy } = gate) {
-  if (typeof answeredBy !== 'string' || !answeredBy.trim()) return null;
+  if (
+    typeof answeredBy !== 'string' ||
+    !answeredBy.trim() ||
+    gateAnswerBytes(answer) > GATE_ANSWER_MAX_BYTES
+  )
+    return null;
   const choice =
     parseChoice(answer, GATE_CHOICES) ??
     (answer == null && status === 'approved' ? 'approve' : null);
   if (
     !choice ||
     !gate.options.includes(choice) ||
-    (choice === 'override-and-approve' && typeof answer?.reason !== 'string') ||
-    (status === 'rejected' && choice !== 'request-changes')
+    (choice === 'override-and-approve' &&
+      (typeof answer?.reason !== 'string' || answer.reason.trim().length > OVERRIDE_REASON_MAX)) ||
+    (choice === LOOP_BACK_OPTION && (!gate.loopBackTarget || status !== 'rejected')) ||
+    (status === 'rejected' && choice !== 'request-changes' && choice !== LOOP_BACK_OPTION)
   )
     return null;
   return validationChoice({ status, answer }, gate.options) === choice ? choice : null;
