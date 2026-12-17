@@ -1,7 +1,9 @@
 # Azure adapter migration handoff
 
 **2026-12-17 update.** The owner resumed code-only work on trusted controller
-activities with focused local tests. Hosted execution and deployment stay disabled.
+activities with focused local tests. The controller changes are local to
+`codex/azure-controller-activities` and are absent from the published checkpoint.
+Hosted execution and deployment stay disabled.
 
 **Published code checkpoint:** [awgeorge/sample-collaborative-ai-dlc, branch georwi01-risk-local-collaborative-ai-dlc](https://github.com/awgeorge/sample-collaborative-ai-dlc/tree/georwi01-risk-local-collaborative-ai-dlc), commit [`ce430b916c5b5aa0570095dfc8e2f329cf460974`](https://github.com/awgeorge/sample-collaborative-ai-dlc/commit/ce430b916c5b5aa0570095dfc8e2f329cf460974).
 
@@ -79,9 +81,10 @@ or start services.
   retaining legacy AWS interpretation and avoiding fallback to AWS.
 - PostgreSQL execution ownership/attempt fences, human-answer persistence,
   outbox/receipt/usage/conversation records, membership/audits and scoped data.
-- Trusted PostgreSQL activities for opening engine gates, resuming saved answers
-  and recording approved learnings. A local workflow relay retries delivery to
-  the original run through an injected transport.
+- Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
+  enforcing pinned sensors on sequential validation gates, issuing human approval
+  and override receipts, and recording approved learnings. A local workflow relay
+  retries delivery to the original run through an injected transport.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -115,8 +118,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
   workspace checkpoint/recovery and end-to-end hosted agent execution.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Canonical gate-answer and Quorum APIs, approval policy integration and the
-  Durable Functions signal sender and listener.
+- Canonical gate-answer and Quorum APIs, hosted integration of pinned validation
+  inputs, lane and autonomous approvals, and the Durable Functions signal sender
+  and listener.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -146,11 +150,19 @@ stage claim. The controller must claim a replacement callback before
 dispatching a new worker for a parked stage.
 
 The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
-describes the gate lifecycle and recovery checks. Consuming an answer returns
-the stored decision for evaluation. The learning activity requires a matching
-human stage approval receipt. The tests supply that receipt directly.
-The next integration step is to apply the shared decision and sensor rules
-before issuing a receipt in a trusted activity. Hosted execution remains disabled.
+describes the gate lifecycle and recovery checks. For sequential human validation,
+the trusted host supplies the captured dispatch and the pinned release inputs to
+`openEngineGate`. It consumes the saved answer with `resumeHumanTask`, then calls
+`recordStageApproval`. The controller rechecks the evidence and commits the
+approval, any sensor override and their audit events together. A revision writes
+no receipt. Only an approved lesson can proceed to `recordGateLearning`.
+
+The local integration test follows signed worker evidence through the workflow
+relay to both receipts and the stored learning. Before enabling this path, the
+host must pass the pinned inputs and the worker and gateway must both support
+sensor plane and applicability. These fields are additive and need no SQL
+migration. Older gates remain readable and resumable but cannot issue new
+approvals through this activity.
 
 ## Confirmed decisions and constraints
 
@@ -173,13 +185,14 @@ before issuing a receipt in a trusted activity. Hosted execution remains disable
 
 ## Validation evidence and economical restart
 
-On 2026-12-17 the local controller work through `1aea6a7c` passed 642 focused
-tests across 24 files twice against the same disposable PostgreSQL 17.7
-database. These runs covered signed worker requests, concurrent parks, stale
-answers, delivery retries, approval evidence, learning history and local AWS
-durable replay. The Azure API, broker and Yjs packages built locally.
-Formatting, secret scanning and strict documentation checks passed. Lint
-reported 93 warnings and dependency checks reported 36 warnings, with no errors.
+On 2026-12-17 the local controller work through `d6ac2950` passed 1,275 focused
+tests across 27 files twice against the same disposable PostgreSQL 17.7
+database. These runs covered signed worker requests, sensor enforcement,
+concurrent approvals, stale answers and evidence, rollback, delivery retries,
+learning history, change control and local AWS durable replay. The Azure API,
+broker and Yjs packages built locally. Formatting, secret scanning, strict
+documentation checks and 31 documentation tooling tests passed. Lint reported
+93 warnings and dependency checks reported 36 warnings, with no errors.
 
 Docker was unavailable. The focused runs used Node 24 and a temporary Vitest
 configuration without container setup. The full backend and frontend suites,
