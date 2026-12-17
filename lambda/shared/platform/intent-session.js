@@ -37,3 +37,10 @@ export function intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint }) 
   }
   return { engineEndpoint, modelEndpoint, mcpEndpoint };
 }
+
+export function requireCopilotEndpoint(endpoint) {
+  const url = new URL(endpoint);
+  if (url.protocol !== 'https:' || url.origin + '/api/intent/copilot' !== endpoint)
+    throw new TypeError('A fixed private Copilot redemption URL is required');
+  return endpoint;
+}

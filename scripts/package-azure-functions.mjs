@@ -87,9 +87,14 @@ async function archive(directory, destination) {
   await Promise.all([completed, zip.finalize()]);
 }
 
-export async function packageAzureFunctions(output = releaseDirectory) {
+export const packageAzureFunctions = (output = releaseDirectory) =>
+  packageTargets(output, functionTargets);
+// Keep private redemption out of the Quorum manifest and deployment pipeline.
+export const packageIntentBroker = (output = path.join(root, 'lambda/dist/intent-broker')) =>
+  packageTargets(output, ['azure-intent-broker']);
+async function packageTargets(output, targets) {
   const digests = {};
-  for (const target of functionTargets) {
+  for (const target of targets) {
     const staging = await mkdtemp(path.join(tmpdir(), 'aidlc-functions-'));
     try {
       await packageAzure(target, staging);
@@ -110,5 +115,7 @@ export async function packageAzureFunctions(output = releaseDirectory) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  console.log(await packageAzureFunctions());
+  console.log(
+    await (process.argv[2] === '--intent-broker' ? packageIntentBroker() : packageAzureFunctions()),
+  );
 }

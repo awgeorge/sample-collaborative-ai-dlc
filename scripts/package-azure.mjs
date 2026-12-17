@@ -5,17 +5,28 @@ import path from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export async function packageAzure(target, destination) {
-  if (!['azure-api', 'azure-broker', 'azure-quorum', 'yjs-azure'].includes(target))
+  if (
+    !['azure-api', 'azure-intent-broker', 'azure-broker', 'azure-quorum', 'yjs-azure'].includes(
+      target,
+    )
+  )
     throw new Error('Unknown Azure package target');
   const yjs = target === 'yjs-azure';
   const quorum = target === 'azure-quorum';
-  const owner = yjs ? 'yjs-server' : quorum ? 'azure-broker' : target;
-  const entry = yjs ? 'server-azure.js' : quorum ? 'quorum-host.js' : 'index.js';
+  const intent = target === 'azure-intent-broker';
+  const owner = yjs ? 'yjs-server' : quorum || intent ? 'azure-broker' : target;
+  const entry = intent
+    ? 'intent-host.js'
+    : yjs
+      ? 'server-azure.js'
+      : quorum
+        ? 'quorum-host.js'
+        : 'index.js';
   const directory =
     destination ??
     path.join(
       root,
-      `lambda/${owner}/${quorum ? '.build-quorum' : '.build'}`,
+      `lambda/${owner}/${quorum ? '.build-quorum' : intent ? '.build-intent' : '.build'}`,
       ...(yjs ? ['azure'] : []),
     );
   await mkdir(directory, { recursive: true });

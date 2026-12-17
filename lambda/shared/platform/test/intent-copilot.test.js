@@ -165,3 +165,48 @@ it('refuses an unpinned model, a different starter and a disconnected binding at
     expect(f.dispatch).not.toHaveBeenCalled();
   }
 });
+
+it('isolates the hosted redemption route and refuses unsafe startup configuration', async () => {
+  const { startIntentBroker } = await import('../../../azure-broker/intent-host.js');
+  await expect(startIntentBroker({})).resolves.toBeUndefined();
+  const id = randomUUID();
+  await expect(
+    startIntentBroker({
+      AZURE_INTENT_BROKER_ENABLED: 'true',
+      AZURE_CONTROL_CLIENT_ID: id,
+      AZURE_INTENT_BROKER_CLIENT_ID: id,
+      AZURE_BROKER_CLIENT_ID: randomUUID(),
+    }),
+  ).rejects.toThrow('private intent broker');
+});
+it('never retries ambiguous redemption or exposes the response error', async () => {
+  const { createIntentCopilotClient } =
+    await import('../../../agentcore/cli/intent-copilot-lease.js');
+  for (const endpoint of [
+    'http://broker.invalid/api/intent/copilot',
+    'https://user@broker.invalid/api/intent/copilot',
+    'https://broker.invalid/agent-auth/copilot',
+    'https://broker.invalid/api/intent/copilot?target=other',
+  ])
+    expect(() => createIntentCopilotClient({ endpoint })).toThrow();
+  const endpoint = 'https://broker.invalid/api/intent/copilot';
+  const f = await sent();
+  const signal = new AbortController().signal;
+  const input = { grant: f.grant, claim: f.claim, signal, deadline: Date.parse(f.job.deadline) };
+  const requests = [];
+  const redeem = createIntentCopilotClient({
+    endpoint,
+    fetcher: async (url, options) => {
+      requests.push({ url, options });
+      const response = await f.request(JSON.parse(options.body));
+      throw new Error(response.body);
+    },
+  });
+  await expect(redeem(input)).rejects.toThrow(/^Copilot authorization unavailable$/);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    url: endpoint,
+    options: { credentials: 'omit', cache: 'no-store', redirect: 'error', method: 'POST' },
+  });
+  expect((await f.request()).status).toBe(403);
+});
