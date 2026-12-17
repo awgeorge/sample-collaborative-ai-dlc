@@ -37,7 +37,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces, worker bootstrap and deployment routing remain to be integrated |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
-| Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Runtime derivation/enrichment, remaining graph mutations, worker integration and Quorum edits remain unported         |
+| Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Hosted Quorum planning and rewriting, remaining graph mutations and runtime enrichment remain unported                |
 | Stored history          | Existing detail, transcript, audit and composer-history contracts; shared DTO allowlists, captured completion/delivery evidence and session-scoped UI caches                                | Native workspace export and live Git/tracker status refresh remain unported; execution controls stay disabled         |
 | Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Execution-integrated selection remains unported                                                                       |
 | Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration, hosted publication and new-intent auto-pinning remain unimplemented                    |
@@ -45,7 +45,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
 | Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Not registered as a production agent; hosted runner integration and real OAuth/entitlement validation are unfinished  |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
-| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only until their canonical answer and durable-signal paths are ported               |
+| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only. The hosted workflow listener is still missing                                 |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
 | Infrastructure          | Separate private PostgreSQL/Blob/Key Vault/ACR foundation, service identities, telemetry resources and Terraform lockfile                                                                   | No Functions, Yjs, dynamic-session, gateway or full web-delivery rollout is enabled                                   |
 
@@ -170,7 +170,7 @@ Gate/answer rooms still cannot write.
 
 These saves return `derived: false`: they never dispatch runtime derivation
 or inference. An explicit offline operator command can rebuild deterministic
-projections; Quorum edits remain unimplemented. Impact responses explicitly report unavailable declared-plan
+projections. Quorum replacements rebuild deterministic projections in the edit transaction. Impact responses explicitly report unavailable declared-plan
 evidence; the existing edit dialog then avoids claiming the document has no
 dependencies and honors fresh server-side read-only fences.
 
@@ -852,13 +852,13 @@ lane gate leaves the execution running for its siblings. Concurrent calls
 and retries with the same definition return the same ID, including after
 an answer. A changed definition or attempt cannot reuse that ID.
 
-For a sequential release validation the trusted host passes `validation`
+For a release validation the trusted host passes `validation`
 with the dispatched `stageCallbackId`, pinned `policy`, `outputArtifacts`
 and `sensors`. It can also supply the validation round, reviewer verdict,
 ensemble evidence and changed inputs captured by the runner. The controller
 derives the options from the shared preconditions, the stage findings and
 the stored evidence. It refuses a caller-supplied option list for these gates.
-The pinned policy enables the learning ritual only when `learnings` is `on`.
+Sequential validation enables the learning ritual only when `learnings` is `on`.
 The controller rejects a contradictory gate flag.
 As with stage-owned graph writes, the execution ID must equal the intent ID
 so artifact edits and approval checks acquire the same execution lock.
@@ -897,7 +897,7 @@ and replaced waits fail the condition. Lane gates preserve the execution's
 other waits. A parked question keeps its stage and conversation intact until
 the worker resumes. Consuming an answer grants no stage approval.
 
-After consuming a sequential validation, the host calls
+After consuming an evaluated validation, the host calls
 `controllerActivities.recordStageApproval` with the captured `projectId`,
 `intentId`, `executionId`, `orchestratorRunId`, `stageInstanceId`, `attempt`
 and `humanTaskId`. It reads the saved decision and reviewer, checks the
@@ -929,8 +929,81 @@ attempt or dispatch changes invalidate stale calls. A failed write leaves the ap
 intact. The eventual workflow host must handle recording failures separately
 from the approval decision.
 
-Local tests invoke these handlers directly. There is no worker or browser route
-for them. Hosted dispatch and human gate submission remain disabled.
+### Parallel review
+
+For a stage review inside a lane, pass `laneGate: true`, `unitSlug` and the
+zero-based `sectionIndex` to `openEngineGate` alongside `validation`. Repeat
+the unit and section on `resumeHumanTask` and `recordStageApproval`. The
+controller verifies the stage attempt, callback and exact lane at each step.
+A sibling's output cannot fill a missing deliverable or invalidate the
+reviewed snapshots. Receipts and events identify the lane even when it
+produced no documents. The execution-wide wait stays untouched. Loop-back
+and the once-per-workflow learning prompt stay outside these lane gates.
+
+For one review per parallel wave, open an `approval` gate with `sectionIndex`
+and `batch: { unitPlan, batchIndex, revision }`. Supply the captured promoted
+plan and zero-based batch index. Revision defaults to zero. The controller
+checks the saved plan and repository integration evidence through that wave.
+Unfinished later waves can stay pending. A partial merge, missing repository
+result or changed plan prevents approval. A previously recorded omission must
+match the plan. The shared choices offer `accept-as-is` after three revisions.
+It cannot waive incomplete integration.
+
+Batch review parks the execution. Supply the section when resuming it.
+Consumption rechecks the evidence and records a single batch approval or
+revision event in the transaction that clears the wait. Scheduling retries,
+checkpoint publication and advancing the section remain host responsibilities.
+A batch decision never creates a stage receipt or updates a unit to merged.
+
+### Local gate and Quorum HTTP contracts
+
+The API factory accepts an injected `workflow.signal` listener. Without it
+the three POST routes below return 501 and create no pending work. The
+production entry point supplies no listener. The dashboard still reports
+`executionEnabled: false`. Tests exercise the existing authenticated routes
+under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
+
+- `gates/{humanTaskId}/answer` accepts evaluated validations and batches.
+  It checks current membership, pinned stage permissions and the offered
+  choice. Only space owners can override, with a nonempty reason of at most
+  300 characters. Optional steering commits with the answer and its signal.
+  Other gate kinds, attachments and collaborative gate drafts stay disabled.
+- `artifacts/{artifactId}/quorum-edit` accepts a change description for a
+  current document while the execution is parked or inactive. The request
+  captures the logical key, document versions and downstream closure.
+  Competing edits and a pending gate resume block a new request.
+- `quorum-edits/{editId}/decision` accepts approval or rejection once.
+  Approval may narrow the downstream selection. The server checks decision
+  rights on the source and each selected document. Unknown IDs grant no rights.
+
+Requests and decisions commit with durable signals. Immediate delivery is
+best effort. The host must retry unacknowledged messages through
+`deliverWorkflowSignals` and deduplicate message IDs. A Quorum edit gets a
+dedicated workflow run, even for a finished intent. Its two signals,
+`quorum-edit-requested` and `quorum-edit-decided`, carry only `projectId`,
+`intentId`, `editId` and `runId`. Use those captured fields for the trusted
+controller activities below. Neither the browser nor the worker can invoke them.
+
+1. Read the saved request with `readQuorumEdit`. Pass the proposed `plan`
+   to `recordQuorumPlan`. The shared sanitizer limits the proposal to the
+   actual closure and surfaces omitted documents for review.
+2. After a decision, read the committed edit again. Only `APPLYING` permits
+   `applyQuorumEdit` with `rewrites`, an array of `{ artifactId, content }`
+   using logical keys. Include the source and only approved update targets.
+   The activity rechecks the reviewer, execution and document versions.
+3. An invalid source rewrite leaves the session open for retry or failure.
+   The write transaction preserves immutable history, rotates collaboration
+   epochs, rebuilds deterministic projections and records the outcome.
+   Unselected and failed downstream updates stay stale. Approved verification
+   items keep their content. A parked run receives one steering record.
+4. For planning or application failure, or a review timeout, call
+   `closeQuorumEdit` with the captured `fromState`. A delayed timeout cannot
+   cancel an approval. While the edit is active, ordinary edits, gate answers,
+   consumption and execution restart are blocked under the execution lock.
+
+These changes use existing process, history and outbox tables. They need no
+schema migration. Local tests supply candidate plans and text. Hosted model
+dispatch, timers, delivery retries and production listener wiring remain open.
 
 ### Offline index backfill
 
@@ -997,11 +1070,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                      |
-| Missing implementation, not merely an unrun cloud check          | Azure Durable execution and isolated hosted-worker integration; runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; gate/Quorum mutations and outbound notifications; managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore        |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences        |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                             |
+| Missing implementation, not merely an unrun cloud check          | Azure Durable execution and isolated hosted-worker integration; runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, hosted Quorum and outbound notifications; managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

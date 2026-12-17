@@ -82,9 +82,11 @@ or start services.
 - PostgreSQL execution ownership/attempt fences, human-answer persistence,
   outbox/receipt/usage/conversation records, membership/audits and scoped data.
 - Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
-  enforcing pinned sensors on sequential validation gates, issuing human approval
-  and override receipts, and recording approved learnings. A local workflow relay
-  retries delivery to the original run through an injected transport.
+  enforcing pinned sensors on sequential and lane validations, issuing approval
+  and override receipts, checking batch integration and recording approved learnings.
+- Authenticated review and Quorum edit routes with an injected workflow listener.
+  Local tests supply plans and candidate rewrites and exercise the transactional
+  application, stale markers, verification, steering and recovery paths.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -118,9 +120,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
   workspace checkpoint/recovery and end-to-end hosted agent execution.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Canonical gate-answer and Quorum APIs, hosted integration of pinned validation
-  inputs, lane and autonomous approvals, and the Durable Functions signal sender
-  and listener.
+- Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
+  capture, autonomous approvals, Quorum model dispatch, durable timers and
+  the production signal sender and listener.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -164,6 +166,14 @@ sensor plane and applicability. These fields are additive and need no SQL
 migration. Older gates remain readable and resumable but cannot issue new
 approvals through this activity.
 
+[Parallel review](docs/development/azure-platform.md#parallel-review) distinguishes
+independent stage decisions from a single batch decision. The latter checks
+repository integration through the wave and leaves unit state to the scheduler.
+The [HTTP contracts](docs/development/azure-platform.md#local-gate-and-quorum-http-contracts)
+describe the opt-in listener, Quorum edit identity and phase-specific recovery.
+Keep hosted controls disabled until a durable host can consume and retry signals.
+The new activities use existing tables and leave worker grants unchanged.
+
 ## Confirmed decisions and constraints
 
 - Full-platform Azure is the target; retain AWS and local support.
@@ -185,18 +195,21 @@ approvals through this activity.
 
 ## Validation evidence and economical restart
 
-On 2026-12-17 the local controller work through `d6ac2950` passed 1,275 focused
-tests across 27 files twice against the same disposable PostgreSQL 17.7
-database. These runs covered signed worker requests, sensor enforcement,
-concurrent approvals, stale answers and evidence, rollback, delivery retries,
-learning history, change control and local AWS durable replay. The Azure API,
+On 2026-12-17 the local controller work through `b6b3e0df` passed 1,478 focused
+tests across 38 files twice against the same disposable PostgreSQL 17.7
+database. Coverage included lane isolation, sensor enforcement, multi-repository
+batch integration, gate and Quorum authorization, concurrent decisions, stale
+evidence, rollback, signal retries and local AWS durable replay. The Azure API,
 broker and Yjs packages built locally. Formatting, secret scanning, strict
 documentation checks and 31 documentation tooling tests passed. Lint reported
 93 warnings and dependency checks reported 36 warnings, with no errors.
 
-Docker was unavailable. The focused runs used Node 24 and a temporary Vitest
-configuration without container setup. The full backend and frontend suites,
-DynamoDB Local, Gremlin, Azurite and hosted workflows were outside these runs.
+Docker was unavailable. The passing runs used Node 24, a temporary Vitest
+configuration and a loopback Moto DynamoDB emulator. In an earlier attempt
+without a configured endpoint, AWS rejected a test table request signed with
+dummy credentials. No resources changed. The test helper now requires an
+explicit endpoint. The full backend and frontend suites, DynamoDB Local,
+Gremlin, Azurite and hosted workflows were outside these checks.
 
 Latest reports before the stop:
 
