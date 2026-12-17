@@ -23,6 +23,7 @@ import { runCredentialJob } from '../credential-session.js';
 import { Logger } from '@aws-lambda-powertools/logger';
 import { closeEngineGraph, engineGraphOpener } from '../engine-graph.js';
 import {
+  generateQuorumRewrite,
   buildTargetRewritePrompt,
   buildDownstreamRewritePrompt,
 } from '../../shared/quorum-edit-prompts.js';
@@ -31,8 +32,6 @@ import { runOneShotPrompt, oneShotUsage } from '../cli/one-shot.js';
 import { quorumCliModels } from '../model-resolver.js';
 import {
   REWRITE_DOC_LIMIT,
-  stripMarkdownFence,
-  checkRewriteStructure,
   fetchArtifactForEdit,
   fetchClosureForEdit,
   applyQuorumEdit,
@@ -146,40 +145,28 @@ export const createQuorumEditApplyStart = ({
             .catch(() => {});
         };
 
-        // Guarded rewrite: run the one-shot, then verify the answer did not
-        // destroy the machine-parsed structure (checkRewriteStructure — the
-        // 2026-07-09 lost-derived-items incident). One corrective retry with
-        // the guard's findings; a second failure REFUSES the rewrite so the
-        // artifact keeps its intact content (and its stale marker) instead of
-        // being overwritten with structural damage.
-        const guardedRewrite = async ({ artifact, buildPrompt }) => {
-          let structureFeedback = null;
-          for (let attempt = 1; attempt <= 2; attempt += 1) {
-            const out = await oneShot({
-              prompt: buildPrompt(structureFeedback),
-              timeoutMs: REWRITE_ONE_SHOT_TIMEOUT_MS,
-              ...cliArgs,
-            });
-            await recordSpend(out);
-            const content = out.ok ? stripMarkdownFence(out.text) : '';
-            if (!content) return { ok: false, reason: out.reason ?? 'rewrite_failed' };
-            const check = checkRewriteStructure({
-              artifactType: artifact.artifact_type,
-              artifactId: artifact.id,
-              before: artifact.content ?? '',
-              after: content,
-            });
-            if (check.ok) return { ok: true, content };
-            structureFeedback = check.problems.join('; ');
-            log(
-              `structure guard rejected rewrite of ${artifact.id} (attempt ${attempt}): ${structureFeedback}`,
-            );
-            await progress(
-              `Rewrite of "${artifact.title || artifact.id}" rejected (${structureFeedback})${attempt === 1 ? ' — retrying with a corrective reminder…' : '.'}`,
-            );
-          }
-          return { ok: false, reason: 'structure_lost', detail: structureFeedback };
-        };
+        const guardedRewrite = ({ artifact, buildPrompt }) =>
+          generateQuorumRewrite({
+            artifact,
+            buildPrompt,
+            generate: async (prompt) => {
+              const out = await oneShot({
+                prompt,
+                timeoutMs: REWRITE_ONE_SHOT_TIMEOUT_MS,
+                ...cliArgs,
+              });
+              await recordSpend(out);
+              return out;
+            },
+            onRejection: async (structureFeedback, attempt) => {
+              log(
+                `structure guard rejected rewrite of ${artifact.id} (attempt ${attempt}): ${structureFeedback}`,
+              );
+              await progress(
+                `Rewrite of "${artifact.title || artifact.id}" rejected (${structureFeedback})${attempt === 1 ? ' — retrying with a corrective reminder…' : '.'}`,
+              );
+            },
+          });
 
         const applyPlanItem = async ({ item, upstream, updated, verified, failed }) => {
           const row = await fetchArtifact(graph, intentId, item.artifactId);

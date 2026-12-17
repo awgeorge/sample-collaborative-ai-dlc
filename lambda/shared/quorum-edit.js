@@ -31,8 +31,8 @@ export const checkRewriteStructure = ({ artifactType, artifactId, before, after 
       `the machine-parsed fenced YAML block (top-level \`${prev.structuredKey}:\`) was dropped`,
     );
   }
-  if (next.structuredPresent && next.error) {
-    problems.push(`the \`${next.structuredKey}:\` block no longer parses: ${next.error}`);
+  if (next.error) {
+    problems.push(`the \`${next.structuredKey}:\` block no longer parses`);
   }
   if (
     prev.structuredPresent &&

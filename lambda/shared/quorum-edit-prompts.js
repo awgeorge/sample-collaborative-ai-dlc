@@ -1,6 +1,6 @@
 import { renderStructureContract } from './artifact-structure-contract.js';
 import { isHtmlDocument, keepsHtml } from './html-artifact.js';
-import { bounded } from './quorum-edit.js';
+import { bounded, checkRewriteStructure } from './quorum-edit.js';
 
 // Bounded content windows: Quorum edits are coordinated document rewrites,
 // not whole-corpus analysis. A document beyond the rewrite limit is refused
@@ -157,3 +157,24 @@ export const buildDownstreamRewritePrompt = ({
     String(artifact.content ?? ''),
     '--- END DOCUMENT ---',
   ].join('\n');
+
+// Reuse the same corrective retry and document guards on both hosts. Callers
+// own model routing, usage records and any progress notifications.
+export async function generateQuorumRewrite({ artifact, buildPrompt, generate, onRejection }) {
+  let feedback = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const out = await generate(buildPrompt(feedback), attempt);
+    const content = out?.ok && typeof out.text === 'string' ? stripMarkdownFence(out.text) : '';
+    if (!content.trim()) return { ok: false, reason: out?.reason ?? 'rewrite_failed' };
+    const check = checkRewriteStructure({
+      artifactType: artifact.artifact_type,
+      artifactId: artifact.id,
+      before: artifact.content ?? '',
+      after: content,
+    });
+    if (check.ok) return { ok: true, content };
+    feedback = check.problems.join('; ');
+    await onRejection?.(feedback, attempt);
+  }
+  return { ok: false, reason: 'structure_lost', detail: feedback };
+}
