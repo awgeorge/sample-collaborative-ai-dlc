@@ -4,11 +4,13 @@ import { PlatformError } from '../contracts.js';
 
 export const isApplicationId = (id) => /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id ?? '');
 
-export const isQuorumPoolOrigin = (origin) =>
+export const isSessionPoolOrigin = (origin) =>
   typeof origin === 'string' &&
   /^https:\/\/(?:[a-z0-9-]{1,63}\.){3}azurecontainerapps\.io$/.test(origin) &&
   URL.canParse(origin) &&
   new URL(origin).origin === origin;
+
+export const isQuorumPoolOrigin = isSessionPoolOrigin;
 
 function sessionConfiguration(env) {
   const poolOrigin = env.QUORUM_SESSION_POOL_ORIGIN;

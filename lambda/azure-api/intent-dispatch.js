@@ -1,0 +1,331 @@
+import { createHash } from 'node:crypto';
+import { createAzureGrantKeys, keyReference } from '../shared/platform/azure/grants.js';
+import { isSessionPoolOrigin } from '../shared/platform/azure/quorum-configuration.js';
+import { canonicalJson } from '../shared/workflow-checkpoint.js';
+import { planProjectionOptions } from '../shared/intent-projection.js';
+import { issueGatewayGrant, gatewayPolicyDigest } from '../shared/gateway-grant.js';
+import { requireFields, requireIdentifier } from '../shared/platform/contracts.js';
+import { readHttpJson } from '../shared/platform/http.js';
+import { intentSessionProof, intentSessionLimit } from '../shared/platform/intent-session.js';
+import { checkContent, validateCheckpoint } from '../shared/platform/intent-checkpoint.js';
+import { intentRoute } from './intent-client.js';
+
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+class InvalidEvidence extends Error {}
+function ensure(condition) {
+  if (!condition) throw new InvalidEvidence('Invalid intent worker evidence');
+}
+
+// Only the stage command's pinned inputs cross the pool boundary. The
+// worker reads answers and current process state through the signed store.
+function command({ meta, dispatch, validationGateId, approvalGuidance }) {
+  ensure(meta.agentCli === 'codex');
+  ensure(!meta.sparseCheckout);
+  const payload = {
+    ...planProjectionOptions(meta, {}),
+    ...dispatch.ownership,
+    stageId: dispatch.stage.stageId,
+    requestedCli: meta.agentCli,
+    resumeFrom: dispatch.resumeHumanTaskId,
+    validationRound: dispatch.validationRound,
+    validationGateId,
+    approvalGuidance,
+  };
+  for (const key of [
+    'projectId',
+    'intentId',
+    'executionId',
+    'workflowId',
+    'workflowVersion',
+    'aidlcRepoRef',
+    'methodologyPins',
+    'methodologyRelease',
+    'cliModels',
+    'tierModels',
+    'conversationLanguage',
+    'mcpServersByTier',
+    'customRules',
+    'attachments',
+    'repos',
+    'branch',
+    'baseBranch',
+    'baseBranches',
+    'gitProvider',
+    'repoProviders',
+    'laneSyncPolicy',
+    'credentialBinding',
+  ])
+    if (meta[key] != null) payload[key] = meta[key];
+  try {
+    checkContent(Buffer.from(JSON.stringify(payload)));
+  } catch {
+    throw new InvalidEvidence();
+  }
+  return payload;
+}
+
+function evidence(value, dispatchId) {
+  try {
+    requireFields(value, ['dispatchId', 'state', 'checkpoint', 'result']);
+    ensure(value.dispatchId === dispatchId && value.state === 'COMPLETE');
+    const { checkpoint, result } = value;
+    validateCheckpoint(checkpoint, dispatchId);
+    requireFields(result, [
+      'stageInstanceId',
+      'stageCallbackId',
+      'state',
+      'reviewVerdict',
+      'ensembleEvidence',
+      'changedInputs',
+    ]);
+    checkContent(Buffer.from(JSON.stringify(result)));
+    ensure(result.stageInstanceId === checkpoint.stageInstanceId);
+    return value;
+  } catch {
+    throw new InvalidEvidence();
+  }
+}
+
+async function readSaved(blobs, scope, ref, dispatchId) {
+  const bytes = await blobs.get(scope, ref.ref, { maxBytes: intentSessionLimit });
+  ensure(bytes.length === ref.bytes && hash(bytes) === ref.sha256);
+  return evidence(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)), dispatchId);
+}
+
+// The callable is used by the durable activity. Only the separate timer
+// holds leases and does network I/O. No bearer enters SQL or Durable history.
+export function createAzureIntentDispatcher({
+  platform,
+  taskHub,
+  poolOrigin,
+  credential,
+  keyId,
+  engineEndpoint,
+  runtimeVersion,
+  fetcher = fetch,
+  sign,
+  blobs = platform.blobs,
+}) {
+  const route = intentRoute(taskHub);
+  const workers = platform.controllerActivities.intentWorkflow?.workers;
+  const { grants } = platform;
+  const key = keyReference(keyId);
+  const engine = new URL(engineEndpoint);
+  if (
+    !isSessionPoolOrigin(poolOrigin) ||
+    engine.protocol !== 'https:' ||
+    engine.origin === poolOrigin ||
+    engine.username ||
+    engine.password ||
+    engine.hash ||
+    engine.search ||
+    engine.href !== engineEndpoint ||
+    keyId !== key.origin + '/keys/' + key.name + '/' + key.version ||
+    !credential?.getToken ||
+    !workers ||
+    !grants?.retireGrant ||
+    !grants.isRetired ||
+    !blobs?.get ||
+    !blobs.put ||
+    !blobs.describe
+  )
+    throw new TypeError(
+      'A dedicated intent pool, engine endpoint, controller identity and checkpoint store are required',
+    );
+  requireIdentifier(runtimeVersion, 'runtimeVersion');
+  const signer = sign ?? createAzureGrantKeys({ keyId, credential }).sign;
+  const profile = hash(
+    canonicalJson({
+      route,
+      poolOrigin,
+      engineEndpoint,
+      keyId,
+      runtimeVersion,
+      binding: platform.binding,
+    }),
+  );
+
+  async function post(job, operation, input, beforeSend) {
+    const signal = AbortSignal.timeout(20000);
+    const access = await credential.getToken('https://dynamicsessions.io/.default', {
+      abortSignal: signal,
+    });
+    if (!access?.token) throw new Error('Session pool unavailable');
+    const stop = operation === 'stop';
+    const url = new URL(
+      stop ? '/.management/stopSession?api-version=2025-02-02-preview' : '/intent/' + operation,
+      poolOrigin,
+    );
+    url.searchParams.set('identifier', job.sessionId);
+    const headers = { Authorization: 'Bearer ' + access.token };
+    const body = input && Buffer.from(JSON.stringify(input));
+    if (body) {
+      ensure(body.length <= intentSessionLimit);
+      const signature = await signer(intentSessionProof(operation, job.challenge, body), {
+        abortSignal: signal,
+      });
+      headers['Content-Type'] = 'application/json';
+      headers['X-Intent-Signature'] = Buffer.from(signature).toString('base64url');
+    }
+    signal.throwIfAborted();
+    if (beforeSend && !(await beforeSend())) return null;
+    const response = await fetcher(url.href, {
+      method: 'POST',
+      signal,
+      cache: 'no-store',
+      redirect: 'error',
+      headers,
+      body,
+    });
+    if (stop || response.status !== 200) {
+      await response.body?.cancel();
+      if (stop && response.ok) return;
+      if (!stop && [400, 403, 409].includes(response.status)) throw new InvalidEvidence();
+      throw new Error('Session pool unavailable');
+    }
+    return readHttpJson(response, operation === 'result' ? intentSessionLimit : 2048);
+  }
+
+  async function start(ticket, context) {
+    const { job, dispatch, checkpoint: prior } = context;
+    const payload = command(context);
+    let checkpoint;
+    if (prior) {
+      ({ checkpoint } = await readSaved(blobs, job.scope, prior, prior.dispatchId));
+      ensure(
+        checkpoint.stageInstanceId === prior.stageInstanceId &&
+          checkpoint.cli === prior.cli &&
+          checkpoint.cliSessionId === prior.cliSessionId,
+      );
+    }
+    const probe = await post(job, 'challenge');
+    ensure(
+      probe.runtimeVersion === runtimeVersion &&
+        probe.engineEndpoint === engineEndpoint &&
+        /^[a-f0-9]{64}$/.test(probe.challenge),
+    );
+    const now = Date.parse(job.issuedAt);
+    const grant = await issueGatewayGrant(
+      {
+        mode: 'stage',
+        projectId: job.scope.projectId,
+        intentId: job.executionId,
+        executionId: job.executionId,
+        stageId: job.stageId,
+        stageCallbackId: job.callback,
+        orchestratorRunId: job.scope.orchestratorRunId,
+        policyDigest: gatewayPolicyDigest(dispatch.stage.policy),
+      },
+      {
+        keyId,
+        sign: (bytes) => signer(bytes, { abortSignal: AbortSignal.timeout(10000) }),
+        randomId: () => job.grantId,
+        now: () => now,
+        ttlSeconds: Math.floor((Date.parse(job.deadline) - now) / 1000),
+      },
+    );
+    const input = {
+      dispatchId: dispatch.idempotencyKey,
+      grant,
+      deadline: Math.floor(Date.parse(job.deadline) / 1000) * 1000,
+      runtimeVersion,
+      engineEndpoint,
+      payload,
+      checkpoint,
+      sourceId: prior?.dispatchId,
+    };
+    // Recheck ownership after the external reads. From here on even a
+    // completely lost start response only permits polling the same session.
+    const { challenge } = probe;
+    const ack = await post({ ...job, challenge }, 'start', input, async () => {
+      const marked = await workers.prepare(ticket, { challenge });
+      return marked.job.state === 'sent';
+    });
+    if (!ack) return true;
+    ensure(ack.dispatchId === input.dispatchId && ack.state === 'RUNNING');
+    return false;
+  }
+
+  async function collect(ticket, { job, dispatch }) {
+    const dispatchId = dispatch.idempotencyKey;
+    let ref;
+    if (job.reservation)
+      ref = await blobs.describe(job.scope, { objectId: job.objectId, ...job.reservation });
+    if (!ref) {
+      const value = await post(job, 'result', { dispatchId });
+      ensure(value.dispatchId === dispatchId);
+      if (value.state === 'RUNNING') return false;
+      evidence(value, dispatchId);
+      const bytes = Buffer.from(JSON.stringify(value));
+      await workers.reserve(ticket, { sha256: hash(bytes), bytes: bytes.length });
+      ref = await blobs.put(job.scope, bytes, { objectId: job.objectId });
+    }
+    const { checkpoint, result } = await readSaved(blobs, job.scope, ref, dispatchId);
+    const { stageInstanceId, cli, cliSessionId } = checkpoint;
+    ensure(
+      stageInstanceId === dispatch.stage.stageInstanceId && result.stageCallbackId === job.callback,
+    );
+    await workers.complete(ticket, result, {
+      ...ref,
+      dispatchId,
+      stageInstanceId,
+      cli,
+      cliSessionId,
+    });
+    return true;
+  }
+
+  async function processJob(ticket) {
+    const context = await workers.prepare(ticket);
+    const { job } = context;
+    if (job.state === 'stopping') return true;
+    const issuedAt = Math.floor(Date.parse(job.issuedAt) / 1000);
+    try {
+      ensure(
+        !(await grants.isRetired({ grantId: job.grantId, executionId: job.executionId, issuedAt })),
+      );
+      return job.state === 'queued' ? await start(ticket, context) : await collect(ticket, context);
+    } catch (error) {
+      if (
+        !(error instanceof InvalidEvidence) &&
+        ![
+          'BLOB_REFERENCE_UNAVAILABLE',
+          'BLOB_INTEGRITY_FAILED',
+          'BLOB_CONFLICT',
+          'INVALID_BLOB_REFERENCE',
+          'BLOB_SIZE_LIMIT',
+        ].includes(error.code)
+      )
+        throw error;
+      await workers.prepare(ticket, { failed: true });
+      return true;
+    }
+  }
+
+  async function reconcile() {
+    const ticket = await workers.claim(profile);
+    if (!ticket) return 'idle';
+    let stopped = false;
+    try {
+      if (!(await processJob(ticket))) return 'pending';
+      const { grantId, executionId, stageId, callback: stageCallbackId } = ticket;
+      const cleanup = await Promise.allSettled([
+        grants.retireGrant({ grantId, executionId, stageId, stageCallbackId }),
+        post(ticket, 'stop'),
+      ]);
+      stopped = cleanup.every((r) => r.status === 'fulfilled');
+      return stopped ? 'stopped' : 'retry';
+    } catch {
+      // The timer retries against the durable job, never a captured request.
+      return 'retry';
+    } finally {
+      await workers.release(ticket, stopped);
+    }
+  }
+
+  const dispatch = (input) => {
+    if (input.scope.route !== route) throw new TypeError('Intent route changed');
+    return workers.accept(input, profile);
+  };
+  return Object.assign(dispatch, { reconcile, route });
+}

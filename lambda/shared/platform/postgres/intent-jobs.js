@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
-import { checkpointLimit } from '../intent-checkpoint.js';
+import { intentSessionLimit } from '../intent-session.js';
+import { buildApprovalGuidance } from '../../approval-guidance.js';
 import { intentKey, intentScope } from '../intent-workflow.js';
 import { transaction } from './database.js';
 
@@ -62,6 +63,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
           scope,
           profile,
           sessionId: ids(),
+          objectId: ids(),
           grantId: ids(),
           stageId: stage.stageId,
           callback: run.callback,
@@ -144,13 +146,50 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         if (job.state !== 'queued' || !/^[a-f0-9]{64}$/.test(challenge)) throw conditionalFailure();
         return { job: await put(db, { ...job, state: 'sent', challenge }) };
       }
+      let approvalGuidance;
+      if (job.state === 'queued' && run.index > 0) {
+        const records = (
+          await db.query(
+            "SELECT data FROM process_records WHERE execution_id=$1 AND (record_key LIKE 'STAGE#%' OR record_key LIKE 'HUMAN#%') ORDER BY record_key",
+            [job.executionId],
+          )
+        ).rows.map((r) => r.data);
+        approvalGuidance = buildApprovalGuidance(
+          {
+            stages: records.filter((r) => r.sk.startsWith('STAGE#')),
+            humanTasks: records.filter((r) => r.sk.startsWith('HUMAN#')),
+          },
+          { stageInstanceId: stage.stageInstanceId },
+        );
+      }
       return {
         job,
+        approvalGuidance,
         meta,
         dispatch: dispatchFor(run, stage),
         checkpoint: run.checkpoint,
         validationGateId: run.validationGateId,
       };
+    });
+  }
+
+  // Pin the full result and checkpoint digest before the immutable upload.
+  // A lost response can be resolved from Blob alone, even after session loss.
+  function reserve(ticket, reservation) {
+    return transaction(pool, async (db) => {
+      const job = await locked(db, ticket);
+      requireFields(reservation, ['sha256', 'bytes']);
+      if (
+        job.state !== 'sent' ||
+        job.deadline <= clock() ||
+        !/^[0-9a-f]{64}$/.test(reservation.sha256) ||
+        !Number.isSafeInteger(reservation.bytes) ||
+        reservation.bytes < 1 ||
+        reservation.bytes > intentSessionLimit ||
+        (job.reservation && !isDeepStrictEqual(job.reservation, reservation))
+      )
+        throw conditionalFailure();
+      await put(db, { ...job, reservation });
     });
   }
 
@@ -172,10 +211,9 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       !isDeepStrictEqual(run.scope, job.scope) ||
       run.workerProfile !== job.profile ||
       !checkpoint.ref ||
-      !/^[0-9a-f]{64}$/.test(checkpoint.sha256) ||
-      !Number.isSafeInteger(checkpoint.bytes) ||
-      checkpoint.bytes < 1 ||
-      checkpoint.bytes > checkpointLimit ||
+      !job.reservation ||
+      job.reservation.sha256 !== checkpoint.sha256 ||
+      job.reservation.bytes !== checkpoint.bytes ||
       row.attempt !== 0 ||
       row.stageId !== job.stageId ||
       row.unitSlug != null ||
@@ -213,6 +251,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     workers: Object.freeze({
       accept,
       claim,
+      reserve,
       prepare,
       release,
       complete: (ticket, result, checkpoint) =>

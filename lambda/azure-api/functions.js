@@ -2,6 +2,7 @@ import { app } from '@azure/functions';
 import * as durable from 'durable-functions';
 import { deliverWorkflowSignals } from '../shared/platform/workflow-signals.js';
 import { createAzureApi } from './http.js';
+import { createAzureIntentDispatcher } from './intent-dispatch.js';
 import { createIntentClient, intentRoute } from './intent-client.js';
 import { registerIntentOrchestration } from './intent-orchestrator.js';
 import { createQuorumWorkflow } from './quorum-client.js';
@@ -14,6 +15,7 @@ export function registerPlatformApi({
   origin,
   oneShot,
   dispatchIntent,
+  intentWorker,
   taskHub,
   getClient = durable.getClient,
 }) {
@@ -22,6 +24,10 @@ export function registerPlatformApi({
     authLevel: 'anonymous',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   };
+  if (intentWorker !== undefined) {
+    if (dispatchIntent !== undefined) throw new TypeError('Choose one intent dispatcher');
+    dispatchIntent = createAzureIntentDispatcher({ ...intentWorker, platform, taskHub });
+  }
   const intents = dispatchIntent !== undefined;
   if (!intents && oneShot === undefined) {
     app.http('platform-api', { ...http, handler: createAzureApi({ platform, origin }) });
@@ -33,6 +39,23 @@ export function registerPlatformApi({
     // Quorum rollout and drain assume a dedicated hub. Never put intent
     // history or its timers in the Quorum host.
     if (oneShot !== undefined) throw new TypeError('Intent and Quorum require separate hosts');
+    if (dispatchIntent?.reconcile) {
+      if (dispatchIntent.route !== intentRoute(taskHub))
+        throw new TypeError('Intent worker route changed');
+      app.timer('intent-workers', {
+        schedule: '*/10 * * * * *',
+        runOnStartup: false,
+        useMonitor: true,
+        extraInputs: [durable.input.durableClient()],
+        handler: async (_timer, context) => {
+          if (getClient(context).taskHubName !== taskHub.name) return;
+          const results = await Promise.all(
+            Array.from({ length: 4 }, () => dispatchIntent.reconcile()),
+          );
+          if (results.includes('retry')) context.warn('Intent worker reconciliation pending');
+        },
+      });
+    }
     registerIntentOrchestration({
       activities,
       dispatch: dispatchIntent,
