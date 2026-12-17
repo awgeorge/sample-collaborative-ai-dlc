@@ -84,7 +84,7 @@ export function verifyDrainRoute(target, settings, verifier, origins) {
   const database =
     'postgres://' + username + '@' + verifier.database_host + '/' + verifier.database_name;
   const hub = api
-    ? quorumTaskHub(settings ?? {})
+    ? quorumTaskHub(settings ?? {}, verifier.partition_count)
     : { name: settings?.QUORUM_HUB_NAME, account: settings?.QUORUM_STORAGE_ACCOUNT };
   if (
     settings?.AZURE_QUORUM_ENABLED !== 'false' ||

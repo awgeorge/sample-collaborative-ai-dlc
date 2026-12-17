@@ -651,6 +651,8 @@ function restoration(source, destination) {
             ...(api
               ? {
                   AzureFunctionsJobHost__extensions__durableTask__hubName: verifier.hub_name,
+                  AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount:
+                    state.partitions,
                   AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName:
                     'QuorumStorage',
                   QuorumStorage__credential: 'managedidentity',
@@ -751,6 +753,10 @@ test('the stopped hosts and both sides of the plan must agree with the drain ver
   await assert.rejects(publishQuorumRelease(options), { code: 'QUORUM_HUB_REQUIRED' });
   assert.deepEqual(state.commands, []);
   state.provider = undefined;
+  state.partitions = '5';
+  await assert.rejects(publishQuorumRelease(options), { code: 'QUORUM_HUB_REQUIRED' });
+  assert.deepEqual(state.commands, []);
+  state.partitions = undefined;
   for (const change of [
     { before: null },
     { after: { hub_name: 'OtherHub' } },

@@ -228,6 +228,12 @@ const hubEnv = {
 };
 it.each([
   { [settings + 'hubName']: 'bad-name' },
+  { [settings + 'storageProvider__trackingStoreConnectionStringName']: 'alternate' },
+  { [settings + 'storageProvider__trackingStoreConnectionName']: 'alternate' },
+  { [settings + 'storageProvider__trackingStoreNamePrefix']: 'Other' },
+  ...['0', '17', '1.5', '04'].map((value) => ({
+    [settings + 'storageProvider__partitionCount']: value,
+  })),
   { [settings + 'storageProvider__connectionName']: 'AzureWebJobsStorage' },
   { [settings + 'storageProvider__type']: 'alternate' },
   { QuorumStorage: 'ambiguous' },
@@ -238,6 +244,16 @@ it.each([
   { QuorumStorage__queueServiceUri: undefined },
 ])('rejects an ambiguous or incomplete task hub %j', (change) => {
   expect(() => quorumTaskHub({ ...hubEnv, ...change })).toThrow(/dedicated Quorum/);
+});
+
+it('checks the protected partition count including the implicit four-queue default', () => {
+  const settingsKey = settings + 'storageProvider__partitionCount';
+  expect(() => quorumTaskHub(hubEnv, 3)).toThrow(/dedicated Quorum/);
+  for (const count of [1, 4, 16]) {
+    const custom = { ...hubEnv, [settingsKey]: String(count) };
+    expect(quorumTaskHub(custom, count)).toEqual(quorumTaskHub(hubEnv, 4));
+    expect(() => quorumTaskHub(custom, 2)).toThrow(/dedicated Quorum/);
+  }
 });
 
 it('checks the actual Durable input before admitting an edit or leasing signals', async () => {

@@ -2,6 +2,7 @@ variable "quorum_host" {
   description = "Optional private Functions and controller settings for a Quorum pool. Creates no live dispatch route."
   type = object({
     hub_name         = string
+    partition_count  = optional(number, 4)
     model_audience   = string
     api_audience     = string
     api_scope        = string
@@ -15,6 +16,8 @@ variable "quorum_host" {
   validation {
     condition = var.quorum_host == null ? true : (
       var.quorum != null &&
+      floor(var.quorum_host.partition_count) == var.quorum_host.partition_count &&
+      var.quorum_host.partition_count >= 1 && var.quorum_host.partition_count <= 16 &&
       can(regex("^[A-Za-z][A-Za-z0-9]{2,44}$", var.quorum_host.hub_name)) &&
       can(regex("^[a-zA-Z0-9._-]+$", var.quorum_host.oauth_client_id)) &&
       can(regex("(?i)^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$", var.quorum_host.model_audience)) &&
@@ -23,7 +26,7 @@ variable "quorum_host" {
       floor(var.quorum_host.max_instances) == var.quorum_host.max_instances &&
       var.quorum_host.max_instances >= 1 && var.quorum_host.max_instances <= 1000
     )
-    error_message = "Select a session pool, distinct Entra model audience, valid hub, OAuth client, platform binding and Flex limit (1-1000)."
+    error_message = "Select a session pool, distinct Entra model audience, valid hub with 1-16 partitions, OAuth client, platform binding and Flex limit (1-1000)."
   }
 }
 
@@ -283,7 +286,10 @@ resource "azurerm_private_endpoint" "quorum_model" {
 # Settings for separately packaged hosts. The controller owns all Durable
 # bindings. Its model origin is the private app's generated default hostname.
 locals {
-  quorum_controller_settings = one([for key, host in local.quorum_host : merge(local.quorum_route[key], {
+  # Preserve the original route fingerprint for the Azure Storage default.
+  quorum_controller_settings = one([for key, host in local.quorum_host : merge(local.quorum_route[key], host.partition_count == 4 ? {} : {
+    AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount = tostring(host.partition_count)
+    }, {
     QUORUM_MODEL_ORIGIN                                                             = "https://${azurerm_function_app_flex_consumption.quorum[key].default_hostname}"
     AzureFunctionsJobHost__extensions__durableTask__hubName                         = host.hub_name
     AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName = "QuorumStorage"

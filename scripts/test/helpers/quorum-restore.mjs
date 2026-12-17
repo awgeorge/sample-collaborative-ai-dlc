@@ -71,6 +71,7 @@ export function drainBinding(source) {
     tenant_id,
     client_id: '99999999-7777-0000-0000-000000000001',
     hub_name: 'QuorumEditV1',
+    partition_count: 4,
     storage_account: prefix + 'qjobs',
     database_host: prefix + '-postgres.postgres.database.azure.com',
     database_name: 'aidlc',

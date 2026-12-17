@@ -130,6 +130,7 @@ test('denied, missing, incomplete or redirected evidence cannot authorize a drai
     { database_host: 'other' },
     { storage_account: 'other' },
     { hub_name: 'another/route' },
+    ...[undefined, 0, 1.5, '4', 17].map((partition_count) => ({ partition_count })),
   ]) {
     const { state, options, check } = fixture();
     options.env.QUORUM_DRAIN_BINDING = JSON.stringify({ ...verifier, ...change });

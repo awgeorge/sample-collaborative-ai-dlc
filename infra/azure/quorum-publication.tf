@@ -137,6 +137,17 @@ resource "azurerm_role_assignment" "quorum_drain_instances" {
   }
 }
 
+# Inventory and metadata require queues/read. Scope Reader to the dedicated
+# queue service. No message DataActions, storage account keys or other hosts.
+resource "azurerm_role_assignment" "quorum_drain_queues" {
+  count                = local.quorum_drain ? 1 : 0
+  scope                = "${azurerm_storage_account.quorum["jobs"].id}/queueServices/default"
+  role_definition_name = "Reader"
+  principal_id         = var.quorum_drain_verifier.object_id
+  principal_type       = "ServicePrincipal"
+  depends_on           = [azurerm_role_assignment.quorum_drain_instances]
+}
+
 resource "azurerm_role_assignment" "quorum_drain_sessions" {
   for_each             = local.quorum_drain ? azurerm_role_assignment.quorum_executor : {}
   scope                = each.value.scope
@@ -154,10 +165,11 @@ output "quorum_drain" {
     tenant_id       = var.tenant_id
     client_id       = var.quorum_drain_verifier.client_id
     hub_name        = var.quorum_host.hub_name
+    partition_count = var.quorum_host.partition_count
     storage_account = azurerm_storage_account.quorum["jobs"].name
     database_host   = azurerm_postgresql_flexible_server.platform.fqdn
     database_name   = azurerm_postgresql_flexible_server_database.platform.name
     database_user   = "${var.name}-quorum-drain"
   }
-  depends_on = [azurerm_role_assignment.quorum_drain_sessions]
+  depends_on = [azurerm_role_assignment.quorum_drain_sessions, azurerm_role_assignment.quorum_drain_queues]
 }

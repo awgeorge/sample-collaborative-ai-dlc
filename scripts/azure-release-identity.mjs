@@ -47,6 +47,9 @@ export function drainTarget(binding, verifier) {
     verifier.database_name !== 'aidlc' ||
     verifier.database_user !== prefix + '-quorum-drain' ||
     verifier.storage_account !== prefix + 'qjobs' ||
+    !Number.isInteger(verifier.partition_count) ||
+    verifier.partition_count < 1 ||
+    verifier.partition_count > 16 ||
     !/^[A-Za-z][A-Za-z0-9]{2,44}$/.test(verifier.hub_name ?? '')
   )
     throw new Error('Unexpected Quorum drain binding');

@@ -76,6 +76,7 @@ run "quorum_is_absent_by_default" {
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
       length(azurerm_storage_container.quorum_releases) == 0 &&
       length(azurerm_role_assignment.quorum_releases) == 0 &&
+      length(azurerm_role_assignment.quorum_drain_queues) == 0 &&
       length(azurerm_role_assignment.quorum_drain_instances) == 0 &&
       length(azurerm_role_assignment.quorum_drain_sessions) == 0 &&
       output.quorum_drain == null &&
@@ -161,12 +162,33 @@ run "host_needs_a_pool" {
   expect_failures = [var.quorum_host]
 }
 
+run "quorum_rejects_excess_partitions" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      partition_count  = 17
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+  }
+  expect_failures = [var.quorum_host]
+}
+
 run "quorum_model_only" {
   command = plan
   variables {
     quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
     quorum_host = {
       hub_name         = "QuorumEditV1"
+      partition_count  = 16
       model_audience   = "66666666-6666-6666-6666-666666666666"
       api_audience     = "77777777-7777-7777-7777-777777777777"
       api_scope        = "access"
@@ -179,6 +201,7 @@ run "quorum_model_only" {
   }
   assert {
     condition = (
+      output.quorum_controller_settings["AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount"] == "16" &&
       length(azurerm_function_app_flex_consumption.quorum) == 1 &&
       length(azurerm_storage_account.quorum) == 2 &&
       length(azurerm_subnet_route_table_association.quorum_host) == 0 &&
@@ -367,6 +390,11 @@ run "quorum_private_host" {
       output.quorum_drain.client_id == var.quorum_drain_verifier.client_id &&
       output.quorum_drain.database_user == "aidlctest-quorum-drain" &&
       output.quorum_drain.hub_name == var.quorum_host.hub_name &&
+      output.quorum_drain.partition_count == 4 &&
+      !contains(keys(output.quorum_controller_settings), "AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount") &&
+      azurerm_role_assignment.quorum_drain_queues[0].role_definition_name == "Reader" &&
+      azurerm_role_assignment.quorum_drain_queues[0].scope == "${azurerm_storage_account.quorum["jobs"].id}/queueServices/default" &&
+      azurerm_role_assignment.quorum_drain_queues[0].principal_id == var.quorum_drain_verifier.object_id &&
       azurerm_role_assignment.quorum_drain_instances[0].role_definition_name == "Storage Table Data Reader" &&
       azurerm_role_assignment.quorum_drain_instances[0].principal_id == var.quorum_drain_verifier.object_id &&
       azurerm_role_assignment.quorum_drain_instances[0].scope == "${azurerm_storage_account.quorum["jobs"].id}/tableServices/default/tables/QuorumEditV1Instances" &&
@@ -377,7 +405,7 @@ run "quorum_private_host" {
         role.scope == azurerm_role_assignment.quorum_executor[key].scope
       ])
     )
-    error_message = "Limit the dedicated drain verifier to the hub instance table and configured sessions."
+    error_message = "Limit the dedicated drain verifier to the hub instance table, queue metadata and configured sessions."
   }
   assert {
     condition = (
