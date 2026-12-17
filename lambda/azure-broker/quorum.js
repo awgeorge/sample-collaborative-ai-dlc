@@ -1,5 +1,5 @@
 import { createQuorumCallerVerifier } from '../shared/platform/azure/identity.js';
-import { createCopilotAuthorization } from '../shared/platform/copilot-authorization.js';
+import { createCopilotLeaseIssuer } from '../shared/platform/copilot-authorization.js';
 import { readHttpJson } from '../shared/platform/http.js';
 
 const reply = (status) => ({ status, headers: { 'Cache-Control': 'no-store' } });
@@ -16,7 +16,7 @@ export function createQuorumModelApi({
   if (typeof invokeIsolated !== 'function')
     throw new TypeError('An isolated Copilot runner is required');
   const verify = createQuorumCallerVerifier(identity);
-  const authorization = createCopilotAuthorization({
+  const issueLease = createCopilotLeaseIssuer({
     ...copilot,
     now,
     authorizeInvocation: activities.authorizeQuorumInvocation,
@@ -27,7 +27,7 @@ export function createQuorumModelApi({
     if (!(await verify(request.headers.get('authorization')))) return reply(403);
     try {
       const grant = await readHttpJson(request, 4 * 1024 * 1024);
-      const lease = await authorization.lease(grant);
+      const lease = await issueLease(grant);
       // Recheck the actor and atomically consume the claim after redeeming
       // the secret, before any model invocation can start.
       await activities.startQuorumInvocation(grant);

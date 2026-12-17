@@ -32,7 +32,7 @@ export async function createAzurePlatform({
   const platform = await createPostgresPlatform({
     ...options,
     provider: 'azure',
-    quorum: quorumDispatch?.profile,
+    ...(quorumDispatch ? { quorum: quorumDispatch.profile } : {}),
     blobs: blobStore,
     businessRoles:
       businessRoleMappings === undefined

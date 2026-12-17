@@ -5,14 +5,20 @@ import path from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const target = process.argv[2] ?? 'azure-api';
-if (!['azure-api', 'azure-broker', 'yjs-azure'].includes(target))
+if (!['azure-api', 'azure-broker', 'azure-quorum', 'yjs-azure'].includes(target))
   throw new Error('Unknown Azure package target');
 const yjs = target === 'yjs-azure';
-const owner = yjs ? 'yjs-server' : target;
-const directory = path.join(root, `lambda/${owner}/.build`, ...(yjs ? ['azure'] : []));
+const quorum = target === 'azure-quorum';
+const owner = yjs ? 'yjs-server' : quorum ? 'azure-broker' : target;
+const entry = yjs ? 'server-azure.js' : quorum ? 'quorum-host.js' : 'index.js';
+const directory = path.join(
+  root,
+  `lambda/${owner}/${quorum ? '.build-quorum' : '.build'}`,
+  ...(yjs ? ['azure'] : []),
+);
 await mkdir(directory, { recursive: true });
 const result = await build({
-  entryPoints: [path.join(root, `lambda/${owner}/${yjs ? 'server-azure.js' : 'index.js'}`)],
+  entryPoints: [path.join(root, `lambda/${owner}/${entry}`)],
   bundle: true,
   platform: 'node',
   target: 'node22',

@@ -289,11 +289,8 @@ async function service(f) {
     identity: { tenantId, audience, clientId, keySet: publicKey },
     activities: (await f.open()).controllerActivities,
     copilot: {
-      clientId: profile.oauthClientId,
       repository: accounts,
       secrets,
-      clientSecretReference: { name: 'unused', version: 'fixture' },
-      redirectUri: 'https://app.example.invalid/auth/copilot/callback',
     },
     invokeIsolated,
     now: f.now,

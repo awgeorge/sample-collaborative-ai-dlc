@@ -251,57 +251,68 @@ export function createCopilotAuthorization({
       const current = await repository.get(requireIdentifier(userId, 'userId'));
       return connectedCopilotBinding(current, now());
     },
-    async lease(invocationGrant) {
-      if (typeof authorizeInvocation !== 'function')
-        throw new PlatformError(
-          'COPILOT_BROKER_NOT_CONFIGURED',
-          'Verified invocation authorization is required',
-          503,
-        );
-      const {
-        binding,
-        userId: authorizedUserId,
-        expiresAt: authorizationExpiresAt,
-      } = await authorizeInvocation(invocationGrant);
-      if (
-        !binding ||
-        binding.version !== 1 ||
-        binding.provider !== 'copilot' ||
-        binding.source !== 'user' ||
-        binding.userId !== authorizedUserId ||
-        typeof binding.oauthClientId !== 'string' ||
-        !Number.isSafeInteger(authorizationExpiresAt) ||
-        authorizationExpiresAt <= now()
-      )
-        throw reconnect();
-      const current = await repository.get(binding.userId);
-      if (
-        !current ||
-        current.status !== 'connected' ||
-        Object.entries(publicBinding(current)).some(([name, value]) => binding[name] !== value) ||
-        (current.expiresAt && current.expiresAt <= now())
-      )
-        throw reconnect();
-      const token = await secrets.get(current.secretReference);
-      const latest = await repository.get(binding.userId);
-      if (!latest || latest.status !== 'connected' || latest.revision !== current.revision)
-        throw reconnect();
-      if (!/^(gho_|ghu_)[A-Za-z0-9_]+$/.test(token)) throw reconnect();
-      const expiresAt = Math.min(
-        now() + 300_000,
-        authorizationExpiresAt,
-        current.expiresAt ?? Infinity,
-      );
-      if (expiresAt <= now()) throw reconnect();
-      return normalizeCredentialLease({
-        version: 1,
-        material: { type: 'github-user-token', value: token },
-        expiresAt,
-        authorizationExpiresAt,
-      });
-    },
+    lease: createCopilotLeaseIssuer({ repository, secrets, now, authorizeInvocation }),
     async revoke(userId, expectedRevision) {
       await repository.revoke({ userId: requireIdentifier(userId, 'userId'), expectedRevision });
     },
+  };
+}
+
+// A private model host needs redemption only. It never needs an OAuth client
+// secret or permission to initiate consent, replace or revoke connections.
+export function createCopilotLeaseIssuer({
+  repository,
+  secrets,
+  now = Date.now,
+  authorizeInvocation,
+}) {
+  return async (invocationGrant) => {
+    if (typeof authorizeInvocation !== 'function')
+      throw new PlatformError(
+        'COPILOT_BROKER_NOT_CONFIGURED',
+        'Verified invocation authorization is required',
+        503,
+      );
+    const {
+      binding,
+      userId: authorizedUserId,
+      expiresAt: authorizationExpiresAt,
+    } = await authorizeInvocation(invocationGrant);
+    if (
+      !binding ||
+      binding.version !== 1 ||
+      binding.provider !== 'copilot' ||
+      binding.source !== 'user' ||
+      binding.userId !== authorizedUserId ||
+      typeof binding.oauthClientId !== 'string' ||
+      !Number.isSafeInteger(authorizationExpiresAt) ||
+      authorizationExpiresAt <= now()
+    )
+      throw reconnect();
+    const current = await repository.get(binding.userId);
+    if (
+      !current ||
+      current.status !== 'connected' ||
+      Object.entries(publicBinding(current)).some(([name, value]) => binding[name] !== value) ||
+      (current.expiresAt && current.expiresAt <= now())
+    )
+      throw reconnect();
+    const token = await secrets.get(current.secretReference);
+    const latest = await repository.get(binding.userId);
+    if (!latest || latest.status !== 'connected' || latest.revision !== current.revision)
+      throw reconnect();
+    if (!/^(gho_|ghu_)[A-Za-z0-9_]+$/.test(token)) throw reconnect();
+    const expiresAt = Math.min(
+      now() + 300_000,
+      authorizationExpiresAt,
+      current.expiresAt ?? Infinity,
+    );
+    if (expiresAt <= now()) throw reconnect();
+    return normalizeCredentialLease({
+      version: 1,
+      material: { type: 'github-user-token', value: token },
+      expiresAt,
+      authorizationExpiresAt,
+    });
   };
 }

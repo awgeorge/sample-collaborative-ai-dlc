@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { azureQuorumConfiguration, quorumTaskHub } from '../../../azure-api/config.js';
+import { registerQuorumModelHost } from '../../../azure-broker/quorum-host.js';
 import { registerPlatformApi } from '../../../azure-api/functions.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -279,4 +280,49 @@ it('enables only an explicit private model origin and pins both the endpoint and
     { COPILOT_OAUTH_CLIENT_ID: 'other' },
   ])
     expect(azureQuorumConfiguration({ ...env, ...change }).profile.route).not.toBe(route);
+});
+
+it('registers only the private model route with a separate identity and an explicit isolated runner', async () => {
+  const env = {
+    PLATFORM_PROVIDER: 'azure',
+    AZURE_QUORUM_ENABLED: 'true',
+    AZURE_WORKFLOW_VERSION: 'test',
+    AZURE_RUNTIME_PROFILE: 'test',
+    AZURE_CONTROL_CLIENT_ID: randomUUID(),
+    AZURE_QUORUM_CLIENT_ID: randomUUID(),
+    ENTRA_TENANT_ID: randomUUID(),
+    ENTRA_API_AUDIENCE: randomUUID(),
+    ENTRA_API_SCOPE: 'access',
+    ENTRA_PLATFORM_ADMIN_ROLE: 'admin',
+    QUORUM_HUB_NAME: 'EditHubV1',
+    QUORUM_STORAGE_ACCOUNT: 'jobs1',
+    COPILOT_OAUTH_CLIENT_ID: 'consent',
+    QUORUM_MODEL_ORIGIN: 'https://model.example.invalid',
+    QUORUM_MODEL_AUDIENCE: randomUUID(),
+    AZURE_POSTGRES_URL: 'postgres://user@database.invalid/test',
+    AZURE_BLOB_ENDPOINT: 'https://test.blob.core.windows.net',
+    AZURE_KEY_VAULT_URL: 'https://test.vault.azure.net',
+  };
+  const http = vi.spyOn(app, 'http').mockImplementation(() => {});
+  const hook = vi.spyOn(app.hook, 'appTerminate').mockImplementation(() => {});
+  const invokeIsolated = vi.fn();
+  await expect(registerQuorumModelHost({ env, pool })).rejects.toThrow('isolated');
+  await expect(
+    registerQuorumModelHost({
+      env: { ...env, AZURE_QUORUM_CLIENT_ID: env.AZURE_CONTROL_CLIENT_ID },
+      pool,
+      invokeIsolated,
+    }),
+  ).rejects.toThrow('separate');
+  expect(http).not.toHaveBeenCalled();
+  await registerQuorumModelHost({ env, pool, invokeIsolated });
+  expect(http).toHaveBeenCalledOnce();
+  const [, options] = http.mock.calls[0];
+  expect(options).toMatchObject({ methods: ['POST'], route: 'quorum/invoke' });
+  const res = await options.handler(
+    new Request(env.QUORUM_MODEL_ORIGIN + '/api/quorum/invoke', { method: 'POST' }),
+  );
+  expect(res.status).toBe(403);
+  expect(invokeIsolated).not.toHaveBeenCalled();
+  await hook.mock.calls[0][0]();
 });

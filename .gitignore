@@ -65,6 +65,7 @@ mise.toml
 
 lambda/dist
 lambda/*/.build/
+lambda/azure-broker/.build-quorum/
 test/fixtures/oidc-idp/.role-claim.zip
 
 # Documentation build output
