@@ -44,6 +44,8 @@ beforeEach(async () => {
         case 'junk': console.log('invalid'); break;
         case 'invalid-utf8': process.stdout.write(Buffer.from([255])); break;
         case 'overflow': process.stdout.write(' '.repeat(9 * 1024 * 1024)); break;
+        case 'mcp': emit({ type: 'session.mcp_servers_loaded', data: { servers: [{ status: 'connected' }] } }); break;
+        case 'model-failure': emit({ type: 'model.call_final_result', data: { result: 'error' } }); break;
         case 'tool': emit({ type: 'tool.execution_start' }); break;
         case 'request': message.data.toolRequests = [{}]; break;
         case 'switched': emit({ type: 'assistant.usage', data: { model: 'other' } }); break;
@@ -104,7 +106,7 @@ it('gives concurrent users fresh private directories, only their token, and a to
       expect.arrayContaining([
         '--model',
         'pinned-1.2',
-        '--available-tools',
+        '--available-tools=ask_user',
         '--disable-builtin-mcps',
         '--no-custom-instructions',
         '--no-remote-export',
@@ -125,6 +127,8 @@ it.each([
   'invalid-utf8',
   'overflow',
   'tool',
+  'mcp',
+  'model-failure',
   'request',
   'switched',
   'error',

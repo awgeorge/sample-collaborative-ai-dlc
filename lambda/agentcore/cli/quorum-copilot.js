@@ -18,11 +18,14 @@ const args = [
   '--no-remote-export',
   '--no-bash-env',
   '--disable-builtin-mcps',
-  '--available-tools',
+  // In the pinned CLI an empty list restores the default tools. Restrict
+  // the list to the one tool disabled independently by --no-ask-user.
+  '--available-tools=ask_user',
   '--deny-tool=shell',
   '--deny-tool=write',
   '--deny-tool=read',
   '--deny-tool=url',
+  '--deny-tool=memory',
   '--secret-env-vars=COPILOT_GITHUB_TOKEN',
   '--disallow-temp-dir',
   '--no-color',
@@ -49,6 +52,10 @@ function parseTurn(bytes, model) {
       type === 'session.error' ||
       type === 'session.resume' ||
       type === 'session.model_change' ||
+      (type === 'model.call_finished' && data?.outcome !== 'success') ||
+      (type === 'model.call_final_result' && data?.result !== 'success') ||
+      (type === 'session.mcp_servers_loaded' &&
+        data?.servers?.some((server) => server.status !== 'disabled')) ||
       data?.toolRequests?.length ||
       (data?.model && data.model !== model)
     )
