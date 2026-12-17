@@ -11,7 +11,18 @@ import { azureApiConfiguration, azureQuorumConfiguration } from '../lambda/azure
 import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
+import { deploymentSites } from './deploy-azure-functions.mjs';
+
 function verifyQuorumPlan(plan) {
+  const sites = deploymentSites(plan.output_changes.quorum_deployment.after);
+  for (const { id, identity } of sites) {
+    const site = plan.resource_changes.find(
+      (resource) =>
+        resource.type === 'azurerm_function_app_flex_consumption' &&
+        resource.change.after.id === id,
+    );
+    assert.equal(site.change.after.storage_user_assigned_identity_id, identity);
+  }
   const deployment = plan.resource_changes.find(
     (resource) =>
       resource.type === 'azurerm_resource_group_template_deployment' && resource.name === 'quorum',
