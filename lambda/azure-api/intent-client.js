@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { OrchestrationRuntimeStatus as Status } from 'durable-functions';
-import { intentScope, intentKey } from '../shared/platform/intent-workflow.js';
+import { intentScope, intentKey, intentSignalId } from '../shared/platform/intent-workflow.js';
 import { lookup } from './durable-status.js';
 
 export const intentOrchestrator = 'intent-run-v1';
@@ -19,6 +19,8 @@ export function intentRoute(taskHub) {
     .digest('hex');
 }
 
+const active = (state) => ['CREATED', 'RUNNING', 'WAITING'].includes(state);
+
 export function createIntentClient({ client, taskHub, intent }) {
   const route = intentRoute(taskHub);
   if (client.taskHubName !== taskHub.name) return undefined;
@@ -26,8 +28,9 @@ export function createIntentClient({ client, taskHub, intent }) {
     intentRoute: route,
     async signal({ id, name, executionId, runId, payload }) {
       const start = name === 'intent-start';
+      const cancel = name === 'intent-cancelled';
       if (
-        (!start && !['intent-stage-completed', 'human-task-answered'].includes(name)) ||
+        (!start && !cancel && !['intent-stage-completed', 'human-task-answered'].includes(name)) ||
         !id ||
         payload?.runId !== runId
       )
@@ -38,14 +41,16 @@ export function createIntentClient({ client, taskHub, intent }) {
         orchestratorRunId: runId,
         route,
       });
-      if (start && id !== intentKey(scope, name, null)) return { accepted: false };
+      if ((start || cancel) && id !== intentSignalId(scope, name)) return { accepted: false };
       if (
         name === 'human-task-answered' &&
         (!payload.humanTaskId || id !== 'answer:' + executionId + ':' + payload.humanTaskId)
       )
         return { accepted: false };
-      const active = async () => (await intent.status(scope)).state === 'RUNNING';
-      if (!(await active())) return { accepted: true };
+      const state = async () => (await intent.status(scope)).state;
+      const before = await state();
+      if (cancel && active(before)) return { accepted: false };
+      if (!active(before) && !(cancel && before === 'CANCELLED')) return { accepted: true };
       const instanceId = intentInstanceId(scope);
       const matches = (status) =>
         status?.instanceId === instanceId &&
@@ -55,19 +60,20 @@ export function createIntentClient({ client, taskHub, intent }) {
       if (!status) {
         // Only the committed start may create an instance. A wake that beats
         // its start is retried and the first activity also sees its outcome.
-        if (!start) return { accepted: false };
+        if (!start) return { accepted: cancel };
         const created = await client.startNew(intentOrchestrator, { instanceId, input: scope });
         return { accepted: created === instanceId };
       }
       if (!matches(status)) return { accepted: false };
-      if (status.runtimeStatus === Status.Pending) return { accepted: start };
-      if (status.runtimeStatus !== Status.Running) return { accepted: !(await active()) };
+      if (status.runtimeStatus === Status.Pending) return { accepted: start || cancel };
+      if (status.runtimeStatus !== Status.Running) return { accepted: !active(await state()) };
       if (start) return { accepted: true };
       // No callback tokens, answer bodies or stage results enter the hub.
       await client.raiseEvent(instanceId, intentWake, { id: intentKey(scope, 'wake', id) });
       const after = await lookup(client, instanceId);
       return {
-        accepted: (matches(after) && after.runtimeStatus === Status.Running) || !(await active()),
+        accepted:
+          (matches(after) && after.runtimeStatus === Status.Running) || !active(await state()),
       };
     },
   };

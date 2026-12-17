@@ -507,3 +507,67 @@ it('refuses another route’s gate and cannot mix the dedicated Quorum and inten
   expect((await f.execution.getHumanTask(f.executionId, task)).status).toBe('pending');
   expect(h.client.raiseEvent).not.toHaveBeenCalled();
 });
+
+it('cancels before delivery without ever creating an instance', async () => {
+  const f = await fixture();
+  const h = await host(f);
+  await f.intent.schedule(f.scope);
+  expect(await f.intent.status(f.scope)).toEqual({ state: 'CREATED' });
+  expect(await f.intent.cancel(f.scope)).toEqual({ state: 'CANCELLED' });
+  expect(await h.relay()).toEqual({ delivered: 2 });
+  expect(h.client.startNew).not.toHaveBeenCalled();
+  expect(await h.step()).toEqual({ state: 'CANCELLED' });
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+
+it('cancellation supersedes an unanswered question and wakes the host exactly once on retry', async () => {
+  const f = await fixture([{}]);
+  const h = await host(f);
+  await f.intent.schedule(f.scope);
+  await h.relay();
+  await h.step();
+  await h.step();
+  const question = await f.execution.createHumanTask({
+    ...f.worker(),
+    kind: 'question',
+    prompt: 'Still there?',
+  });
+  expect(await f.intent.status(f.scope)).toEqual({ state: 'WAITING' });
+  await Promise.all([f.intent.cancel(f.scope), f.intent.cancel(f.scope)]);
+  expect(await f.read()).toMatchObject({ status: 'CANCELLED', pendingHumanTaskId: null });
+  expect(await f.execution.getHumanTask(f.executionId, question.humanTaskId)).toMatchObject({
+    status: 'superseded',
+  });
+  expect(
+    (await h.post('gates/' + question.humanTaskId + '/answer', { answer: 'late' })).status,
+  ).toBe(409);
+  await expect(
+    f.execution.updateStageState({ ...f.worker(), state: 'SUCCEEDED' }),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await expect(
+    f.intent.completeStage(f.scope, f.result('WAITING_FOR_HUMAN')),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await h.relay()).toEqual({ delivered: 1 });
+  expect(h.client.raiseEvent).toHaveBeenCalledOnce();
+  expect(await h.step()).toEqual({ state: 'CANCELLED' });
+});
+
+it('preserves a committed answer without approving it when cancelled before consumption', async () => {
+  const f = await fixture();
+  await f.start();
+  await f.complete();
+  await f.step();
+  const answer = await f.answer('approve');
+  await f.intent.cancel(f.scope);
+  expect(await f.step()).toEqual({ state: 'CANCELLED' });
+  expect(await f.execution.getHumanTask(f.executionId, answer.humanTaskId)).toEqual(answer);
+  expect(await f.execution.listReceipts(f.executionId)).toEqual([]);
+});
+
+it('cannot cancel the execution that replaced an earlier controller', async () => {
+  const f = await fixture();
+  await f.start();
+  await f.execution.updateExecution({ executionId: f.executionId, orchestratorRunId: 'other' });
+  expect(await f.intent.cancel(f.scope)).toEqual({ state: 'SUPERSEDED' });
+  expect(await f.read()).toMatchObject({ status: 'RUNNING', orchestratorRunId: 'other' });
+});

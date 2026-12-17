@@ -17,6 +17,8 @@ export function intentKey(scope, ...parts) {
     .digest('hex');
 }
 
+export const intentSignalId = (scope, name, callback = null) => intentKey(scope, name, callback);
+
 const unsupported = () =>
   new PlatformError('UNSUPPORTED_INTENT_PLAN', 'Expected a pinned sequential workflow', 409);
 

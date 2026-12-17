@@ -40,7 +40,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
            LEFT JOIN process_records r ON r.execution_id=w.execution_id AND r.record_key='INTENT#'||w.run_id
            WHERE w.delivered_at IS NULL
            AND CASE WHEN $8::text IS NOT NULL THEN
-             NOT $7::boolean AND w.signal_name IN ('intent-start','intent-stage-completed','human-task-answered')
+             NOT $7::boolean AND w.signal_name IN ('intent-start','intent-cancelled','intent-stage-completed','human-task-answered')
              AND e.data->'platform'=$5::jsonb AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
              AND r.data#>>'{scope,route}'=$8 AND r.data#>>'{scope,projectId}'=e.project_id
              AND r.data#>>'{scope,intentId}'=e.execution_id AND r.data#>>'{scope,orchestratorRunId}'=w.run_id
@@ -55,7 +55,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
                  AND q.data->>'workflowRunId'=w.run_id
                  AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $6::text
              )
-             ELSE NOT $7::boolean AND r.record_key IS NULL AND w.signal_name NOT IN ('intent-start','intent-stage-completed') END
+             ELSE NOT $7::boolean AND r.record_key IS NULL AND w.signal_name NOT IN ('intent-start','intent-cancelled','intent-stage-completed') END
            AND ($4::text IS NULL OR w.execution_id=$4)
            AND (lease_until IS NULL OR lease_until<=now()) ORDER BY w.created_at,w.id
            LIMIT $1 FOR UPDATE OF w SKIP LOCKED

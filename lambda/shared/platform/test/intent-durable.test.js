@@ -7,7 +7,7 @@ import {
   intentRoute,
 } from '../../../azure-api/intent-client.js';
 import { registerIntentOrchestration } from '../../../azure-api/intent-orchestrator.js';
-import { intentKey } from '../intent-workflow.js';
+import { intentSignalId } from '../intent-workflow.js';
 
 afterEach(() => vi.restoreAllMocks());
 const taskHub = { name: 'IntentHub', account: 'intenttest' };
@@ -128,7 +128,7 @@ const request = {
   executionId: 'i',
   runId: 'r',
   payload: { projectId: 'p', runId: 'r' },
-  id: intentKey(scope, 'intent-start', null),
+  id: intentSignalId(scope, 'intent-start'),
 };
 const answer = {
   ...request,

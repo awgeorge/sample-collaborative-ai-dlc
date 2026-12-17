@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
-import { intentKey, intentScope, loadIntentPlan } from '../intent-workflow.js';
+import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../intent-workflow.js';
 import { transaction } from './database.js';
 import { checkEditWindow } from './quorum-state.js';
 import { prepareValidation } from './validation-evidence.js';
@@ -15,7 +15,7 @@ async function signal(db, scope, name, callback) {
   await db.query(
     'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
     [
-      intentKey(scope, name, callback),
+      intentSignalId(scope, name, callback),
       scope.intentId,
       scope.orchestratorRunId,
       name,
@@ -203,11 +203,42 @@ export function createIntentWorkflowRepository({
         now,
         type: 'v2.execution.' + status.toLowerCase(),
         actor: 'orchestrator',
-        summary: failureReason ?? 'Workflow completed',
+        summary:
+          failureReason ?? (status === 'CANCELLED' ? 'Workflow cancelled' : 'Workflow completed'),
       }),
       true,
     );
     return { state: status };
+  }
+
+  // Retire only an unanswered task. An answer which won the lock stays in
+  // history, but it can no longer approve work or replace the callback.
+  function cancel(input) {
+    const scope = intentScope(input);
+    return current(scope, async (context) => {
+      const { db, meta, stage, run } = context;
+      if (!['CREATED', 'RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
+      const { executionId, pendingHumanTaskId: id } = meta;
+      if (id) {
+        const gate = await read(executionId, 'HUMAN#' + id, db);
+        if (
+          gate?.orchestratorRunId !== scope.orchestratorRunId ||
+          gate.stageInstanceId !== stage.stageInstanceId ||
+          (gate.stageCallbackId && gate.stageCallbackId !== run.callback)
+        )
+          throw conditionalFailure();
+        if (gate.status === 'pending')
+          await put(db, {
+            ...gate,
+            status: 'superseded',
+            supersededAt: clock(),
+            supersededBy: 'cancel',
+            ...executionTypeStateIndex({ executionId, type: 'HUMAN', state: 'superseded', id }),
+          });
+      }
+      await signal(db, scope, 'intent-cancelled');
+      return finish({ ...context, meta: { ...meta, pendingHumanTaskId: null } }, 'CANCELLED');
+    });
   }
 
   async function inspect(context) {
@@ -351,8 +382,9 @@ export function createIntentWorkflowRepository({
 
   return Object.freeze({
     schedule,
+    cancel,
     completeStage,
     step,
-    status: (input) => current(intentScope(input), () => running),
+    status: (input) => current(intentScope(input), ({ meta }) => ({ state: meta.status })),
   });
 }
