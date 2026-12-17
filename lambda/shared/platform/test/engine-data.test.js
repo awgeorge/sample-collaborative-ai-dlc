@@ -2,9 +2,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { randomUUID, generateKeyPairSync, sign } from 'node:crypto';
 import { createStoreGateway } from '../../engine-data/store-gateway.js';
 import { issueGatewayGrant, verifyGatewayGrant } from '../../gateway-grant.js';
-import { stageInstanceId } from '../../v2-execution-plan.js';
+import { stageInstanceId as planStageInstanceId } from '../../v2-execution-plan.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPlatform } from '../index.js';
+import { deliverWorkflowSignals } from '../workflow-signals.js';
 
 let pool, platform;
 const keys = generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -32,11 +33,11 @@ afterAll(async () => {
 });
 const fixture = async ({ claimed = true } = {}) => {
   const executionId = randomUUID();
-  const instanceId = stageInstanceId('workflow@1', 'stage');
+  const instanceId = planStageInstanceId('workflow@1', 'stage');
   const scope = {
     mode: 'stage',
     executionId,
-    projectId: 'scope-project',
+    projectId: randomUUID(),
     intentId: executionId,
     stageId: 'stage',
     orchestratorRunId: 'run-1',
@@ -168,6 +169,115 @@ it('binds gate sensor evidence to the signed callback and the stored attempt', a
   expect(runs).toHaveLength(1);
   expect(runs[0]).not.toHaveProperty('stageCallbackId');
   expect(runs[0]).not.toHaveProperty('orchestratorRunId');
+});
+
+it('carries a signed sensor result through human override, delivery, receipt and learning', async () => {
+  const f = await fixture();
+  const { executionId, grant, ownership } = f;
+  const { projectId, intentId } = f.scope;
+  const { stageInstanceId, stageCallbackId, orchestratorRunId } = ownership;
+  const gateway = f.gateway();
+  const controller = platform.controllerActivities;
+  const task = {
+    projectId,
+    intentId,
+    executionId,
+    stageInstanceId,
+    orchestratorRunId,
+    humanTaskId: randomUUID(),
+  };
+  const input = { ...task, attempt: 0 };
+  await platform.knowledge.createProject({ projectId, name: 'Review' });
+  await platform.knowledge.ensureIntent({ projectId, intentId, title: 'Signed worker' });
+  expect(
+    await gateway({
+      op: 'store.recordSensorRun',
+      grant,
+      args: [
+        {
+          executionId,
+          stageInstanceId,
+          sensorId: 'lint',
+          kind: 'script',
+          severity: 'blocking',
+          plane: 'gate',
+          applicability: 'APPLICABLE',
+          held: true,
+          result: 'FAIL',
+          detail: { reason: 'Unused import' },
+        },
+      ],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await gateway({
+      op: 'store.updateStageState',
+      grant,
+      args: [{ executionId, stageInstanceId, ownership, state: 'SUCCEEDED' }],
+    }),
+  ).toMatchObject({ ok: true });
+  await controller.openEngineGate({
+    ...input,
+    kind: 'validation',
+    learningsRitual: true,
+    validation: {
+      stageCallbackId,
+      policy: {},
+      outputArtifacts: [],
+      sensors: [{ sensorId: 'lint', severity: 'blocking', fireOn: 'gate' }],
+    },
+  });
+  const decision = {
+    executionId,
+    humanTaskId: task.humanTaskId,
+    answeredBy: 'reviewer',
+    status: 'answered',
+  };
+  expect(await platform.execution.answerHumanTask({ ...decision, answer: 'approve' })).toBeNull();
+  const answer = {
+    decision: 'override-and-approve',
+    reason: 'Known exception',
+    learnings: 'Review generated imports.',
+  };
+  await platform.execution.answerHumanTask({ ...decision, answer });
+  const delivery = await deliverWorkflowSignals({
+    executionId,
+    outbox: platform.outbox,
+    workflow: {
+      async signal({ runId, payload }) {
+        if (runId !== orchestratorRunId || payload.humanTaskId !== task.humanTaskId)
+          return { accepted: false };
+        await controller.resumeHumanTask(task);
+        return { accepted: true };
+      },
+    },
+  });
+  expect(delivery.delivered).toBe(1);
+  await controller.recordStageApproval(input);
+  await controller.recordGateLearning(input);
+  for (const kind of ['sensor-override', 'stage-approval']) {
+    expect(
+      await gateway({
+        op: 'store.getReceipt',
+        grant,
+        args: [executionId, { kind, stageInstanceId, attempt: 0 }],
+      }),
+    ).toMatchObject({
+      ok: true,
+      result: {
+        kind,
+        decidedBy: 'reviewer',
+        choice: answer.decision,
+        detail:
+          kind === 'stage-approval'
+            ? { learnings: 'offered' }
+            : { reason: answer.reason, sensorIds: ['lint'] },
+      },
+    });
+  }
+  expect(await platform.knowledge.getLearningRules({ projectId, intentId })).toMatchObject([
+    { content: answer.learnings, recorded_by: 'reviewer' },
+  ]);
 });
 
 it('fences a late output atomically when cancellation lands after gateway authorization', async () => {
