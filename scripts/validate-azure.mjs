@@ -20,6 +20,7 @@ const run = (args) =>
 try {
   for (const name of [
     'main.tf',
+    'quorum.tf',
     'variables.tf',
     'outputs.tf',
     'versions.tf',

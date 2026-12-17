@@ -64,3 +64,65 @@ run "foundation_is_private_and_passwordless" {
     error_message = "The image registry must not expose admin passwords or public access."
   }
 }
+
+run "quorum_is_absent_by_default" {
+  command = plan
+  assert {
+    condition = (
+      length(azurerm_resource_group_template_deployment.quorum) == 0 &&
+      length(azurerm_user_assigned_identity.quorum) == 0 &&
+      length(azurerm_user_assigned_identity.quorum_pull) == 0 &&
+      length(azurerm_container_app_environment.quorum) == 0 &&
+      length(azurerm_key_vault_key.quorum) == 0
+    )
+    error_message = "The default foundation must contain no Quorum sessions or identities."
+  }
+}
+
+run "quorum_qualification" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+  }
+
+  assert {
+    condition = (
+      azurerm_container_app_environment.quorum["private"].internal_load_balancer_enabled &&
+      azurerm_container_app_environment.quorum["private"].public_network_access == "Disabled" &&
+      !azurerm_subnet.quorum_pool["private"].default_outbound_access_enabled &&
+      azurerm_key_vault_key.quorum["private"].curve == "P-256" &&
+      azurerm_key_vault_key.quorum["private"].name != azurerm_key_vault_key.gateway.name &&
+      azurerm_role_assignment.quorum_executor["private"].role_definition_name == "Azure ContainerApps Session Executor" &&
+      azurerm_role_assignment.quorum_pull["private"].role_definition_name == "AcrPull"
+    )
+    error_message = "Keep the pool internal with a dedicated signing key, pull and executor roles."
+  }
+
+  assert {
+    condition = alltrue([for pool in jsondecode(azurerm_resource_group_template_deployment.quorum["private"].template_content).resources : (
+      pool.type == "Microsoft.App/sessionPools" &&
+      pool.identity.type == "UserAssigned" &&
+      keys(pool.identity.userAssignedIdentities) == ["[parameters('pullIdentity')]"] &&
+      pool.properties.managedIdentitySettings[0].lifecycle == "None" &&
+      pool.properties.managedIdentitySettings[0].identity == pool.properties.customContainerTemplate.registryCredentials.identity &&
+      pool.properties.sessionNetworkConfiguration.status == "EgressDisabled" &&
+      pool.properties.dynamicPoolConfiguration.lifecycleConfiguration.cooldownPeriodInSeconds == 600 &&
+      pool.properties.scaleConfiguration.maxConcurrentSessions == 3 &&
+      pool.properties.scaleConfiguration.readySessionInstances == 0 &&
+      !can(pool.properties.secrets) &&
+      pool.properties.customContainerTemplate.ingress.targetPort == 8080 &&
+      length(pool.properties.customContainerTemplate.containers) == 1 &&
+      pool.properties.customContainerTemplate.containers[0].env == [{ name = "QUORUM_SESSION_PUBLIC_KEY", value = "[parameters('publicKey')]" }] &&
+      strcontains(pool.properties.customContainerTemplate.containers[0].image, "/quorum-worker@${var.quorum.worker_digest}")
+    )])
+    error_message = "The pool must run only the pinned worker with a public key and no worker identity or outbound traffic."
+  }
+}
+
+run "quorum_rejects_mutable_image" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "latest", max_sessions = 1 }
+  }
+  expect_failures = [var.quorum]
+}
