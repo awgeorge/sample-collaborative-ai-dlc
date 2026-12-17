@@ -1,12 +1,13 @@
 import { BlockBlobClient } from '@azure/storage-blob';
 import { createHash } from 'node:crypto';
-import { buffer } from 'node:stream/consumers';
 import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { releaseGroup } from './azure-release-identity.mjs';
 import { validateOperations } from './deploy-azure-functions.mjs';
 
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const maxJournalBytes = 16384;
+const strongETag = (value) => typeof value === 'string' && /^"[^"\s]+"$/.test(value);
 
 export function journalTarget(binding) {
   releaseGroup(binding);
@@ -115,6 +116,31 @@ function matches(record, target) {
   );
 }
 
+async function readJournal(response, scope) {
+  const { etag, contentLength, readableStreamBody } = response;
+  if (
+    !strongETag(etag) ||
+    !Number.isSafeInteger(contentLength) ||
+    contentLength < 1 ||
+    contentLength > maxJournalBytes ||
+    !readableStreamBody
+  ) {
+    readableStreamBody?.destroy();
+    throw new Error('Invalid Quorum journal metadata');
+  }
+  const bytes = Buffer.alloc(contentLength);
+  let offset = 0;
+  for await (const chunk of readableStreamBody) {
+    if (offset + chunk.length > contentLength) throw new Error('Oversized Quorum journal');
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (offset !== contentLength) throw new Error('Incomplete Quorum journal');
+  const state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  validateState(state, scope);
+  return state;
+}
+
 // This blob is the serialization point even across runners. A write that
 // loses its response or races another runner must halt before another POST.
 async function openJournal(binding, credential, httpClient) {
@@ -126,28 +152,28 @@ async function openJournal(binding, credential, httpClient) {
   });
   let response;
   try {
-    response = await blob.download(0, undefined, { abortSignal: AbortSignal.timeout(30000) });
+    response = await blob.download(0, undefined, {
+      maxRetryRequests: 0,
+      abortSignal: AbortSignal.timeout(30000),
+    });
   } catch (error) {
     if (error.statusCode !== 404 || error.code !== 'BlobNotFound') throw error;
   }
   let etag = response?.etag;
-  let state = { version: 1, scope, current: null, previous: null, pending: null };
-  if (response) {
-    if (!etag || etag === '*' || !(response.contentLength > 0 && response.contentLength <= 16384))
-      throw new Error('Invalid Quorum journal metadata');
-    const bytes = await buffer(response.readableStreamBody);
-    if (bytes.length !== response.contentLength) throw new Error('Incomplete Quorum journal');
-    state = JSON.parse(bytes);
-    validateState(state, scope);
-  }
+  const state = response
+    ? await readJournal(response, scope)
+    : { version: 1, scope, current: null, previous: null, pending: null };
   async function save(next) {
     validateState(next, scope);
-    const result = await blob.uploadData(Buffer.from(JSON.stringify(next)), {
+    const bytes = Buffer.from(JSON.stringify(next));
+    if (bytes.length > maxJournalBytes) throw new Error('Oversized Quorum journal');
+    const result = await blob.uploadData(bytes, {
       abortSignal: AbortSignal.timeout(30000),
       conditions: etag ? { ifMatch: etag } : { ifNoneMatch: '*' },
       blobHTTPHeaders: { blobContentType: 'application/json' },
     });
-    if (!result.etag || result.etag === '*') throw new Error('Missing Quorum journal version');
+    if (!strongETag(result.etag) || result.etag === etag)
+      throw new Error('Missing Quorum journal version');
     etag = result.etag;
   }
   async function verifyVersion() {

@@ -585,6 +585,43 @@ test('missing, inaccessible or corrupt history cannot silently reset the release
   assert.equal(journal.writes.length, 7);
 });
 
+test('journal reads require one strong ETag and exactly the bounded byte count', async (t) => {
+  const { apps, journal, sent } = await candidate(t);
+  await publishQuorumRelease(apps);
+  const send = journal.sendRequest.bind(journal);
+  const size = Buffer.byteLength(JSON.stringify(journal.state));
+  for (const [headers, error] of [
+    [{ etag: ' * ' }, /journal metadata/],
+    [{ etag: 'W/"old"' }, /journal metadata/],
+    [{ etag: '"one", "two"' }, /journal metadata/],
+    [{ 'content-length': '16385' }, /journal metadata/],
+    [{ 'content-length': String(size - 1) }, /Oversized|Data corruption/],
+    [{ 'content-length': String(size + 1) }, /Incomplete|Data corruption/],
+  ]) {
+    journal.sendRequest = async (request) => {
+      const result = await send(request);
+      Object.assign(result.headers.toJson(), headers);
+      return result;
+    };
+    await assert.rejects(publishQuorumRelease(apps), error);
+  }
+  assert.equal(journal.version, 7);
+  assert.deepEqual(sent, targets);
+});
+
+test('a missing conditional write acknowledgement stops before submitting the ZIP', async (t) => {
+  const { apps, journal, sent } = await candidate(t);
+  const send = journal.sendRequest.bind(journal);
+  journal.sendRequest = async (request) => {
+    const response = await send(request);
+    if (request.method === 'PUT') response.headers.toJson().etag = ' * ';
+    return response;
+  };
+  await assert.rejects(publishQuorumRelease(apps), /Missing Quorum journal version/);
+  assert.equal(journal.state.pending.operations[0].operation, null);
+  assert.deepEqual(sent, []);
+});
+
 test('a late activation prevents committing a receipt even after all three operations succeeded', async (t) => {
   const { journal, apps, sent } = await candidate(t, {
     changeSite(site, uploads) {
