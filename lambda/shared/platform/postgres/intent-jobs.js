@@ -114,7 +114,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
   }
 
   // Lock execution before job throughout. Never hold either during I/O.
-  function prepare(ticket, { probe, challenge, reservation, failed = false } = {}) {
+  function prepare(ticket, { probe, challenge, claimHash, reservation, failed = false } = {}) {
     return transaction(pool, async (db) => {
       const { meta, run } = await load(db, ticket.scope);
       const job = await locked(db, ticket);
@@ -164,7 +164,9 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       }
       if (challenge !== undefined) {
         if (job.state !== 'queued' || !/^[a-f0-9]{64}$/.test(challenge)) throw conditionalFailure();
-        return { job: await put(db, { ...job, state: 'sent', challenge }) };
+        if (run.copilot ? !/^[a-f0-9]{64}$/.test(claimHash) : claimHash !== undefined)
+          throw conditionalFailure();
+        return { job: await put(db, { ...job, state: 'sent', challenge, claimHash }) };
       }
       let approvalGuidance;
       if (job.state === 'queued' && run.index > 0) {
@@ -211,6 +213,8 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       !isDeepStrictEqual(run.scope, job.scope) ||
       run.workerProfile !== job.profile ||
       !checkpoint.ref ||
+      (run.copilot &&
+        (!job.redeemedAt || (checkpoint.cliSessionId && checkpoint.cli !== 'copilot'))) ||
       !job.reservation ||
       job.reservation.sha256 !== checkpoint.sha256 ||
       job.reservation.bytes !== checkpoint.bytes ||

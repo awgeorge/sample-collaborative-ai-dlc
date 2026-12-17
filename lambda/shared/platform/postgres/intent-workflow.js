@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
 import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../intent-workflow.js';
+import { captureIntentCopilot } from './intent-copilot.js';
 import { createIntentJobs, dispatchFor } from './intent-jobs.js';
 import { transaction } from './database.js';
 import { checkEditWindow } from './quorum-state.js';
@@ -75,9 +76,13 @@ export function createIntentWorkflowRepository({
         [scope.intentId],
       );
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+      const copilot =
+        meta.agentCli === 'copilot'
+          ? await captureIntentCopilot(db, meta, Date.parse(clock()))
+          : undefined;
       await put(
         db,
-        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0 },
+        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
         true,
       );
       await signal(db, scope, 'intent-start');

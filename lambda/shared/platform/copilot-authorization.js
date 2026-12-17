@@ -272,6 +272,7 @@ export function createCopilotLeaseIssuer({
   secrets,
   now = Date.now,
   authorizeInvocation,
+  consumeInvocation,
 }) {
   return async (invocationGrant) => {
     if (typeof authorizeInvocation !== 'function')
@@ -315,11 +316,16 @@ export function createCopilotLeaseIssuer({
       current.expiresAt ?? Infinity,
     );
     if (expiresAt <= now()) throw reconnect();
-    return normalizeCredentialLease({
+    const lease = normalizeCredentialLease({
       version: 1,
       material: { type: 'github-user-token', value: token },
       expiresAt,
       authorizationExpiresAt,
     });
+    // The private stage broker rechecks the active callback and the actual
+    // secret revision after vault I/O. A lost reply cannot issue a second lease.
+    if (consumeInvocation) await consumeInvocation(invocationGrant, current.revision);
+    if (lease.expiresAt <= now()) throw reconnect();
+    return lease;
   };
 }

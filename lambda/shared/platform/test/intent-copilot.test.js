@@ -1,0 +1,167 @@
+import { createHash, generateKeyPairSync, sign, randomBytes, randomUUID } from 'node:crypto';
+import { beforeAll, afterAll, it, expect } from 'vitest';
+import { createDatabase } from '../postgres/database.js';
+import { createPostgresPlatform } from '../postgres/index.js';
+import { issueGatewayGrant, gatewayPolicyDigest } from '../../gateway-grant.js';
+import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
+import { copilotFixture } from './intent-copilot-fixture.js';
+
+let pool, platform;
+const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+beforeAll(async () => {
+  pool = createDatabase({
+    provider: 'local',
+    connectionString: process.env.PLATFORM_TEST_DATABASE,
+  });
+  platform = await createPostgresPlatform({
+    provider: 'local',
+    pool,
+    blobs: {},
+    binding: {
+      provider: 'local',
+      adapterVersion: 1,
+      schemaVersion: 1,
+      workflowHost: 'local',
+      runtimeProfile: 'local',
+      workflowVersion: randomUUID(),
+    },
+  });
+});
+afterAll(async () => pool?.end());
+
+async function sent() {
+  const f = await copilotFixture(platform, pool);
+  const profile = randomUUID();
+  const { workers } = f.intent;
+  f.dispatch.mockImplementation((input) => workers.accept(input, profile));
+  await f.start();
+  const job = await workers.claim(profile);
+  const claim = randomBytes(32).toString('hex');
+  await workers.prepare(job, {
+    challenge: randomBytes(32).toString('hex'),
+    claimHash: createHash('sha256').update(claim).digest('hex'),
+  });
+  const scope = {
+    ...f.scope,
+    executionId: f.executionId,
+    stageId: job.stageId,
+    stageCallbackId: job.callback,
+    policyDigest: gatewayPolicyDigest(f.call().stage.policy),
+  };
+  const issue = async (overrides) =>
+    issueGatewayGrant(
+      { ...scope, ...overrides },
+      {
+        keyId: 'test',
+        sign: (bytes) => sign('sha256', bytes, privateKey),
+        ttlSeconds: 3600,
+        now: () => Date.parse(job.issuedAt),
+        randomId: () => job.grantId,
+      },
+    );
+  const grant = await issue({});
+  const api = createIntentCopilotApi({
+    pool,
+    binding: platform.binding,
+    oauthClientId: f.oauthClientId,
+    publicKeyFor: async (kid) => (kid === 'test' ? publicKey : null),
+    secrets: f.secrets,
+  });
+  const request = (overrides = {}, headers = {}) =>
+    api(
+      new Request('https://broker.invalid/api/intent/copilot', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({ grant, claim, ...overrides }),
+      }),
+    );
+  return { ...f, job, request, grant, claim, issue };
+}
+
+it('redeems exactly once under concurrency and keeps authorization material out of the job', async () => {
+  const f = await sent();
+  const responses = await Promise.all([f.request(), f.request()]);
+  expect(responses.map((r) => r.status).toSorted()).toEqual([200, 403]);
+  const response = responses.find((r) => r.status === 200);
+  expect(response.headers['Cache-Control']).toBe('no-store');
+  const lease = JSON.parse(response.body);
+  expect(lease.material.value).toBe([...f.tokens.values()][0]);
+  expect(lease.expiresAt).toBeLessThanOrEqual(Date.now() + 300000);
+  const queries = f.secrets.get.mock.calls.length;
+  expect(await f.request()).toMatchObject({ status: 403, body: '{}' });
+  expect(f.secrets.get).toHaveBeenCalledTimes(queries);
+  const row = (await pool.query('SELECT data FROM process_records WHERE record_key=$1', [f.job.sk]))
+    .rows[0].data;
+  expect(row.redeemedAt).toBeTruthy();
+  for (const value of [f.grant, f.claim, lease.material.value, 'secretReference', 'claimHash'])
+    expect(JSON.stringify(row)).not.toContain(value);
+});
+
+it('denies cross-scope and browser requests before secret access', async () => {
+  const f = await sent();
+  for (const input of [
+    { userId: f.userId },
+    { grant: f.grant + 'x' },
+    { claim: 'a'.repeat(64) },
+    ...(await Promise.all(
+      [
+        'orchestratorRunId',
+        'stageId',
+        'projectId',
+        'stageCallbackId',
+        'policyDigest',
+        'unitSlug',
+      ].map(async (name) => ({ grant: await f.issue({ [name]: randomUUID() }) })),
+    )),
+  ])
+    expect((await f.request(input)).status).toBe(403);
+  expect((await f.request({}, { origin: 'https://app.invalid' })).status).toBe(403);
+  expect(f.secrets.get).not.toHaveBeenCalled();
+});
+
+it.each(['cancel', 'revoke', 'rotate', 'retire', 'remove'])(
+  'fences %s during vault access',
+  async (change) => {
+    const f = await sent();
+    const original = [...f.tokens.values()][0];
+    f.secrets.get.mockImplementationOnce(async () => {
+      if (change === 'cancel') await f.intent.cancel(f.scope);
+      if (change === 'revoke') await f.revoke();
+      if (change === 'rotate') await f.connect(1);
+      if (change === 'retire') await platform.grants.retireGrant({ grantId: f.job.grantId });
+      if (change === 'remove') {
+        await f.role(null);
+        await f.role('member');
+      }
+      return original;
+    });
+    expect(await f.request()).toMatchObject({ status: 403, body: '{}' });
+    expect(f.secrets.get).toHaveBeenCalledOnce();
+    if (change === 'remove')
+      expect((await platform.membership.get(f.scope.projectId, f.userId)).membershipRole).toBe(
+        'member',
+      );
+    expect((await f.request()).status).toBe(change === 'rotate' ? 200 : 403);
+  },
+);
+it('allows a rotated token only for the pinned GitHub account and generation', async () => {
+  const f = await sent();
+  const next = await f.connect(1);
+  const response = await f.request();
+  expect(JSON.parse(response.body).material.value).toBe(f.tokens.get(next.secretReference.version));
+  const other = await sent();
+  await other.connect(1, { githubUserId: randomUUID(), connectionId: randomUUID() });
+  expect((await other.request()).status).toBe(403);
+  expect(other.secrets.get).not.toHaveBeenCalled();
+});
+it('refuses an unpinned model, a different starter and a disconnected binding at schedule time', async () => {
+  for (const meta of [
+    { cliModels: { copilot: 'auto' } },
+    { startedBy: randomUUID() },
+    { credentialBinding: null },
+  ]) {
+    const f = await copilotFixture(platform, pool, [{}], meta);
+    await expect(f.start()).rejects.toThrow();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  }
+});
