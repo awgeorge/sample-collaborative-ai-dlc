@@ -32,7 +32,10 @@ run "foundation_is_private_and_passwordless" {
       azurerm_storage_account.artifacts.public_network_access == "Disabled" &&
       azurerm_storage_account.artifacts.shared_access_key_enabled == false &&
       azurerm_storage_account.artifacts.allow_nested_items_to_be_public == false &&
-      azurerm_storage_account.artifacts.blob_properties[0].versioning_enabled == true
+      azurerm_storage_account.artifacts.blob_properties[0].versioning_enabled == true &&
+      azurerm_storage_account.artifacts.blob_properties[0].delete_retention_policy[0].days == var.backup_retention_days &&
+      azurerm_storage_account.artifacts.blob_properties[0].delete_retention_policy[0].permanent_delete_enabled == false &&
+      azurerm_storage_account.artifacts.blob_properties[0].container_delete_retention_policy[0].days == var.backup_retention_days
     )
     error_message = "Artifact storage must be private, versioned and use identity rather than account keys."
   }
@@ -75,6 +78,7 @@ run "quorum_is_absent_by_default" {
       length(azurerm_role_assignment.quorum_publisher) == 0 &&
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
       length(azurerm_storage_container.quorum_releases) == 0 &&
+      length(azurerm_role_definition.quorum_journal) == 0 &&
       length(azurerm_role_assignment.quorum_releases) == 0 &&
       length(azurerm_role_assignment.quorum_drain_queues) == 0 &&
       length(azurerm_role_assignment.quorum_drain_instances) == 0 &&
@@ -286,6 +290,11 @@ run "quorum_private_host" {
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-postgres", fqdn = "aidlctest-postgres.postgres.database.azure.com" }
   }
   override_resource {
+    target          = azurerm_role_definition.quorum_journal[0]
+    override_during = plan
+    values          = { role_definition_resource_id = "/subscriptions/11111111-1111-1111-1111-111111111111/providers/Microsoft.Authorization/roleDefinitions/88888888-0000-0000-0000-000000000099" }
+  }
+  override_resource {
     target          = azurerm_storage_container.quorum_releases[0]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects/blobServices/default/containers/quorum-releases" }
@@ -413,7 +422,14 @@ run "quorum_private_host" {
       azurerm_storage_container.quorum_releases[0].container_access_type == "private" &&
       azurerm_storage_container.quorum_releases[0].storage_account_id == azurerm_storage_account.artifacts.id &&
       azurerm_role_assignment.quorum_releases[0].principal_id == var.deployer_object_id &&
-      azurerm_role_assignment.quorum_releases[0].role_definition_name == "Storage Blob Data Contributor" &&
+      azurerm_role_assignment.quorum_releases[0].role_definition_id == azurerm_role_definition.quorum_journal[0].role_definition_resource_id &&
+      azurerm_role_definition.quorum_journal[0].scope == azurerm_resource_group.platform.id &&
+      length(azurerm_role_definition.quorum_journal[0].permissions) == 1 &&
+      length(azurerm_role_definition.quorum_journal[0].permissions[0].actions) == 0 &&
+      azurerm_role_definition.quorum_journal[0].permissions[0].data_actions == toset([
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+      ]) &&
       azurerm_role_assignment.quorum_releases[0].scope == azurerm_storage_container.quorum_releases[0].id &&
       !contains(keys(azurerm_role_assignment.control_blobs), "quorum-releases") &&
       !contains(keys(output.quorum_worker_publication), "journal_url")
@@ -683,6 +699,7 @@ run "quorum_publisher_before_pool" {
       length(azurerm_resource_group_template_deployment.quorum) == 0 &&
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
       length(azurerm_storage_container.quorum_releases) == 0 &&
+      length(azurerm_role_definition.quorum_journal) == 0 &&
       length(azurerm_role_assignment.quorum_releases) == 0 &&
       output.quorum_worker_publication.client_id == var.quorum_worker_publisher.client_id &&
       toset([for role in azurerm_role_assignment.quorum_publisher : role.role_definition_name]) == toset(["AcrPush", "Reader"]) &&

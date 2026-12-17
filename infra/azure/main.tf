@@ -123,7 +123,8 @@ resource "azurerm_storage_account" "artifacts" {
   blob_properties {
     versioning_enabled = true
     delete_retention_policy {
-      days = var.backup_retention_days
+      days                     = var.backup_retention_days
+      permanent_delete_enabled = false
     }
     container_delete_retention_policy {
       days = var.backup_retention_days

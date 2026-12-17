@@ -72,14 +72,35 @@ resource "azurerm_storage_container" "quorum_releases" {
   name                  = "quorum-releases"
   storage_account_id    = azurerm_storage_account.artifacts.id
   container_access_type = "private"
+
+  # Disabling the hosts or replacing the account must not discard history.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# The publisher lists and reads versions and conditionally overwrites one
+# blob. Storage Blob Data Contributor also grants deletion and is too broad.
+resource "azurerm_role_definition" "quorum_journal" {
+  count             = length(azurerm_storage_container.quorum_releases)
+  name              = "${var.name} Quorum journal writer"
+  scope             = azurerm_resource_group.platform.id
+  assignable_scopes = [azurerm_resource_group.platform.id]
+  permissions {
+    actions = []
+    data_actions = [
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+    ]
+  }
 }
 
 resource "azurerm_role_assignment" "quorum_releases" {
-  count                = length(azurerm_storage_container.quorum_releases)
-  scope                = azurerm_storage_container.quorum_releases[0].id
-  role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = var.deployer_object_id
-  principal_type       = "ServicePrincipal"
+  count              = length(azurerm_storage_container.quorum_releases)
+  scope              = azurerm_storage_container.quorum_releases[0].id
+  role_definition_id = azurerm_role_definition.quorum_journal[0].role_definition_resource_id
+  principal_id       = var.deployer_object_id
+  principal_type     = "ServicePrincipal"
   lifecycle {
     precondition {
       condition = (
