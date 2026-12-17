@@ -85,3 +85,29 @@ export async function registerQuorumModelHost({
     throw error;
   }
 }
+
+// Only the private Functions package calls this at module startup. Resolve
+// the generated hostname from the platform, never from an incoming request.
+export async function startQuorumModelHost({ env = process.env, pool } = {}) {
+  if (env.AZURE_QUORUM_ENABLED === undefined || env.AZURE_QUORUM_ENABLED === 'false') return;
+  const hostname = env.WEBSITE_DEFAULT_HOSTNAME;
+  const origin = 'https://' + hostname;
+  const tokenVault = env.AZURE_COPILOT_TOKEN_VAULT_URL;
+  if (
+    env.AZURE_QUORUM_ENABLED !== 'true' ||
+    !/^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.azurewebsites\.net$/.test(hostname ?? '') ||
+    (env.QUORUM_MODEL_ORIGIN !== undefined && env.QUORUM_MODEL_ORIGIN !== origin) ||
+    !isApplicationId(env.AZURE_BROKER_CLIENT_ID) ||
+    env.AZURE_BROKER_CLIENT_ID.toLowerCase() === env.AZURE_CONTROL_CLIENT_ID?.toLowerCase() ||
+    !tokenVault ||
+    new URL(tokenVault).origin === new URL(env.QUORUM_SESSION_SIGNING_KEY_ID).origin
+  )
+    throw new TypeError(
+      'A private Quorum host with separate identities and token vault is required',
+    );
+  await registerQuorumModelHost({
+    env: { ...env, QUORUM_MODEL_ORIGIN: origin, AZURE_KEY_VAULT_URL: tokenVault },
+    useSessionPool: true,
+    pool,
+  });
+}

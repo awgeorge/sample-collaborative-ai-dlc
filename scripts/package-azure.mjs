@@ -58,7 +58,7 @@ await writeFile(
       name: `aidlc-${target}`,
       private: true,
       type: 'module',
-      main: 'index.js',
+      main: quorum ? 'host.js' : 'index.js',
       dependencies: {
         ...provider.dependencies,
         ...Object.fromEntries(hostDependencies.map((name) => [name, host.dependencies[name]])),
@@ -68,6 +68,13 @@ await writeFile(
     2,
   )}\n`,
 );
+// Functions indexes the hosted entry. Keep the registration library inert
+// for trusted callers that compose an injected runner during a route drain.
+if (quorum)
+  await writeFile(
+    path.join(directory, 'host.js'),
+    "import { startQuorumModelHost } from './index.js';\nawait startQuorumModelHost();\n",
+  );
 if (!yjs)
   await cp(path.join(root, 'lambda/azure-api/host.json'), path.join(directory, 'host.json'));
 await cp(path.join(root, 'lambda/shared/policies'), path.join(directory, 'policies'), {
