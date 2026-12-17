@@ -25,6 +25,7 @@
 //   AIDLC_MCP_GATEWAY_MODE  `passthrough` for the customer tools, else built-in
 //   plus the V2_* scope variables the local server reads.
 import { fileURLToPath } from 'node:url';
+import { privateIntentPost } from '../intent-private-http.js';
 import { governedTools } from '../../shared/platform/intent-session.js';
 import { readHttpJson } from '../../shared/platform/http.js';
 import { createHash, createHmac } from 'node:crypto';
@@ -236,7 +237,7 @@ export const createGatewayPassthroughServer = ({ client }) => {
 
 // The private intent gateway verifies the same grant and session headers.
 // Never follow a redirect, probe a different OAuth endpoint or sign with AWS.
-export function intentGatewayFetch(endpoint, fetcher = fetch) {
+export function intentGatewayFetch(endpoint, fetcher) {
   const target = new URL(endpoint);
   if (
     target.protocol !== 'https:' ||
@@ -246,9 +247,11 @@ export function intentGatewayFetch(endpoint, fetcher = fetch) {
     target.hash
   )
     throw new Error('Invalid intent MCP gateway');
+  const post =
+    fetcher ?? (target.hostname.endsWith('.azurewebsites.net') ? privateIntentPost : fetch);
   return (url, init) => {
     if (String(url) !== target.href) throw new Error('Unexpected intent MCP destination');
-    return fetcher(target.href, {
+    return post(target.href, {
       ...init,
       redirect: 'error',
       credentials: 'omit',

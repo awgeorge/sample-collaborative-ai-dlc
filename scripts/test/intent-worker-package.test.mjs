@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createServer, request } from 'node:https';
+import { privateIntentPost } from '../../lambda/agentcore/intent-private-http.js';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -52,6 +55,8 @@ test('the isolated worker starts from a reproducible standalone context with onl
     { INTENT_BROKER_ORIGIN: env.INTENT_GATEWAY_ORIGIN },
     { INTENT_BROKER_ORIGIN: 'https://user@tokens.azurewebsites.net' },
     { RUNTIME_MCP_CREDENTIALS: 'allow' },
+    { NODE_TLS_REJECT_UNAUTHORIZED: '0' },
+    { NODE_EXTRA_CA_CERTS: '/tmp/untrusted' },
     { IDENTITY_ENDPOINT: 'injected' },
     { AZURE_CLIENT_ID: 'injected' },
     { COPILOT_PROVIDER_BASE_URL: 'injected' },
@@ -104,4 +109,102 @@ test('the isolated worker starts from a reproducible standalone context with onl
   ]);
   await rm(path.join(dir, 'prompts', 'mcp-execution-annex.md'));
   await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+});
+
+test('hosted worker POSTs require private DNS and retain TLS hostname checks without redirects', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'intent-post-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const host = 'gateway.azurewebsites.net';
+  const key = path.join(root, 'key');
+  const cert = path.join(root, 'cert');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=' + host,
+      '-addext',
+      'subjectAltName=DNS:' + host,
+      '-keyout',
+      key,
+      '-out',
+      cert,
+    ],
+    { stdio: 'ignore' },
+  );
+  const ca = await readFile(cert);
+  const calls = [];
+  const server = createServer({ key: await readFile(key), cert: ca }, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    calls.push([req.method, req.headers.host, req.socket.servername, req.url, body]);
+    if (req.url.endsWith('/mcp')) res.writeHead(307, { location: '/api/intent/engine' });
+    else res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const url = 'https://' + host + '/api/intent/engine';
+  const options = {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10000),
+  };
+  const post = (address, destination = url) =>
+    privateIntentPost(destination, options, {
+      resolve(_host, _options, callback) {
+        process.nextTick(callback, null, address);
+      },
+      // Route only the approved test address to loopback, preserving SNI.
+      send(target, settings, reply) {
+        return request(
+          target,
+          {
+            ...settings,
+            port: server.address().port,
+            ca,
+            lookup(name, opts, callback) {
+              settings.lookup(name, opts, (error, ip, family) => {
+                if (error) return callback(error);
+                if (ip !== '10.240.0.8') return callback(new Error('unexpected socket address'));
+                callback(null, '127.0.0.1', family);
+              });
+            },
+          },
+          reply,
+        );
+      },
+    });
+  for (const ip of ['192.0.2.1', '127.0.0.1', '169.254.169.254', '172.32.0.1', '::1'])
+    await assert.rejects(post(ip), /private intent endpoint/);
+  await assert.rejects(post('10.240.0.8', url.replace('gateway.', 'broker.')), {
+    code: 'ERR_TLS_CERT_ALTNAME_INVALID',
+  });
+  assert.deepEqual(calls, []);
+  const result = await post('10.240.0.8');
+  assert.equal(result.headers.get('content-type'), 'application/json');
+  assert.deepEqual(await result.json(), { ok: true });
+  await assert.rejects(post('10.240.0.8', url.replace('/engine', '/mcp')), /request failed/);
+  assert.deepEqual(
+    calls,
+    ['engine', 'mcp'].map((route) => [
+      'POST',
+      host + ':' + server.address().port,
+      host,
+      '/api/intent/' + route,
+      '{}',
+    ]),
+  );
 });

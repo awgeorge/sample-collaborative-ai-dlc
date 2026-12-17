@@ -1,6 +1,7 @@
 import { createPublicKey } from 'node:crypto';
 import { access, constants, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { privateIntentPost } from './intent-private-http.js';
 import { createIntentWorker } from './intent-worker.js';
 import { installProcessGroupShutdown } from './cli/spawn.js';
 import {
@@ -12,11 +13,11 @@ const asset = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 // The trusted worker receives a verification key and routing metadata only.
 // Network and metadata isolation must also be enforced by the session pool.
-export async function loadIntentWorker(env, { fetcher } = {}) {
+export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}) {
   if (
     env.RUNTIME_MCP_CREDENTIALS !== 'gateway_only' ||
     Object.keys(env).some((key) =>
-      /^(?:AZURE_|AWS_|IDENTITY_|MSI_|GITHUB_|GH_|COPILOT_|ENGINE_DATA_FUNCTION$|AIDLC_|NODE_OPTIONS$|LD_PRELOAD$|.*(?:TOKEN|PASSWORD|SECRET|PRIVATE_KEY)$)/i.test(
+      /^(?:AZURE_|AWS_|IDENTITY_|MSI_|GITHUB_|GH_|COPILOT_|ENGINE_DATA_FUNCTION$|AIDLC_|NODE_OPTIONS$|NODE_TLS_REJECT_UNAUTHORIZED$|NODE_EXTRA_CA_CERTS$|LD_PRELOAD$|.*(?:TOKEN|PASSWORD|SECRET|PRIVATE_KEY)$)/i.test(
         key,
       ),
     )
