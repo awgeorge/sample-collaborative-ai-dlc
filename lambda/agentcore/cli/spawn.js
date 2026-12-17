@@ -217,7 +217,11 @@ export const runChild = ({
     }
     // A persona session or a credential-session child leads its own group.
     const detached = (grouped || Boolean(session)) && usesPosixProcessGroups;
-    const mergedEnv = childEnvironment(env, process.env, session?.credentialEnvironment);
+    const mergedEnv = childEnvironment(
+      env,
+      privateOutput ? {} : process.env,
+      session?.credentialEnvironment,
+    );
     const invocationId = randomUUID();
     const toolLogs = privateOutput
       ? null

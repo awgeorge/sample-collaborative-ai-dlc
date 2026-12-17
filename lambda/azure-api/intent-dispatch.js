@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createAzureGrantKeys, keyReference } from '../shared/platform/azure/grants.js';
 import { isSessionPoolOrigin } from '../shared/platform/azure/quorum-configuration.js';
 import { canonicalJson } from '../shared/workflow-checkpoint.js';
@@ -12,6 +12,8 @@ import {
   intentSessionLimit,
 } from '../shared/platform/intent-session.js';
 import { checkContent, validateCheckpoint } from '../shared/platform/intent-checkpoint.js';
+import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
+import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -22,8 +24,12 @@ function ensure(condition) {
 
 // Only the stage command's pinned inputs cross the pool boundary. The
 // worker reads answers and current process state through the signed store.
-function command({ meta, dispatch, validationGateId, approvalGuidance }) {
-  ensure(meta.agentCli === 'codex');
+function command({ meta, dispatch, validationGateId, approvalGuidance }, copilot) {
+  ensure(meta.agentCli === (copilot ? 'copilot' : 'codex'));
+  if (copilot)
+    ensure(
+      isPinnedCopilotModel(meta.cliModels?.copilot) && !hasDirectMcpServers(meta.mcpServersByTier),
+    );
   ensure(!meta.sparseCheckout);
   const payload = {
     ...planProjectionOptions(meta, {}),
@@ -57,7 +63,7 @@ function command({ meta, dispatch, validationGateId, approvalGuidance }) {
     'gitProvider',
     'repoProviders',
     'laneSyncPolicy',
-    'credentialBinding',
+    ...(!copilot ? ['credentialBinding'] : []),
   ])
     if (meta[key] != null) payload[key] = meta[key];
   try {
@@ -106,6 +112,7 @@ export function createAzureIntentDispatcher({
   keyId,
   engineEndpoint,
   modelEndpoint,
+  copilotEndpoint,
   mcpEndpoint,
   runtimeVersion,
   fetcher = fetch,
@@ -116,7 +123,12 @@ export function createAzureIntentDispatcher({
   const workers = platform.controllerActivities.intentWorkflow?.workers;
   const { grants } = platform;
   const key = keyReference(keyId);
-  const endpoints = intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint });
+  const endpoints = intentEndpoints({
+    engineEndpoint,
+    modelEndpoint,
+    copilotEndpoint,
+    mcpEndpoint,
+  });
   if (
     !isSessionPoolOrigin(poolOrigin) ||
     Object.values(endpoints).some((endpoint) => new URL(endpoint).origin === poolOrigin) ||
@@ -188,7 +200,7 @@ export function createAzureIntentDispatcher({
 
   async function start(ticket, context) {
     const { job, dispatch, checkpoint: prior } = context;
-    const payload = command(context);
+    const payload = command(context, Boolean(copilotEndpoint));
     let checkpoint;
     if (prior) {
       ({ checkpoint } = await readSaved(blobs, job.scope, prior, prior.dispatchId));
@@ -230,7 +242,9 @@ export function createAzureIntentDispatcher({
         ttlSeconds: Math.floor((Date.parse(job.deadline) - now) / 1000),
       },
     );
+    const claim = copilotEndpoint ? randomBytes(32).toString('hex') : undefined;
     const input = {
+      claim,
       dispatchId: dispatch.idempotencyKey,
       grant,
       deadline: Math.floor(Date.parse(job.deadline) / 1000) * 1000,
@@ -244,7 +258,10 @@ export function createAzureIntentDispatcher({
     // completely lost start response only permits polling the same session.
     const { challenge } = probe;
     const ack = await post({ ...job, challenge }, 'start', input, async () => {
-      const marked = await workers.prepare(ticket, { challenge });
+      const marked = await workers.prepare(ticket, {
+        challenge,
+        ...(claim ? { claimHash: hash(claim) } : {}),
+      });
       return marked.job.state === 'sent';
     });
     if (!ack) return true;

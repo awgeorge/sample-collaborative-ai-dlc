@@ -2,7 +2,7 @@ import { randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { requireFields, requireIdentifier } from '../shared/platform/contracts.js';
@@ -18,7 +18,12 @@ import { captureIntentCheckpoint, restoreIntentCheckpoint } from './intent-check
 import { getDriver } from './cli/drivers.js';
 import { createGatewayBackend } from './cli/backend-adapters.js';
 import { createCredentialSession } from './credential-session.js';
-import { gatewayOnlyMcp } from '../shared/runtime-mcp-policy.js';
+import { createCopilotCredentialSession } from './cli/copilot-credentials.js';
+import { createIntentCopilotClient } from './cli/intent-copilot-lease.js';
+import { governedCopilot } from './cli/governed-copilot.js';
+import { prepareCopilotConversation } from './cli/copilot-store.js';
+import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
+import { gatewayOnlyMcp, hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { findCodexRollout } from './cli/codex-store.js';
 import { runWithGatewayGrant } from './mcp/gateway-context.js';
 import { createHttpEngineDataInvoke } from './engine-data-http.js';
@@ -59,7 +64,90 @@ async function checkConversation({ cli, cliSessionId, entries }, directory) {
     throw invalid();
 }
 
-async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
+async function codexRuntime({ input, paths, directory, prepareRuntime, signal }) {
+  const { grant, payload, modelEndpoint } = input;
+  if (payload.resumeFrom) await checkConversation(input.checkpoint, paths.conversationDir);
+  const backend = createGatewayBackend({ endpoint: modelEndpoint });
+  const runtime = await prepareRuntime({ payload, grant, signal, ...paths });
+  try {
+    if (
+      typeof runtime.token !== 'string' ||
+      !runtime.token.trim() ||
+      !Number.isSafeInteger(runtime.expiresAt) ||
+      runtime.expiresAt <= Date.now() ||
+      runtime.expiresAt > input.deadline
+    )
+      throw invalid();
+    return {
+      expiresAt: runtime.expiresAt,
+      secrets: [grant, runtime.token, ...(runtime.secrets ?? [])],
+      env: {
+        V2_CODEX_STORE_DIR: paths.conversationDir,
+        V2_CODEX_HOME_ROOT: join(directory, 'cli'),
+      },
+      credentialEnvironment: { AIDLC_GATEWAY_TOKEN: runtime.token },
+      deps: {
+        availableClis: ['codex'],
+        credentialBindings: runtime.credentialBindings,
+        missingCredentialBindings: runtime.missingCredentialBindings,
+        backend,
+        getDriver: (cli) => getDriver(cli, { backend }),
+      },
+      dispose: () => runtime.dispose?.(),
+    };
+  } catch (error) {
+    await runtime.dispose?.();
+    throw error;
+  }
+}
+
+async function copilotRuntime({ input, paths, directory, command, redeem, signal }) {
+  const { grant, claim, deadline, payload } = input;
+  const model = payload.cliModels.copilot;
+  const lease = await redeem({ grant, claim, deadline, signal });
+  const session = await createCopilotCredentialSession({
+    lease,
+    root: directory,
+    pathValue: '/usr/local/bin:/usr/bin:/bin',
+  });
+  try {
+    signal.addEventListener('abort', () => session.cancel(), { once: true });
+    signal.throwIfAborted();
+    const secrets = [grant, claim, lease.material.value];
+    const conversation = await prepareCopilotConversation({
+      ...paths,
+      home: session.env.COPILOT_HOME,
+      model,
+      secrets,
+    });
+    const driver = governedCopilot({
+      command,
+      session,
+      model,
+      sessionId: paths.cliSessionId,
+      usageBaseline: conversation.usageBaseline,
+      secrets,
+    });
+    return {
+      expiresAt: lease.expiresAt,
+      secrets,
+      env: { AIDLC_INTENT_GATEWAY: 'copilot' },
+      deps: driver.deps,
+      async save(row) {
+        session.assertAvailable();
+        if (row.cli !== 'copilot' || !row.cliSessionId || row.cliSessionId !== driver.observed())
+          throw invalid();
+        await conversation.save(row.cliSessionId, driver.usage());
+      },
+      dispose: () => session.release(),
+    };
+  } catch (error) {
+    await session.release();
+    throw error;
+  }
+}
+
+async function run(input, { root, invoke, runtimeFor, execute, signal }) {
   const { grant, dispatchId, payload, checkpoint, sourceId } = input;
   const { stageInstanceId, stageCallbackId, orchestratorRunId, executionId } = payload;
   const remote = { invoke, grant: () => grant };
@@ -82,7 +170,12 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
   if (
     meta?.orchestratorRunId !== orchestratorRunId ||
     meta.status !== 'RUNNING' ||
-    meta.agentCli !== payload.requestedCli
+    meta.agentCli !== payload.requestedCli ||
+    (input.copilotEndpoint &&
+      (!isPinnedCopilotModel(meta.cliModels?.copilot) ||
+        meta.cliModels.copilot !== payload.cliModels?.copilot ||
+        payload.credentialBinding !== undefined ||
+        hasDirectMcpServers(payload.mcpServersByTier)))
   )
     throw invalid();
   const directory = await mkdtemp(join(root, 'intent-'));
@@ -97,35 +190,28 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
       repoProviders: payload.repoProviders,
       gitProvider: payload.gitProvider,
     });
-    if (payload.resumeFrom) {
-      if (paths.cli !== prior.cli || paths.cliSessionId !== prior.cliSessionId) throw invalid();
-      await checkConversation(checkpoint, paths.conversationDir);
-    }
+    if (
+      payload.resumeFrom &&
+      (paths.cli !== prior.cli ||
+        paths.cli !== payload.requestedCli ||
+        paths.cliSessionId !== prior.cliSessionId)
+    )
+      throw invalid();
     signal.throwIfAborted();
-    const backend = createGatewayBackend({ endpoint: input.modelEndpoint });
-    const runtime = await prepareRuntime({ payload, grant, signal, ...paths });
+    const runtime = await runtimeFor({ input, paths, directory, signal });
     let session;
     try {
       signal.throwIfAborted();
-      if (
-        typeof runtime.token !== 'string' ||
-        !runtime.token.trim() ||
-        !Number.isSafeInteger(runtime.expiresAt) ||
-        runtime.expiresAt <= Date.now() ||
-        runtime.expiresAt > input.deadline
-      )
-        throw invalid();
-      const secrets = [grant, runtime.token, ...(runtime.secrets ?? [])];
+      const { secrets } = runtime;
       const env = {
         AIDLC_MCP_GATEWAY_URL: input.mcpEndpoint,
         RUNTIME_MCP_CREDENTIALS: 'gateway_only',
-        V2_CODEX_STORE_DIR: paths.conversationDir,
-        V2_CODEX_HOME_ROOT: join(directory, 'cli'),
+        ...runtime.env,
       };
       session = createCredentialSession({
         env,
         expiresAt: runtime.expiresAt,
-        credentialEnvironment: { AIDLC_GATEWAY_TOKEN: runtime.token },
+        credentialEnvironment: runtime.credentialEnvironment,
       });
       signal.addEventListener('abort', () => session.cancel(), { once: true });
       const outcome = await session.run(() =>
@@ -136,12 +222,8 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
               store,
               ...createRemoteCatalog(remote),
               openEngineGraph: createRemoteGraphAccess(remote),
-              availableClis: ['codex'],
-              credentialBindings: runtime.credentialBindings,
-              missingCredentialBindings: runtime.missingCredentialBindings,
+              ...runtime.deps,
               env,
-              backend,
-              getDriver: (cli) => getDriver(cli, { backend }),
               cliTimeoutMs: Math.max(1, runtime.expiresAt - Date.now()),
             },
           ),
@@ -159,6 +241,7 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
         throw invalid();
       if (payload.resumeFrom && (row.cli !== prior.cli || row.cliSessionId !== prior.cliSessionId))
         throw invalid();
+      await runtime.save?.(row);
       const saved = await captureIntentCheckpoint({
         root: directory,
         dispatchId,
@@ -167,7 +250,8 @@ async function run(input, { root, invoke, prepareRuntime, execute, signal }) {
         cliSessionId: row.cliSessionId,
         secrets,
       });
-      await checkConversation(saved, paths.conversationDir);
+      if (!input.copilotEndpoint) await checkConversation(saved, paths.conversationDir);
+      session.assertAvailable();
       const result = { stageInstanceId, stageCallbackId, state: row.state };
       for (const field of ['reviewVerdict', 'ensembleEvidence', 'changedInputs'])
         if (outcome?.[field] != null) result[field] = outcome[field];
@@ -193,6 +277,8 @@ export function createIntentWorker({
   verificationKey,
   engineEndpoint,
   modelEndpoint,
+  copilotEndpoint,
+  copilotCommand,
   mcpEndpoint,
   runtimeVersion,
   prepareRuntime,
@@ -204,11 +290,23 @@ export function createIntentWorker({
     verificationKey?.type !== 'public' ||
     verificationKey.asymmetricKeyType !== 'ec' ||
     verificationKey.asymmetricKeyDetails.namedCurve !== 'prime256v1' ||
-    typeof prepareRuntime !== 'function'
+    (copilotEndpoint !== undefined
+      ? prepareRuntime !== undefined || !isAbsolute(copilotCommand ?? '')
+      : typeof prepareRuntime !== 'function' || copilotCommand !== undefined)
   )
     throw new TypeError('A pinned P-256 worker key and scoped runtime are required');
   requireIdentifier(runtimeVersion, 'runtimeVersion');
-  const endpoints = intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint });
+  const endpoints = intentEndpoints({
+    engineEndpoint,
+    modelEndpoint,
+    copilotEndpoint,
+    mcpEndpoint,
+  });
+  const redeem =
+    copilotEndpoint && createIntentCopilotClient({ endpoint: copilotEndpoint, fetcher });
+  const runtimeFor = redeem
+    ? (options) => copilotRuntime({ ...options, command: copilotCommand, redeem })
+    : (options) => codexRuntime({ ...options, prepareRuntime });
   const invoke = createHttpEngineDataInvoke({ endpoint: engineEndpoint, fetcher });
   const challenge = randomBytes(32).toString('hex');
   let dispatchId,
@@ -269,6 +367,7 @@ export function createIntentWorker({
         'deadline',
         'runtimeVersion',
         ...Object.keys(endpoints),
+        ...(redeem ? ['claim'] : []),
       ]);
       const { payload, deadline } = input;
       const scope = await verifyGatewayGrant(input.grant, {
@@ -292,7 +391,8 @@ export function createIntentWorker({
         deadline > scope.expiresAt * 1000 ||
         input.runtimeVersion !== runtimeVersion ||
         Object.entries(endpoints).some(([k, v]) => input[k] !== v) ||
-        payload.requestedCli !== 'codex'
+        payload.requestedCli !== (redeem ? 'copilot' : 'codex') ||
+        (redeem && (typeof input.claim !== 'string' || !/^[a-f0-9]{64}$/.test(input.claim)))
       )
         return reply(403);
       // No await between the one-shot check and consumption. Losing the
@@ -301,7 +401,7 @@ export function createIntentWorker({
       dispatchId = input.dispatchId;
       output = { state: 'RUNNING', dispatchId };
       const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-      void run(input, { root, invoke, prepareRuntime, execute, signal }).then(
+      void run(input, { root, invoke, runtimeFor, execute, signal }).then(
         (result) => {
           output = signal.aborted ? { state: 'FAILED', dispatchId } : result;
         },

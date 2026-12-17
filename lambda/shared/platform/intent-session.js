@@ -22,8 +22,15 @@ export function intentSessionProof(operation, challenge, body) {
   );
 }
 
-export function intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint }) {
-  for (const endpoint of [engineEndpoint, modelEndpoint, mcpEndpoint]) {
+export function intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint, copilotEndpoint }) {
+  if ((modelEndpoint === undefined) === (copilotEndpoint === undefined))
+    throw new TypeError('Choose one pinned intent inference provider');
+  const provider =
+    copilotEndpoint === undefined
+      ? { modelEndpoint }
+      : { copilotEndpoint: requireCopilotEndpoint(copilotEndpoint) };
+  const endpoints = { engineEndpoint, ...provider, mcpEndpoint };
+  for (const endpoint of Object.values(endpoints)) {
     const url = new URL(endpoint);
     if (
       url.protocol !== 'https:' ||
@@ -35,7 +42,7 @@ export function intentEndpoints({ engineEndpoint, modelEndpoint, mcpEndpoint }) 
     )
       throw new TypeError('A fixed HTTPS intent worker endpoint is required');
   }
-  return { engineEndpoint, modelEndpoint, mcpEndpoint };
+  return endpoints;
 }
 
 export function requireCopilotEndpoint(endpoint) {

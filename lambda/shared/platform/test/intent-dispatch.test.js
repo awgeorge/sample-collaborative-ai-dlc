@@ -1,5 +1,8 @@
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { mkdtemp, rm, mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { copilotFixture } from './intent-copilot-fixture.js';
+import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
 import { join } from 'node:path';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -47,6 +50,7 @@ beforeAll(async () => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const id of servers.keys()) await destroy(id);
 });
 afterAll(async () => {
@@ -54,11 +58,19 @@ afterAll(async () => {
   await pool?.end();
 });
 
-async function setup() {
-  const f = await intentFixture(platform, [{}, {}], {
-    agentCli: 'codex',
-    cliModels: { codex: 'pinned' },
-  });
+async function setup(copilotCommand) {
+  const copilotEndpoint = 'https://broker.invalid/api/intent/copilot';
+  const provider = copilotCommand
+    ? { copilotEndpoint }
+    : { modelEndpoint: 'https://model.invalid/v1' };
+  const claims = [];
+  if (copilotCommand) vi.stubEnv('RUNTIME_MCP_CREDENTIALS', 'gateway_only');
+  const f = copilotCommand
+    ? await copilotFixture(platform, pool)
+    : await intentFixture(platform, [{}, {}], {
+        agentCli: 'codex',
+        cliModels: { codex: 'pinned' },
+      });
   const engineEndpoint = 'https://engine.invalid/engine-data';
   const poolOrigin = 'https://intent.region.sessions.azurecontainerapps.io';
   const management = randomUUID();
@@ -73,61 +85,90 @@ async function setup() {
     publicKeyFor,
     isRetired: platform.grants.isRetired,
   });
+  const broker =
+    copilotCommand &&
+    createIntentCopilotApi({
+      pool,
+      binding: platform.binding,
+      publicKeyFor,
+      secrets: f.secrets,
+      oauthClientId: f.oauthClientId,
+    });
   const gateway = async (url, options) => {
+    if (url === copilotEndpoint) {
+      const { grant, claim } = JSON.parse(options.body);
+      claims.push(claim);
+      grants.push(grant);
+      const reply = await broker(new Request(url, options));
+      if (faults.redemption) throw Error('lost broker reply');
+      if (reply.status !== 200) errors.push('redemption ' + reply.status);
+      return new Response(reply.body, reply);
+    }
     const response = await engine(new Request(url, options));
     const value = JSON.parse(response.body);
     if (value.error) errors.push(value.error.code);
     return new Response(response.body, response);
   };
-  const execute = vi.fn(async (payload, { store, env }) => {
-    const { executionId, stageInstanceId, stageCallbackId, orchestratorRunId, resumeFrom } =
-      payload;
-    const input = {
-      executionId,
-      stageInstanceId,
-      ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
-    };
-    const file = join(payload.workspaceDir, 'work');
-    const sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
-    const history = join(sessions, 'rollout-' + thread + '.jsonl');
-    const before = await readFile(file, 'utf8').catch(() => null);
-    const historyFiles = await readdir(env.V2_CODEX_STORE_DIR);
-    observations.push({
-      before,
-      historyFiles,
-      workspace: payload.workspaceDir,
-      model: payload.cliModels.codex,
-    });
-    if (!before) {
-      await writeFile(file, 'uncommitted changes');
-      await mkdir(sessions);
-      await writeFile(
-        history,
-        JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
-      );
-      await store.updateStageState({
-        ...input,
-        state: 'RUNNING',
-        cli: 'codex',
-        cliSessionId: thread,
-      });
-      await store.createHumanTask({
-        ...input,
-        orchestratorRunId,
-        kind: 'question',
-        prompt: 'Which branch?',
-      });
-      return { ok: true, stageInstanceId, state: 'WAITING_FOR_HUMAN' };
-    }
-    if (resumeFrom) {
-      const task = await store.getHumanTask(executionId, resumeFrom);
-      const saved = await store.resumeStageRow(input);
-      observations.at(-1).thread = saved.cliSessionId;
-      await writeFile(file, before + ' ' + task.answer.decision);
-    }
-    await store.updateStageState({ ...input, state: 'SUCCEEDED' });
-    return { ok: true, state: 'SUCCEEDED', stageInstanceId };
-  });
+  const execute = vi.fn(
+    copilotCommand
+      ? async (payload, deps) => {
+          try {
+            return await copilotStage(payload, deps, observations);
+          } catch (error) {
+            errors.push(error.message);
+            throw error;
+          }
+        }
+      : async (payload, { store, env }) => {
+          const { executionId, stageInstanceId, stageCallbackId, orchestratorRunId, resumeFrom } =
+            payload;
+          const input = {
+            executionId,
+            stageInstanceId,
+            ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
+          };
+          const file = join(payload.workspaceDir, 'work');
+          const sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
+          const history = join(sessions, 'rollout-' + thread + '.jsonl');
+          const before = await readFile(file, 'utf8').catch(() => null);
+          const historyFiles = await readdir(env.V2_CODEX_STORE_DIR);
+          observations.push({
+            before,
+            historyFiles,
+            workspace: payload.workspaceDir,
+            model: payload.cliModels.codex,
+          });
+          if (!before) {
+            await writeFile(file, 'uncommitted changes');
+            await mkdir(sessions);
+            await writeFile(
+              history,
+              JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+            );
+            await store.updateStageState({
+              ...input,
+              state: 'RUNNING',
+              cli: 'codex',
+              cliSessionId: thread,
+            });
+            await store.createHumanTask({
+              ...input,
+              orchestratorRunId,
+              kind: 'question',
+              prompt: 'Which branch?',
+            });
+            return { ok: true, stageInstanceId, state: 'WAITING_FOR_HUMAN' };
+          }
+          if (resumeFrom) {
+            const task = await store.getHumanTask(executionId, resumeFrom);
+            const saved = await store.resumeStageRow(input);
+            observations.at(-1).thread = saved.cliSessionId;
+            await writeFile(file, before + ' ' + task.answer.decision);
+          }
+          await store.updateStageState({ ...input, state: 'SUCCEEDED' });
+          return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+        },
+  );
   const faults = {};
   const fetcher = async (raw, options) => {
     const url = new URL(raw);
@@ -149,15 +190,18 @@ async function setup() {
       const server = createIntentWorker({
         verificationKey: publicKey,
         engineEndpoint,
-        modelEndpoint: 'https://model.invalid/v1',
+        ...provider,
         mcpEndpoint: 'https://mcp.invalid/api',
         runtimeVersion,
         execute,
         fetcher: gateway,
-        prepareRuntime: async ({ grant }) => {
-          grants.push(grant);
-          return { token: randomUUID(), expiresAt: Date.now() + 30000 };
-        },
+        copilotCommand,
+        prepareRuntime: copilotCommand
+          ? undefined
+          : async ({ grant }) => {
+              grants.push(grant);
+              return { token: randomUUID(), expiresAt: Date.now() + 30000 };
+            },
       });
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       servers.set(id, server);
@@ -199,7 +243,7 @@ async function setup() {
     poolOrigin,
     taskHub: { name: 'IntentHub', account: 'intenttest' },
     engineEndpoint,
-    modelEndpoint: 'https://model.invalid/v1',
+    ...provider,
     mcpEndpoint: 'https://mcp.invalid/api',
     runtimeVersion,
     fetcher,
@@ -218,7 +262,19 @@ async function setup() {
     );
     return make(overrides).reconcile();
   };
-  return { ...f, tick, make, requests, observations, execute, grants, errors, faults, management };
+  return {
+    ...f,
+    claims,
+    tick,
+    make,
+    requests,
+    observations,
+    execute,
+    grants,
+    errors,
+    faults,
+    management,
+  };
 }
 
 it('recovers an uploaded park after session loss and resumes with a new grant and the same thread', async () => {
@@ -351,6 +407,7 @@ it('declines unsafe controller configuration', async () => {
     { engineEndpoint: 'http://engine.invalid/' },
     { keyId: 'https://test.vault.azure.net/keys/latest' },
     { credential: {} },
+    { copilotEndpoint: 'https://broker.invalid/api/intent/copilot' },
   ])
     expect(() => f.make(change)).toThrow();
 });
@@ -379,3 +436,135 @@ it('does not publish an upload reservation when cancellation wins during collect
   expect(rows.rows[0].data).not.toHaveProperty('checkpoint');
   expect(servers.size).toBe(0);
 });
+
+// Run the actual stage implementation and isolated CLI spawner. The fixture
+// substitutes the provider executable and simulates the remote question tool.
+async function copilotStage(payload, deps, observations) {
+  const { runStage } = await import('../../../agentcore/commands/run-stage.js');
+  const { materializeStage, renderRulesDoc } =
+    await import('../../../agentcore/stage-materializer.js');
+  const { workspaceDir, executionId, stageInstanceId, orchestratorRunId, stageCallbackId } =
+    payload;
+  const file = join(workspaceDir, 'response');
+  const before = await readFile(file, 'utf8').catch(() => null);
+  const result = await runStage(payload, {
+    ...deps,
+    materializeStage,
+    renderRulesDoc,
+    mcpEntry: '/unused',
+    runStageCli: async (options) => {
+      const outcome = await deps.runStageCli(options);
+      const response = JSON.parse(await readFile(file, 'utf8'));
+      observations.push({ workspaceDir, before, ...response });
+      if (!payload.resumeFrom)
+        await deps.store.createHumanTask({
+          executionId,
+          stageInstanceId,
+          orchestratorRunId,
+          ownership: { orchestratorRunId, stageCallbackId, stageInstanceId },
+          kind: 'question',
+          prompt: 'Which branch?',
+        });
+      return outcome;
+    },
+  });
+  return result;
+}
+
+const cliFixture = String.raw`
+const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
+const args=process.argv.slice(2);
+const config=JSON.parse(fs.readFileSync(args.find(a=>a.startsWith('--additional-mcp-config=@')).split('@')[1]));
+const relay=config.mcpServers.aidlc;
+if(relay.env.COPILOT_GITHUB_TOKEN!==''||relay.tools.length!==3||!relay.tools.includes('ask_question')||JSON.stringify(config).includes(process.env.COPILOT_GITHUB_TOKEN)) process.exit(1);
+const home=process.env.COPILOT_HOME;
+const resume=args.find(a=>a.startsWith('--resume='))?.slice(9);
+const sessionId=resume||crypto.randomUUID();
+const dir=path.join(home,'session-state',sessionId),file=path.join(dir,'events.jsonl');
+const prompt=fs.readFileSync(0,'utf8');
+const append=(type,data)=>fs.appendFileSync(file,JSON.stringify({type,data})+'\n');
+if (!resume){
+  fs.mkdirSync(dir,{recursive:true});
+  append('session.start',{sessionId, context:{cwd:process.cwd()}});
+}else{
+  const events=fs.readFileSync(file,'utf8').trim().split('\n').map(e=>JSON.parse(e));
+  if(events[0].data.context.cwd!==process.cwd()||events[1].data.content!=='first')process.exit(2);
+  append('session.resume',{sessionId});
+}
+append('user.message',{content:resume?'second':'first'});
+fs.writeFileSync(path.join(home,'debug.log'),process.env.COPILOT_GITHUB_TOKEN);
+const digest=crypto.createHash('sha256').update(process.env.COPILOT_GITHUB_TOKEN).digest('hex');
+fs.writeFileSync('response',JSON.stringify({digest,sessionId,answered:prompt.includes('main'),model:args[args.indexOf('--model')+1]}));
+console.log(JSON.stringify({type:resume?'session.resume':'session.start',data:{sessionId}}));
+console.log(JSON.stringify({type:'session.usage_checkpoint',data:{accountingSnapshot:{modelMetrics:{'selected-model':{usage:{inputTokens:resume?35:20,outputTokens:4}}}}}}));
+console.log(JSON.stringify({type:'result',sessionId,exitCode:0}));
+`;
+
+it('redeems only in the isolated Copilot process and resumes the parked session with rotated user material', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'intent-command-'));
+  try {
+    const command = join(root, 'copilot');
+    await writeFile(command, '#!' + process.execPath + '\n' + cliFixture, { mode: 0o700 });
+    const f = await setup(command);
+    await f.start();
+    const collect = async () => {
+      expect(await f.tick()).toBe('pending');
+      await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), {
+        interval: 25,
+        timeout: 5000,
+      });
+    };
+    await collect();
+    expect(f.errors).toEqual([]);
+    expect(f.observations).toHaveLength(1);
+    expect(await f.step()).toEqual({ state: 'WAITING' });
+    await f.connect(1);
+    await f.answer('main');
+    await f.step();
+    await f.step();
+    await collect();
+    expect(f.errors).toEqual([]);
+    expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+    const [first, next] = f.observations;
+    expect(first.before).toBeNull();
+    expect(next).toMatchObject({
+      sessionId: first.sessionId,
+      model: 'selected-model',
+      answered: true,
+    });
+    expect(next.workspaceDir).not.toBe(first.workspaceDir);
+    expect(f.observations.map((o) => o.digest)).toEqual(
+      [...f.tokens.values()].map((t) => createHash('sha256').update(t).digest('hex')),
+    );
+    expect(f.secrets.get).toHaveBeenCalledTimes(2);
+    expect(new Set(f.claims).size).toBe(2);
+    const rows = await pool.query('SELECT data FROM process_records WHERE execution_id=$1', [
+      f.executionId,
+    ]);
+    const records = JSON.stringify(rows.rows);
+    for (const secret of [...f.tokens.values(), ...f.claims, ...f.grants])
+      expect(records.includes(secret)).toBe(false);
+    for (const { workspaceDir } of f.observations)
+      await expect(readdir(workspaceDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['lost reply', 'revoked'])(
+  'stops after a %s redemption without launching or retrying Copilot',
+  async (mode) => {
+    const f = await setup('/unused/copilot');
+    await f.start();
+    if (mode === 'lost reply') f.faults.redemption = true;
+    else await f.revoke();
+    expect(await f.tick()).toBe('pending');
+    await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'));
+    expect(await f.step()).toEqual({ state: 'FAILED' });
+    expect(await f.tick()).toBe('idle');
+    expect(f.claims).toHaveLength(1);
+    expect(f.secrets.get).toHaveBeenCalledTimes(mode === 'lost reply' ? 1 : 0);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(servers.size).toBe(0);
+  },
+);
