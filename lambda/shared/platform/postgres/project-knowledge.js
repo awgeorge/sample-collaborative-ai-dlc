@@ -111,7 +111,8 @@ export function createPostgresProjectKnowledge(
       ).rows[0]?.data;
       if (
         !stage ||
-        (options.ownership && stage.stageCallbackId !== options.ownership.stageCallbackId)
+        (options.ownership &&
+          (stage.callbackClosed || stage.stageCallbackId !== options.ownership.stageCallbackId))
       )
         throw conditionalFailure('Knowledge writer stage attempt changed');
     }

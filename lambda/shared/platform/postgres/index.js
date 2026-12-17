@@ -56,7 +56,7 @@ export async function createPostgresPlatform({
   const library = blobs ? createPostgresLibrary(pool, { blobs, clock }) : undefined;
   // Only the trusted workflow host receives these handlers. The worker
   // gateway is composed from the remaining repositories and its allowlists.
-  const { openEngineGate, resumeHumanTask, recordStageApproval, ...execution } =
+  const { openEngineGate, resumeHumanTask, recordStageApproval, intentWorkflow, ...execution } =
     createPostgresExecutionRepository(pool, {
       library,
       roles,
@@ -143,6 +143,7 @@ export async function createPostgresPlatform({
     adminUsers: createPostgresAdminUsers(pool, { clock, ids }),
     knowledge: Object.freeze(knowledge),
     controllerActivities: Object.freeze({
+      intentWorkflow,
       openEngineGate,
       resumeHumanTask,
       recordStageApproval,

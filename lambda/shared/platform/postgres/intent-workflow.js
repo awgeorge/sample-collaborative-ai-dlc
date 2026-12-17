@@ -1,0 +1,358 @@
+import { isDeepStrictEqual } from 'node:util';
+import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
+import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
+import { intentKey, intentScope, loadIntentPlan } from '../intent-workflow.js';
+import { transaction } from './database.js';
+import { checkEditWindow } from './quorum-state.js';
+import { prepareValidation } from './validation-evidence.js';
+
+const terminal = ['CANCELLED', 'FAILED', 'SUCCEEDED'];
+const running = { state: 'RUNNING' };
+const waiting = { state: 'WAITING' };
+const key = (scope) => 'INTENT#' + scope.orchestratorRunId;
+
+async function signal(db, scope, name, callback) {
+  await db.query(
+    'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
+    [
+      intentKey(scope, name, callback),
+      scope.intentId,
+      scope.orchestratorRunId,
+      name,
+      { runId: scope.orchestratorRunId },
+    ],
+  );
+}
+
+// Only a trusted controller can schedule a run, acknowledge a dispatch or
+// report its completion. The worker's stage row alone never advances the plan.
+export function createIntentWorkflowRepository({
+  pool,
+  library,
+  clock,
+  ids,
+  lock,
+  read,
+  put,
+  saveMeta,
+}) {
+  async function load(db, scope) {
+    const meta = await lock(db, scope.intentId);
+    if (
+      meta.projectId !== scope.projectId ||
+      meta.intentId !== scope.intentId ||
+      meta.executionId !== scope.intentId
+    )
+      throw conditionalFailure();
+    const run = await read(scope.intentId, key(scope), db);
+    if (run && !isDeepStrictEqual(run.scope, scope))
+      throw conditionalFailure('Intent route changed');
+    return { meta, run };
+  }
+
+  async function schedule(input) {
+    const scope = intentScope(input);
+    const before = await transaction(pool, async (db) => {
+      const { meta, run } = await load(db, scope);
+      if (meta.orchestratorRunId !== scope.orchestratorRunId) throw conditionalFailure();
+      if (run) return null;
+      if (meta.status !== 'CREATED' || meta.pendingHumanTaskId) throw conditionalFailure();
+      return meta;
+    });
+    if (!before) return scope;
+    // Catalog reads can use other connections. Recheck the snapshot under
+    // the execution lock before committing the plan and its start together.
+    const plan = await loadIntentPlan(library, before);
+    return transaction(pool, async (db) => {
+      const { meta, run } = await load(db, scope);
+      if (meta.orchestratorRunId !== scope.orchestratorRunId) throw conditionalFailure();
+      if (run) return scope;
+      if (!isDeepStrictEqual(meta, before)) throw conditionalFailure();
+      await checkEditWindow(db, meta);
+      const existing = await db.query(
+        "SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%' LIMIT 1",
+        [scope.intentId],
+      );
+      if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+      await put(
+        db,
+        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0 },
+        true,
+      );
+      await signal(db, scope, 'intent-start');
+      return scope;
+    });
+  }
+
+  // One execution lock serializes callbacks, gate actions and cursor changes.
+  // A superseded host can finish its own history but cannot touch its successor.
+  const current = (scope, work) =>
+    transaction(pool, async (db) => {
+      const { meta, run } = await load(db, scope);
+      if (!run) throw conditionalFailure();
+      if (meta.orchestratorRunId !== scope.orchestratorRunId) return { state: 'SUPERSEDED' };
+      if (terminal.includes(meta.status)) return { state: meta.status };
+      const stage = run.plan.stages[run.index];
+      const row = await read(scope.intentId, 'STAGE#' + stage.stageInstanceId, db);
+      if (
+        run.callback &&
+        (row?.stageCallbackId !== run.callback ||
+          row.orchestratorRunId !== scope.orchestratorRunId ||
+          row.attempt !== 0 ||
+          row.stageId !== stage.stageId ||
+          row.stageInstanceId !== stage.stageInstanceId ||
+          row.unitSlug != null)
+      )
+        throw conditionalFailure('Intent stage changed');
+      return work({ db, meta, run, stage, row });
+    });
+
+  async function claim({ db, meta, run }, previous, resumeHumanTaskId) {
+    const stage = run.plan.stages[run.index];
+    const { stageId, stageInstanceId, phase } = stage;
+    const { executionId, orchestratorRunId } = meta;
+    const callback = ids();
+    const row =
+      previous ?? buildStageRow({ executionId, stageId, stageInstanceId, phase, now: clock() });
+    // A revision needs fresh worker success. Keep the same attempt,
+    // conversation and wait accounting, but clear the previous outcome.
+    if (row.state === 'SUCCEEDED')
+      Object.assign(row, {
+        state: 'PENDING',
+        completedAt: null,
+        ...executionTypeStateIndex({
+          executionId,
+          type: 'STAGE',
+          state: 'PENDING',
+          id: stageInstanceId,
+        }),
+      });
+    await put(
+      db,
+      { ...row, orchestratorRunId, stageCallbackId: callback, callbackClosed: false },
+      !previous,
+    );
+    await put(db, { ...run, callback, resumeHumanTaskId, dispatched: false });
+    await saveMeta(db, {
+      ...meta,
+      status: 'RUNNING',
+      orchestratorStartedAt: meta.orchestratorStartedAt ?? clock(),
+      currentStage: stageId,
+      currentPhase: phase,
+    });
+    return running;
+  }
+
+  // The private dispatcher submits only verified final outcomes. Close the
+  // callback in the same transaction as its wake, before gate evaluation.
+  async function completeStage(input, result) {
+    const scope = intentScope(input);
+    requireFields(result, [
+      'stageInstanceId',
+      'stageCallbackId',
+      'state',
+      'reviewVerdict',
+      'ensembleEvidence',
+      'changedInputs',
+    ]);
+    const callback = requireIdentifier(result.stageCallbackId, 'stageCallbackId');
+    return transaction(pool, async (db) => {
+      const { meta, run } = await load(db, scope);
+      const sk = 'INTENT_RESULT#' + intentKey(scope, callback);
+      const saved = await read(scope.intentId, sk, db);
+      if (saved && isDeepStrictEqual(saved.result, result)) return { accepted: true };
+      if (
+        saved ||
+        !run ||
+        meta.orchestratorRunId !== scope.orchestratorRunId ||
+        !['RUNNING', 'WAITING'].includes(meta.status) ||
+        run.callback !== callback ||
+        result.stageInstanceId !== run.plan.stages[run.index].stageInstanceId ||
+        !['SUCCEEDED', 'FAILED', 'WAITING_FOR_HUMAN'].includes(result.state)
+      )
+        throw conditionalFailure();
+      const row = await read(scope.intentId, 'STAGE#' + result.stageInstanceId, db);
+      const parked = result.state === 'WAITING_FOR_HUMAN';
+      if (
+        row?.stageCallbackId !== callback ||
+        row.orchestratorRunId !== meta.orchestratorRunId ||
+        row.state !== result.state ||
+        row.callbackClosed ||
+        (parked
+          ? meta.status !== 'WAITING' ||
+            !row.pendingHumanTaskId ||
+            meta.pendingHumanTaskId !== row.pendingHumanTaskId
+          : meta.status !== 'RUNNING' || row.pendingHumanTaskId || meta.pendingHumanTaskId)
+      )
+        throw conditionalFailure();
+      await put(db, { ...row, callbackClosed: true });
+      await put(db, { executionId: scope.intentId, sk, result }, true);
+      await signal(db, scope, 'intent-stage-completed', callback);
+      return { accepted: true };
+    });
+  }
+
+  async function finish({ db, meta }, status, failureReason) {
+    const now = clock();
+    await saveMeta(db, { ...meta, status, completedAt: now, failureReason: failureReason ?? null });
+    await put(
+      db,
+      buildEventRow({
+        executionId: meta.executionId,
+        eventId: ids(),
+        now,
+        type: 'v2.execution.' + status.toLowerCase(),
+        actor: 'orchestrator',
+        summary: failureReason ?? 'Workflow completed',
+      }),
+      true,
+    );
+    return { state: status };
+  }
+
+  async function inspect(context) {
+    const { db, meta, run, row, stage } = context;
+    await checkEditWindow(db, meta);
+    const { executionId, orchestratorRunId } = meta;
+    if (!run.callback) {
+      if (meta.status !== 'CREATED') throw conditionalFailure();
+      for (const skipped of run.plan.skippedStages)
+        await put(
+          db,
+          buildStageRow({ ...skipped, executionId, state: 'SKIPPED', now: clock() }),
+          true,
+        );
+      return claim(context);
+    }
+    if (!['RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
+    const { stageInstanceId } = stage;
+    const ownership = { orchestratorRunId, stageInstanceId, stageCallbackId: run.callback };
+    if (!row.callbackClosed) {
+      if (run.dispatched) return waiting;
+      return {
+        dispatch: {
+          scope: run.scope,
+          stage,
+          ownership,
+          validationRound: run.round,
+          resumeHumanTaskId: run.resumeHumanTaskId ?? null,
+          idempotencyKey: intentKey(run.scope, run.callback),
+        },
+      };
+    }
+    if (row.state === 'FAILED') return finish(context, 'FAILED', 'Stage failed');
+    const task = {
+      executionId,
+      projectId: meta.projectId,
+      intentId: meta.intentId,
+      orchestratorRunId,
+      stageInstanceId,
+    };
+    if (row.state === 'WAITING_FOR_HUMAN')
+      return {
+        question: { ...task, humanTaskId: row.pendingHumanTaskId, stageCallbackId: run.callback },
+      };
+    if (row.state !== 'SUCCEEDED') throw conditionalFailure();
+    const { result } = await read(
+      executionId,
+      'INTENT_RESULT#' + intentKey(run.scope, run.callback),
+      db,
+    );
+    const validation = {
+      stageCallbackId: run.callback,
+      validationRound: run.round,
+      policy: stage.policy ?? {},
+      outputArtifacts: stage.outputArtifacts,
+      sensors: stage.sensors,
+      reviewVerdict: result.reviewVerdict ?? null,
+      ensembleEvidence: result.ensembleEvidence ?? null,
+      changedInputs: result.changedInputs ?? [],
+    };
+    if (stage.humanValidation === 'required')
+      return {
+        gate: {
+          ...task,
+          humanTaskId: 'validation-' + intentKey(run.scope, run.callback),
+          attempt: row.attempt,
+        },
+        validation,
+        nextStageId: run.plan.stages[run.index + 1]?.stageId ?? null,
+        stageId: stage.stageId,
+      };
+    if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId) throw conditionalFailure();
+    let evidence;
+    try {
+      evidence = await prepareValidation(db, { ...task, attempt: row.attempt, validation }, row);
+    } catch (error) {
+      // Closed callbacks cannot supply missing evidence on a later retry.
+      if (error.code !== 'CONDITION_FAILED') throw error;
+      return finish(context, 'FAILED', 'Stage evidence did not satisfy the pinned checks');
+    }
+    if (evidence.findings.some((f) => f.severity === 'blocking'))
+      return finish(context, 'FAILED', 'Stage preconditions blocked completion');
+    return advance(context);
+  }
+
+  function advance(context) {
+    context.run.index++;
+    context.run.round = 0;
+    return context.run.index === context.run.plan.stages.length
+      ? finish(context, 'SUCCEEDED')
+      : claim(context);
+  }
+
+  async function step(input, { activities, dispatch }) {
+    const scope = intentScope(input);
+    const action = await current(scope, inspect);
+    if (action.state) return action;
+    // External calls are outside the transaction. Each is idempotent for
+    // the captured callback and the final transition rechecks that callback.
+    if (action.dispatch) {
+      const ack = await dispatch(action.dispatch);
+      if (ack?.accepted !== true) throw new Error('Intent stage dispatch not acknowledged');
+      return current(scope, async ({ db, run, row }) => {
+        if (run.callback !== action.dispatch.ownership.stageCallbackId || row.callbackClosed)
+          return running;
+        if (!run.dispatched) await put(db, { ...run, dispatched: true });
+        return waiting;
+      });
+    }
+    const { gate, question, validation, nextStageId, stageId } = action;
+    if (gate)
+      await activities.openEngineGate({
+        ...gate,
+        kind: 'validation',
+        prompt: 'Review ' + stageId,
+        validation,
+        nextStageId,
+      });
+    const { attempt: _attempt, ...task } = gate ?? question;
+    const answer = await activities.resumeHumanTask(task);
+    if (answer.pending) return waiting;
+    let revise = false;
+    if (gate) {
+      const decision = await activities.recordStageApproval(gate);
+      if (!decision.ok) {
+        if (decision.reason !== 'request-changes') throw conditionalFailure();
+        revise = true;
+      } else if (answer.gate.learningsRitual) await activities.recordGateLearning(gate);
+    }
+    return current(scope, async (context) => {
+      const { meta, run, row, db } = context;
+      if (run.callback !== (validation ?? question).stageCallbackId) return running;
+      if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId || !row.callbackClosed)
+        throw conditionalFailure();
+      await checkEditWindow(db, meta);
+      if (gate && !revise) return advance(context);
+      if (revise) run.round++;
+      return claim(context, row, task.humanTaskId);
+    });
+  }
+
+  return Object.freeze({
+    schedule,
+    completeStage,
+    step,
+    status: (input) => current(intentScope(input), () => running),
+  });
+}

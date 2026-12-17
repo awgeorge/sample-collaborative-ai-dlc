@@ -37,6 +37,7 @@ export async function lockKnowledgeScope(db, scope, ownership, binding) {
       !meta ||
       !['RUNNING', 'WAITING'].includes(meta.status) ||
       meta.orchestratorRunId !== ownership.orchestratorRunId ||
+      stage?.callbackClosed ||
       stage?.stageCallbackId !== ownership.stageCallbackId
     )
       throw conditionalFailure('Artifact worker ownership changed');

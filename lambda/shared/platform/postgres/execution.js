@@ -17,6 +17,7 @@ import {
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { inventoryScopes, authScopeKey } from '../../agent-auth-inventory.js';
 import { transaction } from './database.js';
+import { createIntentWorkflowRepository } from './intent-workflow.js';
 import { createHumanTaskRepository } from './human-tasks.js';
 import { checkEditWindow } from './quorum-state.js';
 import { createStageLifecycleRepository, stageOwnerHash } from './stage-lifecycle.js';
@@ -84,6 +85,7 @@ export function createPostgresExecutionRepository(
     if (
       !active(meta) ||
       meta.orchestratorRunId !== ownership.orchestratorRunId ||
+      stage?.callbackClosed ||
       stage?.stageCallbackId !== ownership.stageCallbackId
     )
       throw conditionalFailure();
@@ -693,6 +695,16 @@ export function createPostgresExecutionRepository(
   };
   return Object.freeze({
     ...repo,
+    intentWorkflow: createIntentWorkflowRepository({
+      pool,
+      library,
+      clock,
+      ids,
+      read,
+      put,
+      lock,
+      saveMeta: (db, meta) => saveMeta(db, indexedMeta(meta)),
+    }),
     ...createHumanTaskRepository({
       library,
       roles,
