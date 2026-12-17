@@ -4,7 +4,8 @@ import { createAzureApi } from '../../../azure-api/http.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { deliverWorkflowSignals } from '../workflow-signals.js';
-import { humanArtifactScope } from './artifact-fixture.js';
+import { createQuorumSignalHandler } from '../quorum-workflow.js';
+import { artifact, humanArtifactScope } from './artifact-fixture.js';
 
 let pool, platform;
 beforeAll(async () => {
@@ -454,3 +455,166 @@ it('refuses a mode change when the solo integration is no longer valid', async (
   expect((await f.answer(f.ladder, 'autonomous')).status).toBe(409);
   expect(await platform.execution.getUnitPlan(f.executionId)).toEqual(f.unitPlan);
 });
+
+const dispatch = (oneShot, activities = platform.controllerActivities) =>
+  createQuorumSignalHandler({ activities, oneShot });
+const generated = (text) => ({ ok: true, text });
+
+it('drives a real request and decision through bounded prompts, a corrective retry and one atomic apply', async () => {
+  const oneShot = vi.fn();
+  const signal = vi.fn(dispatch(oneShot));
+  const f = await client(signal);
+  const original = '## A\nOriginal\n## B\nOriginal';
+  await platform.knowledge.createArtifact(f.scope, artifact('source', 'source-stage', original));
+  const revised = '## A\nRevised\n## B\nOriginal';
+  const plan = {
+    items: [
+      { artifactId: f.consumer.logicalKey, action: 'update', proposedChange: 'Adjust time' },
+      { artifactId: 'invented', action: 'update' },
+    ],
+  };
+  oneShot
+    .mockResolvedValueOnce(generated('Plan\n' + JSON.stringify(plan)))
+    .mockResolvedValueOnce(generated('No headings'))
+    .mockResolvedValueOnce(generated('```markdown\n' + revised + '\n```'))
+    .mockResolvedValueOnce(generated('# Corrected schedule'));
+  const {
+    body: { editId },
+  } = await f.start();
+  const scope = signal.mock.calls[0][0].payload;
+  const read = () => platform.controllerActivities.readQuorumEdit(scope);
+  expect((await read()).plan.items).toMatchObject([{ artifactId: f.consumer.logicalKey }]);
+  expect(oneShot).toHaveBeenCalledOnce();
+  expect(oneShot.mock.calls[0][0].prompt).toContain(JSON.stringify(f.consumer.logicalKey));
+  expect((await f.decide(editId, { decision: 'approve' })).status).toBe(200);
+  expect(await read()).toMatchObject({
+    state: 'SUCCEEDED',
+    updatedArtifactIds: [f.consumer.logicalKey],
+  });
+  const calls = oneShot.mock.calls.map(([call]) => call);
+  expect(calls).toHaveLength(4);
+  expect(calls[2].prompt).toContain('YOUR PREVIOUS ATTEMPT WAS REJECTED');
+  expect(calls[3].prompt).toContain(revised);
+  expect(calls[3].prompt).toContain('Adjust time');
+  expect(new Set(calls.map((call) => call.idempotencyKey)).size).toBe(4);
+  for (const row of [f.source, f.consumer]) {
+    const head = await platform.knowledge.getArtifactContent(f.scope, {
+      artifactId: row.logicalKey,
+    });
+    expect(head.content).toBe(row === f.source ? revised : '# Corrected schedule');
+  }
+  const replay = dispatch(oneShot);
+  for (const [message] of signal.mock.calls)
+    expect(await replay(message)).toEqual({ accepted: true });
+  expect(oneShot).toHaveBeenCalledTimes(4);
+  expect(f.log.warn).not.toHaveBeenCalled();
+});
+
+it('does not dispatch an update after a rejection or for omitted or verify-only items', async () => {
+  for (const decision of ['reject', 'approve']) {
+    const oneShot = vi
+      .fn()
+      .mockResolvedValueOnce(generated('{"items":[]}'))
+      .mockResolvedValueOnce(generated('# Revised'));
+    const signal = vi.fn(dispatch(oneShot));
+    const f = await client(signal);
+    const {
+      body: { editId },
+    } = await f.start();
+    await f.decide(editId, { decision });
+    expect(oneShot).toHaveBeenCalledTimes(decision === 'approve' ? 2 : 1);
+    const edit = await platform.controllerActivities.readQuorumEdit(
+      signal.mock.calls[0][0].payload,
+    );
+    expect(edit.state).toBe(decision === 'approve' ? 'SUCCEEDED' : 'REJECTED');
+  }
+});
+
+it('leaves transport errors pending, deduplicates concurrent deliveries and keeps retry keys stable', async () => {
+  const oneShot = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(generated('{"items":[]}'));
+  const handler = vi.fn(dispatch(oneShot));
+  const f = await client(handler);
+  const {
+    body: { editId },
+  } = await f.start();
+  expect(f.log.warn).toHaveBeenCalledOnce();
+  const message = handler.mock.calls[0][0];
+  expect(message.payload.editId).toBe(editId);
+  expect((await platform.controllerActivities.readQuorumEdit(message.payload)).state).toBe(
+    'PLANNING',
+  );
+  const retry = dispatch(oneShot);
+  for (const change of [
+    { name: 'human-task-answered' },
+    { id: 'wrong' },
+    { executionId: 'other' },
+    { runId: 'other' },
+  ])
+    expect(await retry({ ...message, ...change })).toEqual({ accepted: false });
+  await expect(
+    retry({ ...message, payload: { ...message.payload, plan: { items: [] } } }),
+  ).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+  expect(await Promise.all([retry(message), retry(message)])).toEqual([
+    { accepted: true },
+    { accepted: true },
+  ]);
+  expect(oneShot).toHaveBeenCalledTimes(2);
+  expect(oneShot.mock.calls[0]).toEqual(oneShot.mock.calls[1]);
+  await pool.query(
+    "UPDATE workflow_outbox SET lease_until=now()-interval '1 second' WHERE execution_id=$1",
+    [f.scope.intentId],
+  );
+  expect(
+    await deliverWorkflowSignals({
+      outbox: platform.outbox,
+      executionId: f.scope.intentId,
+      workflow: { signal: retry },
+    }),
+  ).toEqual({ delivered: 1 });
+  expect(oneShot).toHaveBeenCalledTimes(2);
+});
+
+it.each(['plan', 'source', 'downstream'])(
+  'handles a permanent %s generation failure without exposing raw errors',
+  async (failure) => {
+    const oneShot = vi.fn();
+    const signal = vi.fn(dispatch(oneShot));
+    const f = await client(signal);
+    const result = { ok: false, reason: 'Private provider detail' };
+    const plan = JSON.stringify({
+      items: [{ artifactId: f.consumer.logicalKey, action: 'update' }],
+    });
+    oneShot
+      .mockResolvedValueOnce(generated(failure === 'plan' ? '{"no_items":true}' : plan))
+      .mockResolvedValueOnce(failure === 'source' ? result : generated('# Changed'))
+      .mockResolvedValueOnce(result);
+    const {
+      body: { editId },
+    } = await f.start();
+    if (failure !== 'plan') await f.decide(editId, { decision: 'approve' });
+    const edit = await platform.controllerActivities.readQuorumEdit(
+      signal.mock.calls[0][0].payload,
+    );
+    expect(edit.state).toBe(failure === 'downstream' ? 'SUCCEEDED' : 'FAILED');
+    if (failure === 'downstream') {
+      expect(edit.failedArtifactIds).toMatchObject([{ artifactId: f.consumer.logicalKey }]);
+      const head = await platform.knowledge.getArtifactContent(f.scope, {
+        artifactId: f.consumer.logicalKey,
+      });
+      expect(head.staleSince).toBeTruthy();
+    } else {
+      expect(edit.failureReason).toBe(failure === 'plan' ? 'plan_failed' : 'apply_failed');
+      expect(
+        (await platform.knowledge.getArtifactContent(f.scope, { artifactId: f.source.logicalKey }))
+          .revision,
+      ).toBe(1);
+    }
+    expect(
+      JSON.stringify(await platform.execution.getExecutionRecords(f.scope.intentId)),
+    ).not.toContain(result.reason);
+    expect(f.log.warn).not.toHaveBeenCalled();
+  },
+);
