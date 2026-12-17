@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { federatedCredential, management, releaseGroup } from './azure-release-identity.mjs';
 import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
+import { restoreQuorumPool } from './restore-quorum-pool.mjs';
 import { verifyQuorumRelease } from './package-quorum-release.mjs';
 import {
   journalTarget,
@@ -11,8 +12,9 @@ import {
   validatePoolSettings,
 } from './quorum-release-journal.mjs';
 
-export const publicationStages = ['worker', 'applications', 'recover', 'rollback'];
-export const historicalStage = (stage) => stage === 'recover' || stage === 'rollback';
+export const publicationStages = ['worker', 'applications', 'recover', 'rollback', 'restore'];
+export const historicalStage = (stage) =>
+  stage === 'recover' || stage === 'rollback' || stage === 'restore';
 const repository = 'quorum-worker';
 
 export function registryTarget(binding) {
@@ -125,20 +127,29 @@ export async function publishQuorumRelease({
   fetcher = fetch,
   registryTransport,
   journalTransport,
+  terraformExecutor,
   wait,
   log = console.log,
 }) {
   if (!publicationStages.includes(stage)) throw new Error('Unknown Quorum release stage');
   const publish = stage === 'worker';
+  const restore = stage === 'restore';
   const { id, hostname } = registryTarget(binding);
   const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
   const reference = hostname + '/' + repository + '@' + release.worker_digest;
-  let pool;
   if (publish) {
     if (binding.sites !== undefined) throw new Error('Expected a dedicated image publisher');
   } else {
     deploymentSites(binding);
-    pool = poolTarget(binding, release.worker_digest);
+    poolTarget(binding, restore ? binding.worker_digest : release.worker_digest);
+    if (
+      restore &&
+      (env.QUORUM_POOL_RESTORE_ENABLED !== 'true' ||
+        !/^[a-f0-9]{64}$/.test(env.QUORUM_RELEASE_FROM) ||
+        env.QUORUM_DRAINED_SHA256 !== env.QUORUM_RELEASE_FROM ||
+        !binding.pool_settings)
+    )
+      throw new Error('Expected approval for a drained Quorum pool');
     journalTarget(binding);
     if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
     if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
@@ -169,7 +180,6 @@ export async function publishQuorumRelease({
   await ensureImage(client, image, publish, request.signal);
   let receipt;
   if (!publish) {
-    await checkPool(binding, pool, reference, request);
     const plan = await planApplicationRelease({
       binding,
       credential: request.credential,
@@ -184,11 +194,38 @@ export async function publishQuorumRelease({
         ...(binding.pool_settings && { pool_settings: binding.pool_settings }),
       },
     });
+    const destination = plan.restoration?.binding ?? binding;
+    const pool = poolTarget(destination, release.worker_digest);
+    const verifyPool = () =>
+      checkPool(destination, pool, reference, {
+        ...request,
+        signal: AbortSignal.timeout(30000),
+      });
+    await verifyPool();
+    async function restorePool(stopped) {
+      await restoreQuorumPool({
+        env,
+        source: binding,
+        target: destination,
+        retry: plan.restoration.retry,
+        getAssertion,
+        execute: terraformExecutor,
+        beforeApply: async () => {
+          if (plan.resume?.length) throw new Error('Pool changed after rollback uploads began');
+          await stopped();
+          await verifyPool();
+          // Reserve the rollback before Terraform can change either route.
+          await plan.checkpoint([]);
+        },
+      });
+      await verifyPool();
+    }
     const operations = await deployAzureFunctions({
+      restorePool: restore ? restorePool : undefined,
       resume: plan.resume,
       supersede: plan.supersede,
       checkpoint: plan.checkpoint,
-      binding,
+      binding: destination,
       directory,
       digests: release.functions,
       credential: request.credential,
@@ -196,7 +233,7 @@ export async function publishQuorumRelease({
       wait,
       log,
     });
-    await checkPool(binding, pool, reference, { ...request, signal: AbortSignal.timeout(30000) });
+    await verifyPool();
     receipt = await plan.complete(operations);
   }
   return {
@@ -213,7 +250,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [stage, directory, ...extra] = process.argv.slice(2);
   if (!publicationStages.includes(stage) || !directory || extra.length)
     throw new Error(
-      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback> <candidate-directory>',
+      'Usage: publish-quorum-release.mjs <worker|applications|recover|rollback|restore> <candidate-directory>',
     );
   try {
     const revision = historicalStage(stage)

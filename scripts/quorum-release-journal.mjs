@@ -1,4 +1,5 @@
 import { BlockBlobClient } from '@azure/storage-blob';
+import { createHash } from 'node:crypto';
 import { buffer } from 'node:stream/consumers';
 import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
@@ -31,9 +32,11 @@ export function validatePoolSettings(settings) {
 function validateRecord(record, complete) {
   // Receipts written before pool retention remain usable for ZIP-only recovery.
   if (record?.pool_settings !== undefined) validatePoolSettings(record.pool_settings);
+  const restore = record?.restore_source !== undefined;
   if (
     !isHash(record?.sha256) ||
-    Object.keys(record).length !== (record.pool_settings ? 8 : 7) ||
+    (restore && (!record.rollback || !record.pool_settings || !isHash(record.restore_source))) ||
+    Object.keys(record).length !== 7 + Number(!!record.pool_settings) + Number(restore) ||
     typeof record.revision !== 'string' ||
     typeof record.worker_digest !== 'string' ||
     !/^[a-f0-9]{40}$/.test(record.revision) ||
@@ -42,7 +45,7 @@ function validateRecord(record, complete) {
     typeof record.rollback !== 'boolean' ||
     (record.from === 'initial' ? record.rollback : !isHash(record.from)) ||
     record.from === record.sha256 ||
-    !record.operations?.length
+    (!restore && !record.operations?.length)
   )
     throw new Error('Invalid Quorum release record');
   validateOperations(record.operations, complete);
@@ -130,6 +133,58 @@ async function openJournal(binding, credential, httpClient) {
   return { state, save, verifyVersion };
 }
 
+// Keep the precise source binding across a crash, even when replacing an
+// incomplete release that never became "current". Only the journal can
+// supply the destination pool. A dispatch cannot inject a replacement URL.
+function restorationTarget({ current, previous, pending }, binding, candidate, from) {
+  const source = pending ?? current;
+  const retry =
+    source?.sha256 === candidate.sha256 && source?.from === from && !!source?.restore_source;
+  const destination = retry ? source : pending ? current : previous;
+  const settings = binding.pool_settings;
+  const fingerprint = createHash('sha256')
+    .update(
+      JSON.stringify([
+        binding.worker_digest,
+        binding.pool_origin,
+        settings.max_sessions,
+        settings.copilot_egress,
+        settings.route_sha256,
+      ]),
+    )
+    .digest('hex');
+  const approvedSource = retry
+    ? source.restore_source === fingerprint
+    : !pending?.rollback &&
+      source?.sha256 === from &&
+      source.worker_digest === binding.worker_digest &&
+      source.pool_origin === binding.pool_origin &&
+      isDeepStrictEqual(source.pool_settings, settings);
+  if (
+    !approvedSource ||
+    !destination?.pool_settings ||
+    candidate.sha256 !== destination.sha256 ||
+    candidate.revision !== destination.revision ||
+    candidate.worker_digest !== destination.worker_digest ||
+    binding.worker_digest === destination.worker_digest ||
+    destination.pool_settings.route_sha256 !== settings.route_sha256 ||
+    destination.pool_settings.copilot_egress !== settings.copilot_egress ||
+    new URL(destination.pool_origin).hostname.split('.').slice(1).join('.') !==
+      new URL(binding.pool_origin).hostname.split('.').slice(1).join('.')
+  )
+    throw new Error('Restoration requires a matching source and retained Quorum pool');
+  return {
+    retry,
+    fingerprint,
+    binding: {
+      ...binding,
+      worker_digest: destination.worker_digest,
+      pool_origin: destination.pool_origin,
+      pool_settings: destination.pool_settings,
+    },
+  };
+}
+
 export async function planApplicationRelease({
   binding,
   credential,
@@ -140,6 +195,19 @@ export async function planApplicationRelease({
 }) {
   const { state, save, verifyVersion } = await openJournal(binding, credential, journalTransport);
   const { current, previous, pending } = state;
+  const restoration =
+    stage === 'restore' ? restorationTarget(state, binding, target, from) : undefined;
+  if (restoration) {
+    target = {
+      ...target,
+      pool_origin: restoration.binding.pool_origin,
+      pool_settings: restoration.binding.pool_settings,
+      restore_source: restoration.fingerprint,
+    };
+    stage = restoration.retry ? 'recover' : 'rollback';
+  } else if (pending?.restore_source) {
+    throw new Error('Resume the pending Quorum pool restoration');
+  }
   const replay =
     !pending &&
     matches(current, target) &&
@@ -148,6 +216,7 @@ export async function planApplicationRelease({
   if (replay) {
     // The final receipt may have been committed just before the runner died.
     return {
+      restoration,
       resume: current.operations,
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
@@ -184,6 +253,7 @@ export async function planApplicationRelease({
 
   const attempt = { ...target, from, rollback };
   return {
+    restoration,
     resume,
     supersede,
     checkpoint: (operations) => save({ ...state, pending: { ...attempt, operations } }),

@@ -87,6 +87,7 @@ export async function deployAzureFunctions({
   resume = [],
   supersede = [],
   checkpoint = async () => {},
+  restorePool,
 }) {
   const sites = deploymentSites(binding);
   validateOperations(resume);
@@ -102,12 +103,12 @@ export async function deployAzureFunctions({
       throw new Error('Unapproved Functions package for ' + site.target);
   }
   const issuer = credential ?? federatedCredential(binding, env);
-  const signal = AbortSignal.timeout(15 * 60 * 1000);
-  async function request(url, bytes, beforeSend) {
+  const signal = AbortSignal.timeout((restorePool ? 30 : 15) * 60 * 1000);
+  async function request(url, { method = 'GET', bytes, beforeSend } = {}) {
     const { token } = await issuer.getToken(management + '/.default', { abortSignal: signal });
     if (beforeSend) await beforeSend();
     return fetcher(url, {
-      method: bytes ? 'POST' : 'GET',
+      method,
       redirect: 'error',
       signal,
       headers: {
@@ -148,7 +149,26 @@ export async function deployAzureFunctions({
     }
   }
 
-  for (const site of sites) await check(site);
+  async function stopped() {
+    for (const site of sites) await check(site);
+  }
+  async function verifyRoutes() {
+    for (const site of sites) {
+      if (site.target === 'azure-broker') continue;
+      // The list operation is a read-only POST. Never log or retain settings.
+      const result = await request(
+        management + site.id + '/config/appsettings/list?api-version=2025-05-01',
+        { method: 'POST' },
+      );
+      const settings = result.ok && (await result.json()).properties;
+      if (
+        settings?.AZURE_QUORUM_ENABLED !== 'false' ||
+        settings.QUORUM_SESSION_POOL_ORIGIN !== binding.pool_origin
+      )
+        throw new Error('Unverified restored route for ' + site.target);
+    }
+  }
+  await stopped();
   const operations = [];
   // Only the tail can still be in flight. Recheck the whole prefix before
   // skipping any upload or replacing a partial release with a rollback.
@@ -163,15 +183,20 @@ export async function deployAzureFunctions({
       log('Verified ' + site.target);
     }
   }
+  if (restorePool) {
+    await restorePool(stopped);
+    await stopped();
+    await verifyRoutes();
+  }
   for (const site of sites.slice(operations.length)) {
     const { target } = site;
     const host = await check(site);
     log('Submitting ' + target);
-    const result = await request(
-      'https://' + host + '/api/publish?type=zip&remoteBuild=false',
-      site.bytes,
-      () => checkpoint([...operations, { target, operation: null }]),
-    );
+    const result = await request('https://' + host + '/api/publish?type=zip&remoteBuild=false', {
+      method: 'POST',
+      bytes: site.bytes,
+      beforeSend: () => checkpoint([...operations, { target, operation: null }]),
+    });
     if (result.status !== 202) throw new Error('OneDeploy rejected ' + target);
     const body = (await result.text()).trim();
     const operation = body.startsWith('"') ? JSON.parse(body) : body;
@@ -186,7 +211,8 @@ export async function deployAzureFunctions({
     log('Verified ' + target);
   }
   // A site checked early on can change while the other ZIPs are deployed.
-  for (const site of sites) await check(site);
+  await stopped();
+  if (restorePool) await verifyRoutes();
   return operations;
 }
 
