@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 // Walk backwards from the legacy rollback to its verified baseline. Each
@@ -21,12 +22,25 @@ export async function rollbackHistory(journal, legacy, replay) {
   const baseline = snapshots.at(-1).state;
   if (baseline.pending || !baseline.current || snapshots.length < 2)
     throw new Error('Missing Quorum journal baseline');
-  const checkpoints = snapshots.toReversed().slice(1);
+  // Commit to exact bytes and version identities, including retry pairs
+  // which could disappear together without breaking the remaining sequence.
+  const ordered = snapshots.toReversed();
+  const historyHash = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'quorum-reconciliation-v1',
+        baseline.scope,
+        ordered.map(({ version, sha256 }) => [version, sha256]),
+      ]),
+    )
+    .digest('hex');
+  const checkpoints = ordered.slice(1);
   if (!legacy.state.pending) checkpoints.pop();
   const boundary = checkpoints.findLastIndex(({ state }) => !state.pending.rollback);
   if (boundary < 0) throw new Error('Missing displaced Quorum release');
   return {
     versionsChecked: snapshots.length,
+    historyHash,
     source: checkpoints[boundary],
     forward: checkpoints.slice(0, boundary + 1),
     rollback: checkpoints.slice(boundary + 1),

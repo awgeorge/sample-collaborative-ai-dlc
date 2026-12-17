@@ -931,11 +931,19 @@ async function legacyRollback(
   retainAttempt(attempt, 'rollback');
   if (complete) journal.retain({ ...journal.state, current: attempt, pending: null });
   const live = journal.versionId;
+  const versions = [...journal.versions].filter(([id]) => id >= baseline);
   const pins = {
     source_version: prior,
     source_sha256: hash(journal.versions.get(prior)),
     journal_version: live,
     journal_sha256: hash(journal.versions.get(live)),
+    history_sha256: hash(
+      JSON.stringify([
+        'quorum-reconciliation-v1',
+        journal.state.scope,
+        versions.map(([id, bytes]) => [id, hash(bytes)]),
+      ]),
+    ),
   };
   const { options, state } = guardedDeployment(second, first, 'reconcile');
   options.env.QUORUM_JOURNAL_RECONCILIATION = JSON.stringify(pins);
@@ -1100,6 +1108,8 @@ test('reconciliation requires protected, ordered Blob versions and exact origina
     });
   for (const change of [
     { source_version: undefined },
+    { history_sha256: undefined },
+    { history_sha256: 'bad' },
     { source_version: pins.journal_version },
     { source_version: pins.source_version + '&snapshot=other' },
     { journal_version: '2026-02-31T00:00:00.0000000Z' },
@@ -1368,6 +1378,48 @@ test('only provider-confirmed failures may disappear from the two final operatio
     assert.ok(journal.state.current.zip_source);
     assert.deepEqual(state.uploads, []);
   }
+});
+
+test('a complete retry pair cannot disappear after review even if both approved endpoints still match', async (t) => {
+  for (const retry of ['forward', 'rollback']) {
+    const { journal, options, state, pins } = await legacyRollback(t, { retry, complete: true });
+    state.status = (_, id) => id === retriedId && { status: 'BuildFailed' };
+    const history = { ...options, stage: 'history' };
+    const original = await publishQuorumRelease(history);
+    const ids = [...journal.versions.keys()];
+    const failed = ids.findIndex((id) => journal.versions.get(id).includes(retriedId));
+    assert.ok(failed > 0);
+    journal.versions.delete(ids[failed - 1]);
+    journal.versions.delete(ids[failed]);
+    const changed = await publishQuorumRelease(history);
+    assert.equal(changed.versionsChecked, original.versionsChecked - 2);
+    assert.notEqual(changed.reconciliation.history_sha256, pins.history_sha256);
+    assert.deepEqual(changed.reconciliation, {
+      ...pins,
+      history_sha256: changed.reconciliation.history_sha256,
+    });
+    await assert.rejects(publishQuorumRelease(options), /history digest/);
+    assert.equal(journal.versionId, pins.journal_version);
+    assert.deepEqual(state.uploads, []);
+  }
+});
+
+test('the approved history covers raw intermediate bytes, including on repair replay', async (t) => {
+  const { journal, pins, options, state } = await legacyRollback(t);
+  const ids = [...journal.versions.keys()];
+  const marker = ids[ids.indexOf(pins.source_version) + 1];
+  const original = journal.versions.get(marker);
+  const changed = Buffer.concat([original, Buffer.from('\n')]);
+  journal.versions.set(marker, changed);
+  await assert.rejects(publishQuorumRelease(options), /history digest/);
+  assert.deepEqual(state.probes, []);
+  journal.versions.set(marker, original);
+  await publishQuorumRelease(options);
+  const { version } = journal;
+  journal.versions.set(marker, changed);
+  await assert.rejects(publishQuorumRelease(options), /history digest/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.uploads, []);
 });
 
 test('a racing release invalidates the repair and its original approval even with identical bytes', async (t) => {

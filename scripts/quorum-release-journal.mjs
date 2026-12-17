@@ -25,7 +25,8 @@ function reconciliationApproval(value) {
     pins.source_version >= pins.journal_version ||
     !isHash(pins.source_sha256) ||
     !isHash(pins.journal_sha256) ||
-    Object.keys(pins).length !== 4
+    !isHash(pins.history_sha256) ||
+    Object.keys(pins).length !== 5
   )
     throw new Error('Expected protected Quorum journal versions and hashes');
   return pins;
@@ -390,8 +391,13 @@ async function reconcileRollback(journal, target, from, pins) {
     source_sha256: history.source.sha256,
     journal_version: snapshot.version,
     journal_sha256: snapshot.sha256,
+    history_sha256: history.historyHash,
   };
-  if (pins && !isDeepStrictEqual(selected, pins))
+  if (
+    pins &&
+    (pins.source_version !== selected.source_version ||
+      pins.source_sha256 !== selected.source_sha256)
+  )
     throw new Error('Unapproved Quorum journal source version or content');
   const before = history.source.state;
   const source = before.pending;
@@ -411,9 +417,13 @@ async function reconcileRollback(journal, target, from, pins) {
   validateState(next, legacy.scope);
   if (replay && !isDeepStrictEqual(state, next))
     throw new Error('Stale Quorum journal reconciliation');
+  const drainSource = zipDrainSource(next, repaired, target);
+  const replacedAttempts = verifyCheckpoints(history, record);
+  if (pins && pins.history_sha256 !== selected.history_sha256)
+    throw new Error('Unapproved Quorum journal history digest');
   return {
-    drainSource: zipDrainSource(next, repaired, target),
-    replacedAttempts: verifyCheckpoints(history, record),
+    drainSource,
+    replacedAttempts,
     supersede: source.operations,
     resume: record.operations,
     completed: !legacy.pending,
