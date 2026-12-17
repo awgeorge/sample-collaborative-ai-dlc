@@ -12,7 +12,7 @@ const asset = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 // The trusted worker receives a verification key and routing metadata only.
 // Network and metadata isolation must also be enforced by the session pool.
-export async function loadIntentWorker(env) {
+export async function loadIntentWorker(env, { fetcher } = {}) {
   if (
     env.RUNTIME_MCP_CREDENTIALS !== 'gateway_only' ||
     Object.keys(env).some((key) =>
@@ -48,6 +48,7 @@ export async function loadIntentWorker(env) {
     ...endpoints,
     runtimeVersion,
     copilotCommand,
+    fetcher,
     root: '/tmp',
   });
 }

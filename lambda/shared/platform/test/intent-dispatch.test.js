@@ -1,5 +1,8 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdtemp, rm, mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { packageIntentWorker } from '../../../../scripts/package-intent-worker.mjs';
+import { hostedIntentEndpoints } from '../azure/intent-routes.js';
 import { tmpdir } from 'node:os';
 import { copilotFixture } from './intent-copilot-fixture.js';
 import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
@@ -61,8 +64,9 @@ afterAll(async () => {
   await pool?.end();
 });
 
-async function setup(copilotCommand, tlsRoot) {
-  const copilotEndpoint = 'https://broker.invalid/api/intent/copilot';
+async function setup(copilotCommand, tlsRoot, bundle) {
+  const endpoints = bundle && hostedIntentEndpoints(bundle.env);
+  const copilotEndpoint = endpoints?.copilotEndpoint ?? 'https://broker.invalid/api/intent/copilot';
   const provider = copilotCommand
     ? { copilotEndpoint }
     : { modelEndpoint: 'https://model.invalid/v1' };
@@ -74,10 +78,10 @@ async function setup(copilotCommand, tlsRoot) {
         agentCli: 'codex',
         cliModels: { codex: 'pinned' },
       });
-  const engineEndpoint = 'https://engine.invalid/api/intent/engine';
+  const engineEndpoint = endpoints?.engineEndpoint ?? 'https://engine.invalid/api/intent/engine';
   const poolOrigin = 'https://intent.region.sessions.azurecontainerapps.io';
   const management = randomUUID();
-  const runtimeVersion = randomUUID();
+  const runtimeVersion = bundle?.version ?? randomUUID();
   const requests = [],
     grants = [],
     observations = [],
@@ -104,7 +108,7 @@ async function setup(copilotCommand, tlsRoot) {
     });
   const mcpEndpoint = tlsRoot
     ? await startTools(handlers.mcp, errors, tlsRoot)
-    : 'https://mcp.invalid/api';
+    : (endpoints?.mcpEndpoint ?? 'https://mcp.invalid/api');
   const gateway = async (url, options) => {
     if (url === copilotEndpoint) {
       const { grant, claim } = JSON.parse(options.body);
@@ -115,6 +119,7 @@ async function setup(copilotCommand, tlsRoot) {
       if (reply.status !== 200) errors.push('redemption ' + reply.status);
       return new Response(reply.body, reply);
     }
+    if (url !== engineEndpoint) throw Error('unexpected worker destination');
     const response = await engine(new Request(url, options));
     const value = JSON.parse(response.body);
     if (value.error) errors.push(value.error.code);
@@ -187,22 +192,24 @@ async function setup(copilotCommand, tlsRoot) {
       return new Response(null, { status: 204 });
     }
     if (path === '/intent/challenge' && !servers.has(id)) {
-      const server = createIntentWorker({
-        verificationKey: publicKey,
-        engineEndpoint,
-        ...provider,
-        mcpEndpoint,
-        runtimeVersion,
-        execute: tlsRoot ? undefined : execute,
-        fetcher: gateway,
-        copilotCommand,
-        prepareRuntime: copilotCommand
-          ? undefined
-          : async ({ grant }) => {
-              grants.push(grant);
-              return { token: randomUUID(), expiresAt: Date.now() + 30000 };
-            },
-      });
+      const server = bundle
+        ? await bundle.loadIntentWorker(bundle.env, { fetcher: gateway })
+        : createIntentWorker({
+            verificationKey: publicKey,
+            engineEndpoint,
+            ...provider,
+            mcpEndpoint,
+            runtimeVersion,
+            execute: tlsRoot ? undefined : execute,
+            fetcher: gateway,
+            copilotCommand,
+            prepareRuntime: copilotCommand
+              ? undefined
+              : async ({ grant }) => {
+                  grants.push(grant);
+                  return { token: randomUUID(), expiresAt: Date.now() + 30000 };
+                },
+          });
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       servers.set(id, server);
     }
@@ -575,3 +582,46 @@ it.each(['lost reply', 'revoked'])(
     expect(servers.size).toBe(0);
   },
 );
+
+it('executes a signed stage from the standalone image context with the packaged relay and prompts', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'intent-package-'));
+  try {
+    const version = await packageIntentWorker(root);
+    const folder = join(root, 'node_modules', '@github', 'copilot-linux-x64');
+    await mkdir(folder, { recursive: true });
+    const command = join(folder, 'copilot');
+    const cli = new URL(
+      '../../../agentcore/test/intent-copilot-cli.mjs?discovery',
+      import.meta.url,
+    );
+    await writeFile(
+      command,
+      '#!' + process.execPath + '\nimport(' + JSON.stringify(cli.href) + ');',
+      { mode: 0o700 },
+    );
+    const env = {
+      INTENT_GATEWAY_ORIGIN: 'https://gateway.azurewebsites.net',
+      INTENT_BROKER_ORIGIN: 'https://broker.azurewebsites.net',
+      INTENT_SESSION_PUBLIC_KEY: publicKey
+        .export({ format: 'der', type: 'spki' })
+        .toString('base64'),
+      RUNTIME_MCP_CREDENTIALS: 'gateway_only',
+    };
+    const { loadIntentWorker } = await import(
+      /* @vite-ignore */ pathToFileURL(join(root, 'index.js')).href
+    );
+    const f = await setup(command, undefined, { version, env, loadIntentWorker });
+    await f.start();
+    expect(await f.tick()).toBe('pending');
+    await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), {
+      interval: 25,
+      timeout: 5000,
+    });
+    expect(f.errors).toEqual([]);
+    expect(f.secrets.get).toHaveBeenCalledOnce();
+    expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+    expect(servers.size).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30000);

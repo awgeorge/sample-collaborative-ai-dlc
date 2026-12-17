@@ -72,7 +72,10 @@ try {
   const { tools } = await client.listTools();
   if (tools.length !== 3 || tools.some(({ name }) => !relay.tools.includes(name)))
     throw Error('unexpected tools');
-  if (!resume)
+  if (new URL(import.meta.url).searchParams.has('discovery')) {
+    // The standalone image test pins Azure origins. Keep discovery offline.
+    if (!prompt.length) throw Error('missing stage prompt');
+  } else if (!resume)
     await tool('ask_question', {
       questions: [
         { text: 'Which branch?', type: 'single', options: [{ label: 'main' }, { label: 'other' }] },

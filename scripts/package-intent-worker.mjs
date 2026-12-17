@@ -20,6 +20,9 @@ export async function packageIntentWorker(directory) {
   };
   const { metafile } = await build({
     absWorkingDir: root,
+    // jsonc-parser's UMD factory hides relative require calls from esbuild.
+    // Bundle its static imports so lazy stage loading works outside the checkout.
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     entryPoints: Object.entries(entries).map(([out, file]) => ({
       out,
       in: path.join(source, file),
