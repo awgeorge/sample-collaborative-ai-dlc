@@ -1,4 +1,4 @@
-import { BlockBlobClient } from '@azure/storage-blob';
+import { ContainerClient } from '@azure/storage-blob';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
@@ -7,6 +7,7 @@ import { validateOperations } from './deploy-azure-functions.mjs';
 
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const maxJournalBytes = 16384;
+const journalName = 'applications.json';
 const strongETag = (value) => typeof value === 'string' && /^"[^"\s]+"$/.test(value);
 const isVersion = (value) =>
   typeof value === 'string' &&
@@ -14,8 +15,7 @@ const isVersion = (value) =>
   Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString().slice(0, 23) === value.slice(0, 23);
 
-// Only two immutable versions of the bound journal can supply evidence.
-// No caller-provided pool, operation ID, URL or version search is allowed.
+// Approvals identify immutable bytes, never a caller-provided URL or worker.
 function reconciliationApproval(value) {
   const pins = JSON.parse(value || 'null');
   if (
@@ -33,7 +33,7 @@ function reconciliationApproval(value) {
 export function journalTarget(binding) {
   releaseGroup(binding);
   const url =
-    'https://' + binding.prefix + 'objects.blob.core.windows.net/quorum-releases/applications.json';
+    'https://' + binding.prefix + 'objects.blob.core.windows.net/quorum-releases/' + journalName;
   if (binding.journal_url !== url) throw new Error('Unexpected Quorum journal binding');
   return url;
 }
@@ -172,15 +172,65 @@ async function readJournal(response, scope) {
   };
 }
 
+// A prefix listing can contain siblings. Only the exact bound journal
+// contributes evidence. Version IDs preserve seven digits of precision.
+async function listJournalVersions(container, head) {
+  const listing = container.listBlobsFlat({
+    prefix: journalName,
+    includeVersions: true,
+    includeDeleted: true,
+    abortSignal: AbortSignal.timeout(30000),
+  });
+  const versions = new Map();
+  const markers = new Set();
+  const maxPageSize = 256;
+  let marker;
+  for await (const page of listing.byPage({ maxPageSize })) {
+    const items = page.segment.blobItems;
+    const next = page.continuationToken;
+    if (
+      page.serviceEndpoint !== new URL('/', container.url).href ||
+      page.containerName !== container.containerName ||
+      page.prefix !== journalName ||
+      (page.marker || undefined) !== marker ||
+      items.length > maxPageSize ||
+      (next && (markers.has(next) || markers.size >= 63 || next.length > 4096))
+    )
+      throw new Error('Invalid or incomplete Quorum journal listing');
+    for (const item of items) {
+      if (item.name !== journalName) continue;
+      const id = item.versionId;
+      if (
+        item.snapshot ||
+        !isVersion(id) ||
+        id > head ||
+        versions.has(id) ||
+        !!item.isCurrentVersion !== (id === head)
+      )
+        throw new Error('Invalid Quorum journal version inventory');
+      versions.set(id, !!item.deleted);
+    }
+    if (next) markers.add(next);
+    marker = next;
+  }
+  if (!versions.has(head)) throw new Error('Missing current Quorum journal version');
+  return [...versions.keys()]
+    .toSorted()
+    .toReversed()
+    .map((version) => ({ version, deleted: versions.get(version) }));
+}
+
 // This blob is the serialization point even across runners. A write that
 // loses its response or races another runner must halt before another POST.
 async function openJournal(binding, credential, httpClient) {
   const scope = (binding.tenant_id + releaseGroup(binding)).toLowerCase();
-  const blob = new BlockBlobClient(journalTarget(binding), credential, {
+  const url = journalTarget(binding);
+  const container = new ContainerClient(url.slice(0, url.lastIndexOf('/')), credential, {
     httpClient,
     retryOptions: { maxTries: 1, tryTimeoutInMs: 15000 },
     redirectOptions: { allowCrossOriginRedirects: false },
   });
+  const blob = container.getBlockBlobClient(journalName);
   let response;
   try {
     response = await downloadJournal(blob);
@@ -217,7 +267,8 @@ async function openJournal(binding, credential, httpClient) {
     const properties = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
     if (properties.etag !== etag) throw new Error('Quorum release changed during verification');
   }
-  return { ...live, approvedVersion, save, verifyVersion };
+  const listVersions = () => listJournalVersions(container, live.version);
+  return { ...live, approvedVersion, listVersions, save, verifyVersion };
 }
 
 // Keep the precise source binding across a crash, even when replacing an
@@ -323,6 +374,12 @@ async function reconcileRollback(journal, target, from, pins) {
     throw new Error('Expected a legacy ZIP rollback with a missing source');
 
   const before = await approvedVersion(pins.source_version, pins.source_sha256);
+  const versions = await journal.listVersions();
+  const sourceIndex = versions.findIndex((item) => item.version === pins.source_version);
+  if (versions[replay ? 1 : 0]?.version !== pins.journal_version)
+    throw new Error('Stale Quorum journal reconciliation');
+  if (sourceIndex < 0 || versions.slice(0, sourceIndex + 1).some((item) => item.deleted))
+    throw new Error('Missing or deleted Quorum journal history');
   const source = before.pending;
   if (
     !source ||
@@ -363,6 +420,8 @@ async function reconcileRollback(journal, target, from, pins) {
     resume: record.operations,
     completed: !legacy.pending,
     async complete() {
+      if (!isDeepStrictEqual(versions, await journal.listVersions()))
+        throw new Error('Quorum journal history changed during verification');
       if (replay) await verifyVersion();
       else await save(next);
       return { reconciled: true, from, pending: !!legacy.pending, ...pins };

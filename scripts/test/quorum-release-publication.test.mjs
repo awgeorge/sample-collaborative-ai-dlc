@@ -27,6 +27,7 @@ function releaseStorage() {
     version: 0,
     versions: new Map(),
     versionReads: [],
+    lists: [],
     get versionId() {
       return '2026-12-17T00:00:00.' + String(this.version).padStart(7, '0') + 'Z';
     },
@@ -38,12 +39,10 @@ function releaseStorage() {
     },
     writes: [],
     async sendRequest(request) {
-      assert.equal(request.url.split('?')[0], journalUrl);
       assert.equal(request.headers.get('authorization'), 'Bearer fixture');
       const { searchParams } = new URL(request.url);
       const version = searchParams.get('versionid');
       searchParams.delete('timeout');
-      assert.equal(searchParams.size, version ? 1 : 0, request.url);
       if (version) {
         assert.equal(request.method, 'GET');
         this.versionReads.push(version);
@@ -64,6 +63,50 @@ function releaseStorage() {
           { bodyAsText: '<Error><Code>' + code + '</Code></Error>' },
         );
       if (this.error) return reject(...this.error);
+      if (searchParams.get('comp') === 'list') {
+        assert.equal(request.method, 'GET');
+        assert.equal(request.url.split('?')[0], journalUrl.split('/applications.json')[0]);
+        assert.equal(searchParams.get('restype'), 'container');
+        assert.equal(searchParams.get('prefix'), 'applications.json');
+        assert.deepEqual(searchParams.get('include').split(',').toSorted(), [
+          'deleted',
+          'versions',
+        ]);
+        assert.ok(Number(searchParams.get('maxresults')) > 0);
+        const marker = searchParams.get('marker') ?? '';
+        this.lists.push(marker);
+        const items = [...this.versions.keys()].map((id) => ({
+          name: 'applications.json',
+          id,
+          current: id === this.versionId,
+        }));
+        const page = this.listPage?.(items, marker) ?? { items };
+        if (page.denied) return reject(403, 'AuthorizationFailure');
+        const rows = page.items.map(
+          ({ name, id, current, deleted }) =>
+            '<Blob><Name>' +
+            name +
+            '</Name><VersionId>' +
+            id +
+            '</VersionId>' +
+            (current ? '<IsCurrentVersion>true</IsCurrentVersion>' : '') +
+            (deleted ? '<Deleted>true</Deleted>' : '') +
+            '<Properties><BlobType>BlockBlob</BlobType></Properties></Blob>',
+        );
+        const bodyAsText =
+          '<EnumerationResults ServiceEndpoint="' +
+          new URL(journalUrl).origin +
+          '/" ContainerName="quorum-releases"><Prefix>applications.json</Prefix>' +
+          (marker ? '<Marker>' + marker + '</Marker>' : '') +
+          '<Blobs>' +
+          rows.join('') +
+          '</Blobs><NextMarker>' +
+          (page.next ?? '') +
+          '</NextMarker></EnumerationResults>';
+        return response(200, { 'content-type': 'application/xml' }, { bodyAsText });
+      }
+      assert.equal(request.url.split('?')[0], journalUrl);
+      assert.equal(searchParams.size, version ? 1 : 0, request.url);
       const etag = '"' + this.version + '"';
       if (request.method === 'HEAD') return response(200, { etag });
       if (request.method === 'GET') {
@@ -1124,13 +1167,58 @@ test('reconciliation checks both pools, destination routes and a fresh drain eve
   assert.deepEqual(state.uploads, []);
 });
 
+test('the journal inventory follows opaque markers, orders versions and excludes prefix siblings', async (t) => {
+  const { journal, options } = await legacyRollback(t);
+  journal.listPage = (items, marker) =>
+    marker
+      ? { items: items.slice(0, -1).toReversed() }
+      : {
+          items: [items.at(-1), { ...items.at(-1), name: 'applications.json.backup' }],
+          next: 'older+/=',
+        };
+  await publishQuorumRelease(options);
+  assert.deepEqual(journal.lists, ['', 'older+/=', '', 'older+/=']);
+});
+
+test('denied, ambiguous, deleted or incomplete history never permits a repair', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  const { version } = journal;
+  for (const listPage of [
+    () => ({ denied: true }),
+    (items) => ({ items: items.slice(0, -1) }),
+    (items) => ({ items: [...items, items.at(-1)] }),
+    (items) => ({ items: [...items, { ...items[0], id: 'bad' }] }),
+    (items) => ({ items: items.map((item) => ({ ...item, current: true })) }),
+    (items) => ({ items: items.map((item) => ({ ...item, deleted: !item.current })) }),
+    (items) => ({ items: [items.at(-1)], next: 'same' }),
+  ]) {
+    journal.listPage = listPage;
+    await assert.rejects(publishQuorumRelease(options), /AuthorizationFailure|Quorum journal/);
+  }
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('removal of history during drain invalidates the repair even with an unchanged live ETag', async (t) => {
+  const { journal, options, state, pins } = await legacyRollback(t);
+  const { version } = journal;
+  state.messages = () => {
+    journal.versions.delete(pins.source_version);
+    return 0;
+  };
+  await assert.rejects(publishQuorumRelease(options), /history changed/);
+  assert.equal(journal.version, version);
+  assert.deepEqual(state.uploads, []);
+});
+
 test('a racing release invalidates the repair and its original approval even with identical bytes', async (t) => {
   const { journal, options, state } = await legacyRollback(t);
   const count = journal.writes.length;
-  state.messages = () => {
-    journal.retain(journal.state);
-    state.messages = undefined;
-    return 0;
+  const send = journal.sendRequest.bind(journal);
+  journal.sendRequest = async (request) => {
+    if (request.method === 'PUT') journal.retain(journal.state);
+    return send(request);
   };
   await assert.rejects(publishQuorumRelease(options), { statusCode: 412 });
   await assert.rejects(publishQuorumRelease(options), /Stale Quorum journal/);
@@ -1150,7 +1238,7 @@ test('repair replay rejects changes during verification and later recovery progr
     state.messages = undefined;
     return 0;
   };
-  await assert.rejects(publishQuorumRelease(options), /changed during verification/);
+  await assert.rejects(publishQuorumRelease(options), /version inventory/);
   await assert.rejects(publishQuorumRelease(options), /Stale Quorum journal/);
   assert.equal(journal.writes.length, count);
   assert.equal(journal.state.pending.operations.length, 2);
