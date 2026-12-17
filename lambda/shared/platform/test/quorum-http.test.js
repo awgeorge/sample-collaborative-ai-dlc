@@ -302,3 +302,25 @@ it('checks an entire batch at its answer route and rejects unsupported gate kind
   expect((await f.post('gates/other/answer', { answer: 'approve' })).status).toBe(501);
   expect((await platform.execution.getHumanTask(executionId, 'other')).status).toBe('pending');
 });
+
+it('does not open an edit in the gap between a saved gate answer and its delayed resume', async () => {
+  const f = await client(async () => ({ accepted: true }));
+  const executionId = f.scope.intentId;
+  const task = { ...f.scope, executionId, orchestratorRunId: 'run', humanTaskId: 'parked' };
+  await platform.execution.updateExecution({
+    executionId,
+    status: 'RUNNING',
+    orchestratorRunId: 'run',
+  });
+  await platform.controllerActivities.openEngineGate({ ...task, kind: 'approval' });
+  await platform.execution.answerHumanTask({
+    executionId,
+    humanTaskId: task.humanTaskId,
+    answer: 'approve',
+    status: 'approved',
+    answeredBy: f.actor.userId,
+  });
+  expect(await f.start()).toMatchObject({ status: 409, body: { code: 'gate_resume_pending' } });
+  expect(await platform.execution.listQuorumEdits(executionId)).toEqual([]);
+  expect((await platform.controllerActivities.resumeHumanTask(task)).gate.answer).toBe('approve');
+});
