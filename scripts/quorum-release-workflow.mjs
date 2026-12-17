@@ -66,6 +66,12 @@ export async function publishFromActions(
   } catch {
     // SDK failures can include request bodies or headers.
     const stage = context.payload.inputs?.stage;
+    if (stage === 'history') {
+      core.setFailed(
+        'Quorum journal history could not be verified. Check retained versions, operation IDs, stopped routes and drain evidence before selecting a source.',
+      );
+      return;
+    }
     if (stage === 'reconcile') {
       core.setFailed(
         'Quorum journal reconciliation halted. Check both approved Blob versions and hashes, operation IDs, stopped routes and drain evidence.',

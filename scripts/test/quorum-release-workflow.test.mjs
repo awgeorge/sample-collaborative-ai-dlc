@@ -27,6 +27,7 @@ test('only manual protected publication can request OIDC and the build only prod
     'applications',
     'recover',
     'rollback',
+    'history',
     'reconcile',
     'readiness',
     'restore',
@@ -46,6 +47,7 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.match(publish.environment, /quorum-worker.*quorum-applications/);
   assert.match(publish.if, /inputs.stage == 'recover'/);
   assert.match(publish.if, /inputs.stage == 'rollback'/);
+  assert.match(publish.if, /inputs.stage == 'history'/);
   assert.match(publish.if, /inputs.stage == 'reconcile'/);
   assert.equal(publish.steps[0].with.ref, undefined);
   for (const job of [prepare, publish]) {
@@ -93,11 +95,11 @@ test('pool restoration requires the separate protected environment and a second 
     );
 });
 
-test('ZIP recovery, rollback and reconciliation select the protected ZIP environment without Terraform', () => {
+test('ZIP recovery, rollback, history and reconciliation select the protected ZIP environment without Terraform', () => {
   const { publish } = workflow.jobs;
   assert.match(
     publish.environment,
-    /\(inputs.stage == 'recover' \|\| inputs.stage == 'rollback' \|\| inputs.stage == 'reconcile'\) && 'quorum-zip-recovery'/,
+    /\(inputs.stage == 'recover' \|\| inputs.stage == 'rollback' \|\| inputs.stage == 'history' \|\| inputs.stage == 'reconcile'\) && 'quorum-zip-recovery'/,
   );
   assert.equal(
     publish.steps.at(-1).env.QUORUM_DRAIN_BINDING,
@@ -138,7 +140,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
   assert.deepEqual(await check({}), { name: 'quorum-123-2', revision });
   const older = 'b'.repeat(40);
   await assert.rejects(check({ head_sha: older }, '123', 'applications'), /successful Quorum/);
-  for (const stage of ['recover', 'rollback', 'reconcile', 'readiness', 'restore']) {
+  for (const stage of ['recover', 'rollback', 'history', 'reconcile', 'readiness', 'restore']) {
     assert.deepEqual(await check({ head_sha: older }, '123', stage), {
       name: 'quorum-123-2',
       revision: older,
@@ -208,7 +210,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
   assert.deepEqual(summaries, [receipt]);
   const older = 'c'.repeat(40);
   const restore = { ...env, QUORUM_CANDIDATE_REVISION: older, QUORUM_RELEASE_FROM: 'd'.repeat(64) };
-  for (const stage of ['recover', 'rollback', 'reconcile', 'readiness', 'restore']) {
+  for (const stage of ['recover', 'rollback', 'history', 'reconcile', 'readiness', 'restore']) {
     const historical = { ...context, payload: { ...context.payload, inputs: { stage } } };
     await publishFromActions(core, historical, restore, async (options) => {
       assert.equal(options.stage, stage);
@@ -223,6 +225,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
     receipt,
     { stage: 'recover', revision: older },
     { stage: 'rollback', revision: older },
+    { stage: 'history', revision: older },
     { stage: 'reconcile', revision: older },
     { stage: 'readiness', revision: older },
     { stage: 'restore', revision: older },
@@ -260,8 +263,15 @@ test('requests the Entra assertion lazily and reports only the verified release 
     fail,
   );
   assert.match(failures.at(-1), /journal reconciliation.*Blob versions.*drain/);
-  assert.equal(attempts, 5);
-  assert.equal(failures.length, 8);
+  await publishFromActions(
+    core,
+    { ...context, payload: { ...context.payload, inputs: { stage: 'history' } } },
+    restore,
+    fail,
+  );
+  assert.match(failures.at(-1), /journal history.*versions.*drain/);
+  assert.equal(attempts, 6);
+  assert.equal(failures.length, 9);
   assert.doesNotMatch(failures.join(' '), /private provider message|fixture-assertion/);
   assert.deepEqual(summaries, expected);
 });

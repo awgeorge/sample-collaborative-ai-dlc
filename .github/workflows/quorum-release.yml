@@ -6,7 +6,7 @@ on:
       stage:
         description: Prepare, publish, verify or reconcile a Quorum release
         type: choice
-        options: [prepare, worker, applications, recover, rollback, reconcile, readiness, restore]
+        options: [prepare, worker, applications, recover, rollback, history, reconcile, readiness, restore]
         default: prepare
         required: true
       candidate_run_id:
@@ -59,12 +59,14 @@ jobs:
     if: >-
       vars.QUORUM_RELEASES_ENABLED == 'true' &&
       (inputs.stage == 'worker' || inputs.stage == 'applications' ||
-       inputs.stage == 'recover' || inputs.stage == 'rollback' || inputs.stage == 'reconcile' || inputs.stage == 'readiness' ||
+       inputs.stage == 'recover' || inputs.stage == 'rollback' ||
+       inputs.stage == 'history' || inputs.stage == 'reconcile' || inputs.stage == 'readiness' ||
        (inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED == 'true')) &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     environment: >-
       ${{ inputs.stage == 'worker' && 'quorum-worker' ||
-      (inputs.stage == 'recover' || inputs.stage == 'rollback' || inputs.stage == 'reconcile') && 'quorum-zip-recovery' ||
+      (inputs.stage == 'recover' || inputs.stage == 'rollback' ||
+      inputs.stage == 'history' || inputs.stage == 'reconcile') && 'quorum-zip-recovery' ||
       (inputs.stage == 'restore' || inputs.stage == 'readiness') && 'quorum-pool-restore' ||
       'quorum-applications' }}
     runs-on: [self-hosted, linux, x64, quorum-release]
