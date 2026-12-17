@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createPostgresArtifactRepository } from '../postgres/artifacts.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { artifact, humanArtifactScope } from './artifact-fixture.js';
@@ -181,4 +182,202 @@ it('detects a replaced downstream document but still allows rejection', async ()
     approvedArtifactIds: [],
   });
   expect((await request(f)).state).toBe('PLANNING');
+});
+
+const candidate = (row, content = '# Updated\n') => ({ artifactId: row.logicalKey, content });
+const apply = (f, rewrites, overrides = {}) =>
+  platform.controllerActivities.applyQuorumEdit({ ...f.input, rewrites, ...overrides });
+const readDocument = (f, row, revision) =>
+  platform.knowledge.getArtifactContent(f.scope, { artifactId: row.logicalKey, revision });
+
+it('applies approved changes once, rotates collaboration epochs and preserves parked steering and history', async () => {
+  const f = await pending();
+  const changes = [candidate(f.source), candidate(f.consumer, '# New estimates\n')];
+  await f.review();
+  await expect(apply(f, changes)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await f.decide();
+  await expect(apply(f, changes, { runId: randomUUID() })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  const [first, second] = await Promise.all([apply(f, changes), apply(f, changes)]);
+  expect(first).toEqual(second);
+  expect(first).toMatchObject({
+    state: 'SUCCEEDED',
+    updatedArtifactIds: [f.consumer.logicalKey],
+    verifiedArtifactIds: [],
+    failedArtifactIds: [],
+  });
+  for (const row of [f.source, f.consumer]) {
+    const next = await readDocument(f, row);
+    expect(next).toMatchObject({
+      revision: 2,
+      editOrigin: 'quorum',
+      editedBy: 'quorum',
+      staleSince: null,
+    });
+    expect(next.collaborationEpoch).not.toBe(row.collaborationEpoch);
+    expect((await readDocument(f, row, 1)).content).toBe(row.content);
+    await expect(
+      platform.knowledge.editArtifact(f.scope, {
+        artifactId: row.logicalKey,
+        content: 'Old autosave',
+        actor: f.actor,
+        collaborationEpoch: row.collaborationEpoch,
+        ifEditRevision: null,
+      }),
+    ).rejects.toMatchObject({ code: 'artifact_replaced' });
+  }
+  const records = await platform.execution.getExecutionRecords(f.scope.intentId);
+  expect(records.steering).toMatchObject([{ kind: 'artifact-edit', createdBy: f.actor.userId }]);
+  expect(records.steering[0].message).toContain(f.consumer.logicalKey);
+  expect(
+    records.events.filter((event) => event.eventType === 'v2.quorum_edit.succeeded'),
+  ).toHaveLength(1);
+  await expect(apply(f, [candidate(f.source, 'Different')])).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+});
+
+it('never accepts extra or duplicate rewrites and leaves unchecked documents stale', async () => {
+  const f = await pending();
+  await f.review();
+  await f.decide({ approvedArtifactIds: [] });
+  const target = candidate(f.source);
+  for (const other of [candidate(f.consumer), target, { artifactId: 'unknown', content: 'forged' }])
+    await expect(apply(f, [target, other])).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect((await readDocument(f, f.source)).revision).toBe(1);
+  await apply(f, [target]);
+  expect(await readDocument(f, f.consumer)).toMatchObject({
+    revision: 1,
+    staleReason: `edit:${f.source.logicalKey}:${f.edit.editId}`,
+  });
+});
+
+it('uses the approved verify action and refuses a rewrite in its place', async () => {
+  const f = await pending();
+  await platform.controllerActivities.recordQuorumPlan({
+    ...f.input,
+    plan: {
+      items: [
+        {
+          artifactId: f.consumer.logicalKey,
+          action: 'verify-unaffected',
+          rationale: 'No timeline dependency',
+        },
+      ],
+    },
+  });
+  await f.decide();
+  await expect(apply(f, [candidate(f.source), candidate(f.consumer)])).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  expect(await apply(f, [candidate(f.source)])).toMatchObject({
+    verifiedArtifactIds: [f.consumer.logicalKey],
+  });
+  expect(await readDocument(f, f.consumer)).toMatchObject({
+    revision: 1,
+    verifiedBy: 'quorum',
+    staleSince: null,
+  });
+});
+
+it('protects section structure on both source and downstream updates', async () => {
+  const base = await humanArtifactScope(platform);
+  for (const id of ['source', 'consumer'])
+    await platform.knowledge.createArtifact(
+      base.scope,
+      artifact(id, id + '-stage', '## First\nA\n## Second\nB\n'),
+    );
+  const f = await pending(base);
+  await f.review();
+  await f.decide();
+  await expect(apply(f, [candidate(f.source, 'Flattened')])).rejects.toMatchObject({
+    code: 'INVALID_QUORUM_REWRITE',
+  });
+  expect((await f.read()).state).toBe('APPLYING');
+  const result = await apply(f, [
+    candidate(f.source, '## First\nRevised\n## Second\nB\n'),
+    candidate(f.consumer, 'Flattened'),
+  ]);
+  expect(result.failedArtifactIds).toEqual([
+    { artifactId: f.consumer.logicalKey, reason: 'structure_changed' },
+  ]);
+  expect((await readDocument(f, f.consumer)).staleSince).toBeTruthy();
+});
+
+it('rejects late application after a reviewed document is replaced', async () => {
+  const f = await pending();
+  await f.review();
+  await f.decide();
+  await platform.knowledge.createArtifact(
+    f.scope,
+    artifact('consumer', 'consumer-stage', 'Another stage wrote this.'),
+  );
+  await expect(apply(f, [candidate(f.source), candidate(f.consumer)])).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  expect((await readDocument(f, f.source)).revision).toBe(1);
+  expect((await f.close('APPLYING')).state).toBe('FAILED');
+});
+
+it('rolls back revisions, projections, steering and events on a failed final audit write', async () => {
+  const f = await pending();
+  await f.review();
+  const decision = await f.decide();
+  const rewrites = [candidate(f.source, '## Timeline\nUpdated.'), candidate(f.consumer)];
+  const failing = createPostgresArtifactRepository(
+    {
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (sql, args) =>
+            args?.[2]?.eventType === 'v2.quorum_edit.succeeded'
+              ? Promise.reject(new Error('Audit unavailable'))
+              : client.query(sql, args),
+          release: (discard) => client.release(discard),
+        };
+      },
+    },
+    { binding: platform.binding },
+  );
+  await expect(failing.quorumActivities.applyQuorumEdit({ ...f.input, rewrites })).rejects.toThrow(
+    'Audit unavailable',
+  );
+  expect(await f.read()).toEqual(decision);
+  expect(await readDocument(f, f.source, 2)).toBeNull();
+  expect(await readDocument(f, f.consumer, 2)).toBeNull();
+  const records = await platform.execution.getExecutionRecords(f.scope.intentId);
+  expect(records.steering).toHaveLength(0);
+  expect(records.events).toHaveLength(3);
+  const projections = () =>
+    pool.query(
+      'SELECT source_revision FROM artifact_derivations WHERE project_id=$1 AND intent_id=$2',
+      [f.scope.projectId, f.scope.intentId],
+    );
+  expect((await projections()).rowCount).toBe(0);
+  await apply(f, rewrites);
+  expect((await projections()).rows).toMatchObject([
+    { source_revision: 2 },
+    { source_revision: 2 },
+  ]);
+});
+
+it('rechecks the deciding member before committing a delayed application', async () => {
+  const f = await pending();
+  await f.review();
+  const change = async (role) =>
+    platform.membership.change({
+      spaceId: f.scope.projectId,
+      userId: f.viewer.userId,
+      actorId: f.actor.userId,
+      role,
+      action: 'role-changed',
+      before: await platform.membership.get(f.scope.projectId, f.viewer.userId),
+    });
+  await change('member');
+  await f.decide({ actor: f.viewer });
+  await change('viewer');
+  await expect(apply(f, [candidate(f.source)])).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
+  expect((await readDocument(f, f.source)).revision).toBe(1);
+  await f.close('APPLYING');
 });

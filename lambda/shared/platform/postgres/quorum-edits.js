@@ -85,6 +85,7 @@ export function createQuorumEdits({
   downstream,
   changed,
   appendProcess,
+  applyDocuments,
 }) {
   const snapshot = async (db, scope, artifactId) => {
     const all = await readArtifactEntries(db, scope);
@@ -198,20 +199,18 @@ export function createQuorumEdits({
           ? edit.plan.items.map((item) => item.artifactId).filter((id) => selected.has(id))
           : [];
         // Rejecting is still possible after a document changes.
-        const heads = approve
-          ? (await reviewed(db, scope, editor.meta, edit)).targets
-          : new Map([
-              [
-                edit.artifactId,
-                currentHead(await readArtifactEntries(db, scope), scope, edit.artifactId),
-              ],
-            ]);
-        await authorizeHeads(
-          db,
-          scope,
-          editor,
-          [edit.artifactId, ...approved].map((id) => heads.get(id)),
-        );
+        if (approve) {
+          const { targets } = await reviewed(db, scope, editor.meta, edit);
+          await authorizeHeads(
+            db,
+            scope,
+            editor,
+            [edit.artifactId, ...approved].map((id) => targets.get(id)),
+          );
+        } else {
+          const head = currentHead(await readArtifactEntries(db, scope), scope, edit.artifactId);
+          await authorizeHeads(db, scope, editor, [head]);
+        }
         const now = clock();
         const result = await transition(
           db,
@@ -263,6 +262,50 @@ export function createQuorumEdits({
           );
           return result;
         }),
+      async applyQuorumEdit(input) {
+        requireFields(input, [...activityFields, 'rewrites']);
+        requireIdentifier(input.runId, 'runId');
+        if (!Array.isArray(input.rewrites))
+          throw new PlatformError('INVALID_REWRITES', 'Expected Quorum rewrites');
+        const applyHash = digest(input.rewrites);
+        return transaction(pool, async (db) => {
+          // Discover the reviewer before acquiring locks in the normal
+          // membership -> execution order. Re-read the decision under lock.
+          const hint = await readEdit(db, input, input.editId);
+          if (hint.workflowRunId !== input.runId || !hint.decidedBy) throw conditionalFailure();
+          const editor = await lockEditor(db, input, { userId: hint.decidedBy });
+          const edit = await readEdit(db, input, input.editId);
+          if (
+            edit.workflowRunId !== input.runId ||
+            edit.decidedBy !== hint.decidedBy ||
+            editor.meta.intentId !== input.intentId
+          )
+            throw conditionalFailure();
+          if (edit.state === 'SUCCEEDED' && edit.applyHash === applyHash)
+            return mapQuorumEdit(edit);
+          if (edit.state !== 'APPLYING')
+            throw conditionalFailure('Expected an approved Quorum plan');
+          const { targets } = await reviewed(db, input, editor.meta, edit);
+          await authorizeHeads(
+            db,
+            input,
+            editor,
+            [edit.artifactId, ...edit.approvedArtifactIds].map((id) => targets.get(id)),
+          );
+          const now = clock();
+          const outcome = await applyDocuments(db, input, edit, targets, now);
+          const result = await transition(db, edit, 'SUCCEEDED', { ...outcome, applyHash }, now);
+          await changed(
+            db,
+            input,
+            { userId: 'quorum' },
+            'v2.quorum_edit.succeeded',
+            `Quorum updated the source and ${outcome.updatedArtifactIds.length} downstream document(s). ${outcome.failedArtifactIds.length} approved rewrite(s) failed.`,
+            now,
+          );
+          return result;
+        });
+      },
       closeQuorumEdit: (input) =>
         activity(input, ['fromState'], async (db, _meta, edit) => {
           const from = input.fromState;

@@ -17,6 +17,7 @@ import { validateStructuredBlock, REGISTRY } from '../../artifact-extractors.js'
 import { compactArtifact } from '../../graph-rows.js';
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
+import { applyQuorumDocuments } from './quorum-documents.js';
 import { createQuorumEdits } from './quorum-edits.js';
 import { checkEditWindow } from './quorum-state.js';
 import { evaluateStageAccess } from '../../stage-access.js';
@@ -455,6 +456,54 @@ export function createPostgresArtifactRepository(
     );
   };
 
+  const writeRevision = async (db, scope, head, before, { content, actor, now, editId }) => {
+    contentBody(content, before.artifactType);
+    const { writeHash: _writeHash, editRef: _editRef, ...previous } = before;
+    const data = await persist(db, scope, {
+      ...previous,
+      storageId: head.artifact_id,
+      revision: before.revision + 1,
+      content,
+      contentHash: digest(content),
+      editedBy: actor.userId,
+      editedByName: actor.displayName ?? '',
+      editOrigin: editId ? 'quorum' : 'human',
+      ...(editId ? { editRef: 'qedit:' + editId, collaborationEpoch: ids() } : {}),
+      editedAt: now,
+      updatedAt: now,
+      editRevision: ids(),
+      staleSince: null,
+      staleReason: null,
+      relationships: await relationships(db, scope, head.artifact_id),
+    });
+    if (editId)
+      await derivations.mirror(db, scope, {
+        ...data,
+        logicalKey: artifactLogicalKeyFromRow(head.view),
+      });
+  };
+  const markStale = (db, scope, head, now, staleReason) =>
+    db.query(
+      'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
+      [...scoped(scope), head.artifact_id, { staleSince: now, staleReason }],
+    );
+  const verifyHead = async (db, scope, head, actor, note, now) => {
+    await db.query(
+      'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
+      [
+        ...scoped(scope),
+        head.artifact_id,
+        {
+          verifiedBy: actor.userId,
+          verifiedByName: actor.displayName ?? '',
+          verifiedAt: now,
+          verifyNote: note,
+          staleSince: null,
+          staleReason: null,
+        },
+      ],
+    );
+  };
   return Object.freeze({
     ...createQuorumEdits({
       pool,
@@ -467,6 +516,17 @@ export function createPostgresArtifactRepository(
       downstream,
       changed,
       appendProcess,
+      applyDocuments: (db, scope, edit, targets, now) =>
+        applyQuorumDocuments(db, scope, edit, targets, {
+          now,
+          ids,
+          load,
+          writeRevision,
+          markStale,
+          verifyHead,
+          appendProcess,
+          changed,
+        }),
     }),
     async mirrorArtifactDerivations(
       scope,
@@ -622,38 +682,14 @@ export function createPostgresArtifactRepository(
             'Artifact changed while saving; retry from the current document',
             409,
           );
-        contentBody(content, before.artifactType);
         const now = clock(),
           reference = artifactLogicalKeyFromRow(head.view);
         const descendants = await downstream(db, scope, reference);
-        const { writeHash: _writeHash, ...previous } = before;
-        await persist(db, scope, {
-          ...previous,
-          storageId: head.artifact_id,
-          revision: before.revision + 1,
-          content,
-          contentHash: digest(content),
-          editedBy: actor.userId,
-          editedByName: actor.displayName ?? '',
-          editOrigin: 'human',
-          editedAt: now,
-          updatedAt: now,
-          editRevision: ids(),
-          staleSince: null,
-          staleReason: null,
-          relationships: await relationships(db, scope, head.artifact_id),
-        });
+        await writeRevision(db, scope, head, before, { content, actor, now });
         for (const descendant of descendants) {
           const target = headFor(all, scope, descendant.id);
           if (!target) throw conditionalFailure('Downstream artifact changed during editing');
-          await db.query(
-            'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
-            [
-              ...scoped(scope),
-              target.artifact_id,
-              { staleSince: now, staleReason: `edit:${reference}:${now}` },
-            ],
-          );
+          await markStale(db, scope, target, now, `edit:${reference}:${now}`);
         }
         let steering = null;
         if (meta.status === 'WAITING') {
@@ -698,21 +734,7 @@ export function createPostgresArtifactRepository(
         const { head, before } = await humanArtifact(db, scope, artifactId, actor, false);
         const now = clock(),
           reference = artifactLogicalKeyFromRow(head.view);
-        await db.query(
-          'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
-          [
-            ...scoped(scope),
-            head.artifact_id,
-            {
-              verifiedBy: actor.userId,
-              verifiedByName: actor.displayName ?? '',
-              verifiedAt: now,
-              verifyNote: note,
-              staleSince: null,
-              staleReason: null,
-            },
-          ],
-        );
+        await verifyHead(db, scope, head, actor, note, now);
         await changed(
           db,
           scope,
@@ -1074,7 +1096,6 @@ export function createPostgresArtifactRepository(
           before.contentHash !== expectedHash
         )
           throw conditionalFailure('Artifact changed or is outside the requested intent');
-        contentBody(content, before.artifactType);
         const now = clock();
         const { writeHash: _writeHash, ...previous } = before;
         const data = await persist(db, scope, {
