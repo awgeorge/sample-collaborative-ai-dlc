@@ -26,6 +26,7 @@ function releaseStorage() {
   return {
     version: 0,
     versions: new Map(),
+    metadata: new Map(),
     versionReads: [],
     lists: [],
     get versionId() {
@@ -36,6 +37,15 @@ function releaseStorage() {
       this.version++;
       this.versions.set(this.versionId, Buffer.from(JSON.stringify(state)));
       return this.versionId;
+    },
+    // Simulate an independent writer advancing a linked journal.
+    appendLinked(state) {
+      const previous = this.metadata.get(this.versionId);
+      const parent = hash(
+        JSON.stringify([previous.quorumparent, this.versionId, previous.quorumsha256]),
+      );
+      const id = this.retain(state);
+      this.metadata.set(id, { quorumparent: parent, quorumsha256: hash(this.versions.get(id)) });
     },
     writes: [],
     async sendRequest(request) {
@@ -70,6 +80,7 @@ function releaseStorage() {
         assert.equal(searchParams.get('prefix'), 'applications.json');
         assert.deepEqual(searchParams.get('include').split(',').toSorted(), [
           'deleted',
+          'metadata',
           'versions',
         ]);
         assert.ok(Number(searchParams.get('maxresults')) > 0);
@@ -91,6 +102,11 @@ function releaseStorage() {
             '</VersionId>' +
             (current ? '<IsCurrentVersion>true</IsCurrentVersion>' : '') +
             (deleted ? '<Deleted>true</Deleted>' : '') +
+            '<Metadata>' +
+            Object.entries(this.metadata.get(id) ?? {})
+              .map(([key, value]) => '<' + key + '>' + value + '</' + key + '>')
+              .join('') +
+            '</Metadata>' +
             '<Properties><BlobType>BlockBlob</BlobType></Properties></Blob>',
         );
         const bodyAsText =
@@ -129,8 +145,12 @@ function releaseStorage() {
       const create = request.headers.get('if-none-match');
       if (this.version ? match !== etag : create !== '*') return reject(412, 'ConditionNotMet');
       this.retain(JSON.parse(Buffer.from(request.body)));
+      this.metadata.set(this.versionId, {
+        quorumsha256: request.headers.get('x-ms-meta-quorumsha256'),
+        quorumparent: request.headers.get('x-ms-meta-quorumparent'),
+      });
       this.writes.push(this.state);
-      return response(201, { etag: '"' + this.version + '"' });
+      return response(201, { etag: '"' + this.version + '"', 'x-ms-version-id': this.versionId });
     },
   };
 }
@@ -549,6 +569,8 @@ test('a displaced partial release cannot be recovered with a missing or corrupt 
     pending.zip_source = { ...snapshot, ...change };
     await assert.rejects(publishQuorumRelease({ ...options, stage: 'recover' }), /Invalid Quorum/);
   }
+  // A legacy journal did not commit to the missing field.
+  journal.metadata.clear();
   delete pending.zip_source;
   await assert.rejects(publishQuorumRelease({ ...options, stage: 'recover' }), /ZIP drain source/);
   assert.equal(journal.version, version);
@@ -647,6 +669,81 @@ test('missing, inaccessible or corrupt history cannot silently reset the release
   }
   assert.deepEqual(sent, targets);
   assert.equal(journal.writes.length, 7);
+});
+
+test('every checkpoint commits to the ordered journal versions and exact bytes without changing the JSON format', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, { baseline: first });
+  await publishQuorumRelease(second.apps);
+  const { journal } = first;
+  let parent = hash(JSON.stringify(['quorum-journal-v1', journal.state.scope]));
+  assert.equal(journal.versions.size, 14);
+  for (const [version, bytes] of journal.versions) {
+    assert.equal(JSON.parse(bytes).version, 1);
+    const sha256 = hash(bytes);
+    assert.deepEqual(journal.metadata.get(version), { quorumsha256: sha256, quorumparent: parent });
+    parent = hash(JSON.stringify([parent, version, sha256]));
+  }
+  assert.deepEqual(journal.versionReads, []);
+});
+
+test('a missing checkpoint, changed metadata or unlinked successor blocks publication before the first ZIP', async (t) => {
+  const first = await candidate(t);
+  await publishQuorumRelease(first.apps);
+  const { journal } = first;
+  const second = await candidate(t, { baseline: first });
+  const id = [...journal.versions.keys()][2];
+  const bytes = journal.versions.get(id);
+  const metadata = journal.metadata.get(id);
+  journal.versions.delete(id);
+  await assert.rejects(publishQuorumRelease(second.apps), /Broken Quorum journal chain/);
+  journal.versions.set(id, bytes);
+  for (const changed of [
+    { ...metadata, quorumsha256: hash('substitution') },
+    { ...metadata, quorumparent: hash('branch') },
+    {},
+  ]) {
+    journal.metadata.set(id, changed);
+    await assert.rejects(publishQuorumRelease(second.apps), /Broken Quorum journal chain/);
+  }
+  journal.metadata.set(id, metadata);
+  const original = journal.state;
+  journal.state = { ...original, current: { ...original.current, revision: 'e'.repeat(40) } };
+  await assert.rejects(publishQuorumRelease(second.apps), /journal content changed/);
+  journal.retain(original);
+  await assert.rejects(publishQuorumRelease(second.apps), /Broken Quorum journal chain/);
+  assert.equal(journal.writes.length, 7);
+  assert.deepEqual(second.sent, []);
+});
+
+test('a missing live blob cannot reset a journal with retained versions to initial', async (t) => {
+  const { journal, apps, sent } = await candidate(t);
+  await publishQuorumRelease(apps);
+  journal.state = undefined;
+  await assert.rejects(publishQuorumRelease(apps), /retained history/);
+  assert.equal(journal.writes.length, 7);
+  assert.deepEqual(sent, targets);
+});
+
+test('missing or non-advancing write version IDs stop the publisher before submission', async (t) => {
+  for (const missing of [true, false]) {
+    const first = await candidate(t);
+    await publishQuorumRelease(first.apps);
+    const { journal } = first;
+    const second = await candidate(t, { baseline: first });
+    const prior = journal.versionId;
+    const send = journal.sendRequest.bind(journal);
+    journal.sendRequest = async (request) => {
+      const response = await send(request);
+      if (request.method === 'PUT')
+        response.headers.toJson()['x-ms-version-id'] = missing ? undefined : prior;
+      return response;
+    };
+    await assert.rejects(publishQuorumRelease(second.apps), /Missing Quorum journal version/);
+    assert.equal(journal.state.pending.operations[0].operation, null);
+    assert.deepEqual(second.sent, []);
+  }
 });
 
 test('journal reads require one strong ETag and exactly the bounded byte count', async (t) => {
@@ -886,6 +983,9 @@ async function legacyRollback(
   const second = await candidate(t, { baseline: first });
   const { journal } = first;
   const { current } = journal.state;
+  // These versions predate linked checkpoint metadata.
+  journal.metadata.clear();
+  journal.lists.length = 0;
   const worker = {
     sha256: second.apps.approvedHash,
     worker_digest: second.apps.binding.worker_digest,
@@ -1444,7 +1544,7 @@ test('repair replay rejects changes during verification and later recovery progr
   state.messages = () => {
     const changed = structuredClone(journal.state);
     changed.pending.operations.push({ target: targets[1], operation: rollbackId });
-    journal.retain(changed);
+    journal.appendLinked(changed);
     state.messages = undefined;
     return 0;
   };
@@ -1504,7 +1604,7 @@ test('an old acknowledgement cannot override work appearing during planning or a
   }
   state.counts.signals = 0;
   state.onPlan = () => {
-    first.journal.version++;
+    first.journal.appendLinked(first.journal.state);
   };
   await assert.rejects(
     publishQuorumRelease({ ...options, stage: 'readiness' }),
@@ -1607,7 +1707,7 @@ test('a blocked ZIP rollback preserves the accepted ID and detects a stale journ
   const recover = { ...options, stage: 'recover' };
   state.messages = () => {
     state.messages = undefined;
-    journal.version++;
+    journal.appendLinked(journal.state);
     return 0;
   };
   await assert.rejects(publishQuorumRelease(recover), { statusCode: 412 });
@@ -1664,7 +1764,7 @@ test('a competing journal write during the post-reservation scan prevents apply'
   const { first, options, state } = await pairedReleases(t);
   state.messages = () => {
     if (first.journal.state.pending) {
-      first.journal.version++;
+      first.journal.appendLinked(first.journal.state);
       state.messages = undefined;
     }
     return 0;
@@ -1910,6 +2010,8 @@ test('drain configuration, source binding, runtime policy and live destination f
   );
   const stale = { ...binding, pool_settings: { ...binding.pool_settings, max_sessions: 99 } };
   await assert.rejects(publishQuorumRelease({ ...options, binding: stale }), /matching source/);
+  // Exercise the policy checks on a pre-chain receipt.
+  first.journal.metadata.clear();
   const record = first.journal.state.previous;
   const saved = record.pool_settings;
   for (const settings of [
@@ -1934,7 +2036,7 @@ test('drain configuration, source binding, runtime policy and live destination f
 test('an unresolved POST or a concurrent release blocks Terraform before apply', async (t) => {
   const { first, second, options, state } = await pairedReleases(t);
   state.onPlan = () => {
-    first.journal.version++;
+    first.journal.appendLinked(first.journal.state);
   };
   await assert.rejects(publishQuorumRelease(options), { statusCode: 412 });
   assert.deepEqual(state.commands, ['init', 'plan', 'show']);

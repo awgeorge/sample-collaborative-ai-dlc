@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isQuorumPoolOrigin } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { releaseGroup } from './azure-release-identity.mjs';
-import { rollbackHistory, verifyCheckpoints } from './quorum-release-history.mjs';
+import {
+  advanceChain,
+  rollbackHistory,
+  verifyChain,
+  verifyCheckpoints,
+} from './quorum-release-history.mjs';
 import { validateOperations } from './deploy-azure-functions.mjs';
 
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -181,6 +186,7 @@ async function listJournalVersions(container, head) {
     prefix: journalName,
     includeVersions: true,
     includeDeleted: true,
+    includeMetadata: true,
     abortSignal: AbortSignal.timeout(30000),
   });
   const versions = new Map();
@@ -205,6 +211,7 @@ async function listJournalVersions(container, head) {
       if (!item.name?.startsWith(journalName))
         throw new Error('Unexpected Quorum journal listing scope');
       if (item.name !== journalName) continue;
+      if (!head) throw new Error('Missing live Quorum journal with retained history');
       const id = item.versionId;
       if (
         item.snapshot ||
@@ -214,16 +221,21 @@ async function listJournalVersions(container, head) {
         !!item.isCurrentVersion !== (id === head)
       )
         throw new Error('Invalid Quorum journal version inventory');
-      versions.set(id, !!item.deleted);
+      versions.set(id, {
+        version: id,
+        deleted: !!item.deleted,
+        sha256: item.metadata?.quorumsha256,
+        parent: item.metadata?.quorumparent,
+      });
     }
     if (next) markers.add(next);
     marker = next;
   }
-  if (!versions.has(head)) throw new Error('Missing current Quorum journal version');
+  if (head && !versions.has(head)) throw new Error('Missing current Quorum journal version');
   return [...versions.keys()]
     .toSorted()
     .toReversed()
-    .map((version) => ({ version, deleted: versions.get(version) }));
+    .map((version) => versions.get(version));
 }
 
 // This blob is the serialization point even across runners. A write that
@@ -247,12 +259,18 @@ async function openJournal(binding, credential, httpClient) {
   const live = response
     ? await readJournal(response, scope)
     : { state: { version: 1, scope, current: null, previous: null, pending: null } };
+  if (response && !isVersion(live.version)) throw new Error('Unapproved Quorum journal version');
+  let head = live.version;
+  const listVersions = () => listJournalVersions(container, head);
+  const versions = await listVersions();
+  let root = verifyChain(scope, versions, live);
   async function readVersion(version) {
     const snapshot =
       version === live.version
         ? live
         : await readJournal(await downloadJournal(blob.withVersion(version)), scope);
-    if (snapshot.version !== version)
+    const item = versions.find((entry) => entry.version === version);
+    if (!item || snapshot.version !== version || (item.sha256 && item.sha256 !== snapshot.sha256))
       throw new Error('Unapproved Quorum journal version or content');
     return snapshot;
   }
@@ -260,21 +278,30 @@ async function openJournal(binding, credential, httpClient) {
     validateState(next, scope);
     const bytes = Buffer.from(JSON.stringify(next));
     if (bytes.length > maxJournalBytes) throw new Error('Oversized Quorum journal');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
     const result = await blob.uploadData(bytes, {
       abortSignal: AbortSignal.timeout(30000),
       conditions: etag ? { ifMatch: etag } : { ifNoneMatch: '*' },
       blobHTTPHeaders: { blobContentType: 'application/json' },
+      metadata: { quorumsha256: sha256, quorumparent: root },
     });
-    if (!strongETag(result.etag) || result.etag === etag)
+    if (
+      !strongETag(result.etag) ||
+      result.etag === etag ||
+      !isVersion(result.versionId) ||
+      (head && result.versionId <= head)
+    )
       throw new Error('Missing Quorum journal version');
     etag = result.etag;
+    head = result.versionId;
+    versions.unshift({ version: head, deleted: false, parent: root, sha256 });
+    root = advanceChain(root, head, sha256);
   }
   async function verifyVersion() {
     const properties = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
     if (properties.etag !== etag) throw new Error('Quorum release changed during verification');
   }
-  const listVersions = () => listJournalVersions(container, live.version);
-  return { ...live, readVersion, listVersions, save, verifyVersion };
+  return { ...live, readVersion, versions, listVersions, save, verifyVersion };
 }
 
 // Keep the precise source binding across a crash, even when replacing an

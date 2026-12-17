@@ -1,11 +1,39 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// The service assigns a version ID after the write. The next conditional
+// PUT commits to that ID and all earlier versions. Keep the body unchanged
+// so older receipts and approval hashes retain their original meaning.
+export function advanceChain(parent, version, sha256) {
+  return digest([parent, version, sha256 ?? null]);
+}
+
+export function verifyChain(scope, versions, live) {
+  let root = digest(['quorum-journal-v1', scope]);
+  let linked = false;
+  for (const { version, parent, sha256, deleted } of versions.toReversed()) {
+    if (deleted) throw new Error('Deleted Quorum journal history');
+    if (linked || parent !== undefined || sha256 !== undefined) {
+      if (parent !== root || !/^[a-f0-9]{64}$/.test(sha256))
+        throw new Error('Broken Quorum journal chain');
+      linked = true;
+    }
+    // Legacy versions have no content commitment. Include their identities
+    // so their later removal also invalidates the first linked checkpoint.
+    root = advanceChain(root, version, sha256);
+  }
+  if (linked && live.sha256 !== versions[0].sha256)
+    throw new Error('Quorum journal content changed');
+  return root;
+}
+
 // Walk backwards from the legacy rollback to its verified baseline. Each
 // intermediate version matters, including null submission markers. Never
 // search past an unrelated release for an older matching worker.
 export async function rollbackHistory(journal, legacy, replay) {
-  const versions = await journal.listVersions();
+  const versions = journal.versions;
   const start = replay ? 1 : 0;
   if (versions[start]?.version !== legacy.version)
     throw new Error('Stale Quorum journal reconciliation');
@@ -25,15 +53,11 @@ export async function rollbackHistory(journal, legacy, replay) {
   // Commit to exact bytes and version identities, including retry pairs
   // which could disappear together without breaking the remaining sequence.
   const ordered = snapshots.toReversed();
-  const historyHash = createHash('sha256')
-    .update(
-      JSON.stringify([
-        'quorum-reconciliation-v1',
-        baseline.scope,
-        ordered.map(({ version, sha256 }) => [version, sha256]),
-      ]),
-    )
-    .digest('hex');
+  const historyHash = digest([
+    'quorum-reconciliation-v1',
+    baseline.scope,
+    ordered.map(({ version, sha256 }) => [version, sha256]),
+  ]);
   const checkpoints = ordered.slice(1);
   if (!legacy.state.pending) checkpoints.pop();
   const boundary = checkpoints.findLastIndex(({ state }) => !state.pending.rollback);
