@@ -84,10 +84,13 @@ export async function deployAzureFunctions({
   fetcher = fetch,
   wait = sleep,
   log = console.log,
+  completed = false,
   resume = [],
   supersede = [],
   checkpoint = async () => {},
   restorePool,
+  verifier,
+  preview = false,
 }) {
   const sites = deploymentSites(binding);
   validateOperations(resume);
@@ -135,6 +138,7 @@ export async function deployAzureFunctions({
       if (properties.status === 'RuntimeSuccessful') return true;
       if (['BuildFailed', 'BuildAborted', 'RuntimeFailed'].includes(properties.status))
         return false;
+      if (preview) throw new Error('Outstanding OneDeploy operation for ' + site.target);
       if (
         ![
           'BuildRequestReceived',
@@ -152,7 +156,7 @@ export async function deployAzureFunctions({
   async function stopped() {
     for (const site of sites) await check(site);
   }
-  async function verifyRoutes() {
+  async function verifyRoutes(origins = [binding.pool_origin]) {
     for (const site of sites) {
       if (site.target === 'azure-broker') continue;
       // The list operation is a read-only POST. Never log or retain settings.
@@ -161,9 +165,29 @@ export async function deployAzureFunctions({
         { method: 'POST' },
       );
       const settings = result.ok && (await result.json()).properties;
+      const api = site.target === 'azure-api';
+      const username = binding.prefix + (api ? '-control' : '-quorum');
+      const database =
+        'postgres://' + username + '@' + verifier.database_host + '/' + verifier.database_name;
+      const hub = api
+        ? settings?.AzureFunctionsJobHost__extensions__durableTask__hubName
+        : settings?.QUORUM_HUB_NAME;
+      const storage = api
+        ? settings?.AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName ===
+            'QuorumStorage' &&
+          settings.QuorumStorage === undefined &&
+          ['blob', 'queue', 'table'].every(
+            (service) =>
+              settings['QuorumStorage__' + service + 'ServiceUri'] ===
+              'https://' + verifier.storage_account + '.' + service + '.core.windows.net/',
+          )
+        : settings?.QUORUM_STORAGE_ACCOUNT === verifier.storage_account;
       if (
         settings?.AZURE_QUORUM_ENABLED !== 'false' ||
-        settings.QUORUM_SESSION_POOL_ORIGIN !== binding.pool_origin
+        !origins.includes(settings.QUORUM_SESSION_POOL_ORIGIN) ||
+        settings.AZURE_POSTGRES_URL !== database ||
+        hub !== verifier.hub_name ||
+        !storage
       )
         throw new Error('Unverified restored route for ' + site.target);
     }
@@ -176,7 +200,7 @@ export async function deployAzureFunctions({
     const site = sites[i];
     const done = await successful(site, entry.operation);
     await check(site);
-    if (!done && i !== prior.length - 1)
+    if (!done && (completed || i !== prior.length - 1))
       throw new Error('Inconsistent deployment history for ' + site.target);
     if (done && resume.length) {
       operations.push(entry);
@@ -184,10 +208,12 @@ export async function deployAzureFunctions({
     }
   }
   if (restorePool) {
-    await restorePool(stopped);
+    const readiness = await restorePool(stopped, verifyRoutes);
+    if (preview) return readiness;
     await stopped();
     await verifyRoutes();
   }
+  if (preview) throw new Error('Expected a Quorum restoration preview');
   for (const site of sites.slice(operations.length)) {
     const { target } = site;
     const host = await check(site);

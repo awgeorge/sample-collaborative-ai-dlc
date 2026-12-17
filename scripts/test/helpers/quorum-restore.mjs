@@ -8,7 +8,14 @@ export function restorePlan(source, target, active = source) {
     complete: true,
     applyable: active !== target,
     errored: false,
-    output_changes: { quorum_deployment: { before: active, after: target, after_unknown: false } },
+    output_changes: {
+      quorum_drain: {
+        before: drainBinding(source),
+        after: drainBinding(source),
+        after_unknown: false,
+      },
+      quorum_deployment: { before: active, after: target, after_unknown: false },
+    },
     resource_changes: hosts.map(([resource, name]) => {
       const site = (binding) => ({
         id: binding.sites[name],

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
 import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
-import { restoreEnvironment, restorePlan } from './helpers/quorum-restore.mjs';
+import { drainBinding, restoreEnvironment, restorePlan } from './helpers/quorum-restore.mjs';
 
 const login = 'aidlctestimages.azurecr.io';
 const registry = group + '/providers/Microsoft.ContainerRegistry/registries/aidlctestimages';
@@ -589,15 +589,24 @@ test('old deployment bindings and journal entries still support ZIP recovery', a
 function restoration(source, destination) {
   const from = source.apps.binding;
   const target = destination.apps.binding;
-  const state = { active: from, commands: [], reads: [], uploads: [] };
+  const verifier = drainBinding(from);
+  const state = {
+    counts: { edits: 0, signals: 0, dispatches: 0 },
+    active: from,
+    commands: [],
+    reads: [],
+    uploads: [],
+  };
   const options = {
     ...destination.apps,
     stage: 'restore',
     binding: from,
+    drainCredential: { getToken: async () => ({ token: 'drain-fixture' }) },
+    drainDatabase: async (_, __, work) => work(async () => state.counts),
     env: {
       ...restoreEnvironment(from, target),
       QUORUM_POOL_RESTORE_ENABLED: 'true',
-      QUORUM_DRAINED_SHA256: source.apps.approvedHash,
+      QUORUM_DRAIN_BINDING: JSON.stringify(verifier),
       QUORUM_RELEASE_FROM: source.apps.approvedHash,
     },
     getAssertion: async () => 'fixture-oidc',
@@ -618,14 +627,43 @@ function restoration(source, destination) {
     },
     fetcher: async (url, request) => {
       const { pathname, hostname } = new URL(url);
+      if (hostname === verifier.storage_account + '.table.core.windows.net')
+        return Response.json({ value: state.instances ?? [] });
+      if (pathname === '/.management/listSessions')
+        return Response.json({ value: [], count: 0, nextLink: null });
+      if (pathname.endsWith('/sessionPools/' + new URL(from.pool_origin).hostname.split('.')[0]))
+        return source.apps.fetcher(url, request);
       if (pathname.endsWith('/config/appsettings/list')) {
         assert.equal(hostname, 'management.azure.com');
         assert.equal(request.method, 'POST');
         const app = pathname.split('/').at(-4);
         state.reads.push(app);
+        const api = app === 'aidlctest-api';
         return Response.json({
           properties: {
             AZURE_QUORUM_ENABLED: 'false',
+            AZURE_POSTGRES_URL:
+              'postgres://aidlctest-' +
+              (api ? 'control' : 'quorum') +
+              '@' +
+              verifier.database_host +
+              '/aidlc',
+            ...(api
+              ? {
+                  AzureFunctionsJobHost__extensions__durableTask__hubName: verifier.hub_name,
+                  AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName:
+                    'QuorumStorage',
+                  QuorumStorage__blobServiceUri:
+                    'https://' + verifier.storage_account + '.blob.core.windows.net/',
+                  QuorumStorage__queueServiceUri:
+                    'https://' + verifier.storage_account + '.queue.core.windows.net/',
+                  QuorumStorage__tableServiceUri:
+                    'https://' + verifier.storage_account + '.table.core.windows.net/',
+                }
+              : {
+                  QUORUM_HUB_NAME: state.hub ?? verifier.hub_name,
+                  QUORUM_STORAGE_ACCOUNT: verifier.storage_account,
+                }),
             QUORUM_SESSION_POOL_ORIGIN:
               app === state.wrongRoute ? from.pool_origin : state.active.pool_origin,
           },
@@ -641,24 +679,141 @@ function restoration(source, destination) {
   return { options, state };
 }
 
-test('restores both routes before uploading, then verifies a completed restore without repeating it', async (t) => {
+async function pairedReleases(t) {
   const first = await candidate(t);
   await publishQuorumRelease(first.apps);
   const second = await candidate(t, { baseline: first });
   await publishQuorumRelease(second.apps);
+  return { first, second, ...restoration(second, first) };
+}
+
+test('readiness checks the retained release with restore disabled and never reserves or deploys it', async (t) => {
+  const { first, second, options, state } = await pairedReleases(t);
+  const { version } = first.journal;
+  delete options.env.QUORUM_POOL_RESTORE_ENABLED;
+  const receipt = await publishQuorumRelease({ ...options, stage: 'readiness' });
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.switchRequired, true);
+  assert.equal(receipt.from, second.apps.approvedHash);
+  assert.equal(receipt.sha256, first.apps.approvedHash);
+  assert.equal(receipt.pool_origin, first.apps.binding.pool_origin);
+  assert.deepEqual(receipt.drain, {
+    edits: 0,
+    signals: 0,
+    dispatches: 0,
+    active: 0,
+    sourceOccupied: false,
+    targetOccupied: false,
+  });
+  assert.deepEqual(state.commands, ['init', 'plan', 'show']);
+  assert.equal(state.active, second.apps.binding);
+  assert.equal(first.journal.version, version);
+  assert.deepEqual(state.uploads, []);
+  assert.deepEqual(first.remote.writes, []);
+});
+
+test('an old acknowledgement cannot override work appearing during planning or a changed journal', async (t) => {
+  const { first, second, options, state } = await pairedReleases(t);
+  options.env.QUORUM_DRAINED_SHA256 = second.apps.approvedHash;
+  const { version } = first.journal;
+  for (const stage of ['readiness', 'restore']) {
+    state.counts.signals = 0;
+    state.onPlan = () => {
+      state.counts.signals++;
+    };
+    await assert.rejects(publishQuorumRelease({ ...options, stage }), /work remains/);
+    assert.equal(first.journal.version, version);
+  }
+  state.counts.signals = 0;
+  state.onPlan = () => {
+    first.journal.version++;
+  };
+  await assert.rejects(
+    publishQuorumRelease({ ...options, stage: 'readiness' }),
+    /changed during verification/,
+  );
+  assert.ok(!state.commands.includes('apply'));
+  assert.deepEqual(state.uploads, []);
+});
+
+test('the stopped hosts and both sides of the plan must agree with the drain verifier', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  state.hub = 'OtherHub';
+  await assert.rejects(publishQuorumRelease(options), /Unverified restored route/);
+  assert.deepEqual(state.commands, []);
+  state.hub = undefined;
+  for (const change of [
+    { before: null },
+    { after: { hub_name: 'OtherHub' } },
+    { after_unknown: { database_user: true } },
+  ]) {
+    state.onPlan = (plan) => Object.assign(plan.output_changes.quorum_drain, change);
+    await assert.rejects(publishQuorumRelease(options), /Terraform drain verifier changed/);
+  }
+  assert.ok(!state.commands.includes('apply'));
+  assert.equal(first.journal.state.pending, null);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('a busy hub after the route switch blocks ZIPs and permits a verified no-switch retry', async (t) => {
+  const { first, options, state } = await pairedReleases(t);
+  state.onApply = () => {
+    state.instances = [{ RuntimeStatus: 'Suspended' }];
+  };
+  await assert.rejects(publishQuorumRelease(options), /work remains/);
+  assert.deepEqual(first.journal.state.pending.operations, []);
+  assert.deepEqual(state.uploads, []);
+  const { version } = first.journal;
+  state.instances = [];
+  const receipt = await publishQuorumRelease({ ...options, stage: 'readiness' });
+  assert.equal(receipt.switchRequired, false);
+  assert.equal(first.journal.version, version);
+  assert.deepEqual(state.uploads, []);
+  await publishQuorumRelease(options);
+  assert.equal(state.commands.filter((c) => c === 'apply').length, 1);
+  assert.equal(state.uploads.length, 3);
+});
+
+test('readiness rejects outstanding deployments and failed rechecks of completed receipts', async (t) => {
+  let status;
+  const first = await candidate(t, {
+    status(target) {
+      if (status && target === 'azure-api')
+        return Response.json({ properties: { deploymentId: operation, status } });
+    },
+  });
+  await publishQuorumRelease(first.apps);
+  const second = await candidate(t, {
+    baseline: first,
+    status(target) {
+      if (target === 'azure-api') throw new Error('poll interrupted');
+    },
+  });
+  await assert.rejects(publishQuorumRelease(second.apps), /poll interrupted/);
   const { options, state } = restoration(second, first);
+  const preview = () => publishQuorumRelease({ ...options, stage: 'readiness' });
+  status = 'BuildPending';
+  await assert.rejects(preview(), /Outstanding/);
+  assert.deepEqual(state.commands, []);
+  status = 'RuntimeFailed';
+  assert.equal((await preview()).ready, true);
+  status = undefined;
+  await publishQuorumRelease(options);
+  status = 'RuntimeFailed';
+  await assert.rejects(preview(), /Inconsistent deployment/);
+  assert.equal(state.uploads.length, 3);
+});
+
+test('restores both routes before uploading, then verifies a completed restore without repeating it', async (t) => {
+  const { first, second, options, state } = await pairedReleases(t);
   const receipt = await publishQuorumRelease(options);
   assert.equal(receipt.stage, 'restore');
   assert.equal(receipt.rollback, true);
   assert.equal(receipt.from, second.apps.approvedHash);
   assert.equal(receipt.pool_origin, first.apps.binding.pool_origin);
   assert.equal(first.journal.state.previous.sha256, second.apps.approvedHash);
-  assert.deepEqual(state.reads, [
-    'aidlctest-quorum',
-    'aidlctest-api',
-    'aidlctest-quorum',
-    'aidlctest-api',
-  ]);
+  assert.deepEqual([...new Set(state.reads)], ['aidlctest-quorum', 'aidlctest-api']);
+  assert.ok(state.reads.length >= 8);
   assert.deepEqual(await publishQuorumRelease(options), receipt);
   assert.equal(state.commands.filter((name) => name === 'apply').length, 1);
   assert.equal(state.uploads.length, 3);
@@ -706,21 +861,17 @@ test('resumes a lost Terraform response and interrupted ZIP rollback over a part
   assert.equal(state.uploads.length, 3);
 });
 
-test('drain approval, source binding, runtime policy and live destination fence any Terraform work', async (t) => {
-  const first = await candidate(t);
-  await publishQuorumRelease(first.apps);
-  const second = await candidate(t, { baseline: first });
-  await publishQuorumRelease(second.apps);
-  const { options, state } = restoration(second, first);
+test('drain configuration, source binding, runtime policy and live destination fence any Terraform work', async (t) => {
+  const { first, second, options, state } = await pairedReleases(t);
   const { binding, env } = options;
   for (const mutation of [
     { QUORUM_POOL_RESTORE_ENABLED: 'false' },
-    { QUORUM_DRAINED_SHA256: first.apps.approvedHash },
-    { QUORUM_RELEASE_FROM: 'initial', QUORUM_DRAINED_SHA256: 'initial' },
+    { QUORUM_DRAIN_BINDING: '', QUORUM_DRAINED_SHA256: second.apps.approvedHash },
+    { QUORUM_RELEASE_FROM: 'initial' },
   ])
     await assert.rejects(
       publishQuorumRelease({ ...options, env: { ...env, ...mutation } }),
-      /drained/,
+      /drain verifier/,
     );
   await assert.rejects(
     publishQuorumRelease({ ...options, binding: first.apps.binding }),
@@ -750,11 +901,7 @@ test('drain approval, source binding, runtime policy and live destination fence 
 });
 
 test('an unresolved POST or a concurrent release blocks Terraform before apply', async (t) => {
-  const first = await candidate(t);
-  await publishQuorumRelease(first.apps);
-  const second = await candidate(t, { baseline: first });
-  await publishQuorumRelease(second.apps);
-  const { options, state } = restoration(second, first);
+  const { first, second, options, state } = await pairedReleases(t);
   state.onPlan = () => {
     first.journal.version++;
   };
@@ -775,11 +922,7 @@ test('an unresolved POST or a concurrent release blocks Terraform before apply',
 });
 
 test('a retained image cannot restore a pool exposing its pull identity or running a substituted worker', async (t) => {
-  const first = await candidate(t);
-  await publishQuorumRelease(first.apps);
-  const second = await candidate(t, { baseline: first });
-  await publishQuorumRelease(second.apps);
-  const { options, state } = restoration(second, first);
+  const { first, options, state } = await pairedReleases(t);
   const { pool } = first;
   const original = structuredClone(pool);
   for (const alter of [

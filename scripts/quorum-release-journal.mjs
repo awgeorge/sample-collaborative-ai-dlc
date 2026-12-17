@@ -220,6 +220,8 @@ export async function planApplicationRelease({
     // The final receipt may have been committed just before the runner died.
     return {
       restoration,
+      verifyVersion,
+      completed: true,
       resume: current.operations,
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
@@ -257,6 +259,7 @@ export async function planApplicationRelease({
   const attempt = { ...target, from, rollback };
   return {
     restoration,
+    verifyVersion,
     resume,
     supersede,
     checkpoint: (operations) => save({ ...state, pending: { ...attempt, operations } }),

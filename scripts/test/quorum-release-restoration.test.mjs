@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { restoreQuorumPool, checkRestorationPlan } from '../restore-quorum-pool.mjs';
-import { restoreEnvironment, restorePlan } from './helpers/quorum-restore.mjs';
+import { drainBinding, restoreEnvironment, restorePlan } from './helpers/quorum-restore.mjs';
 
 const binding = (digest) => ({
   prefix: 'aidlctest',
@@ -99,6 +99,7 @@ test('stages the locked modules and applies only the inspected plan with isolate
     source,
     target,
     env,
+    verifier: drainBinding(source),
     getAssertion: async () => 'fixture-assertion',
     beforeApply: async () => commands.push('reserve'),
     execute: async (name, args, options) => {
@@ -137,6 +138,7 @@ test('refuses substituted backends, unconfigured pools and stale version reserva
     source,
     target,
     env,
+    verifier: drainBinding(source),
     getAssertion: async () => 'assertion',
     beforeApply: async () => {
       throw new Error('journal conflict');

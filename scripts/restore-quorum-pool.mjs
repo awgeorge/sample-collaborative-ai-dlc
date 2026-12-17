@@ -119,6 +119,8 @@ export async function restoreQuorumPool({
   target,
   retry,
   beforeApply,
+  preview = false,
+  verifier,
   getAssertion,
   execute = run,
 }) {
@@ -162,7 +164,17 @@ export async function restoreQuorumPool({
     );
     await terraform('plan', '-input=false', '-out=restore.tfplan');
     const plan = JSON.parse(await terraform('show', '-json', 'restore.tfplan'));
-    if (checkRestorationPlan(plan, source, target, retry)) {
+    const switchRequired = checkRestorationPlan(plan, source, target, retry);
+    const drain = plan.output_changes?.quorum_drain;
+    if (
+      !verifier ||
+      !equal(drain?.before, verifier) ||
+      !equal(drain.after, verifier) ||
+      unknown(drain.after_unknown)
+    )
+      throw new Error('Terraform drain verifier changed');
+    if (preview) return switchRequired;
+    if (switchRequired) {
       await beforeApply();
       await terraform('apply', '-input=false', 'restore.tfplan');
     }
