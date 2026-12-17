@@ -8,6 +8,7 @@ import {
 import { offeredValidationChoice } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
+import { checkEditWindow } from './quorum-state.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
 import { recordStageApproval } from './stage-approval-activity.js';
@@ -63,6 +64,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       meta.orchestratorRunId !== input.orchestratorRunId
     )
       throw conditionalFailure();
+    await checkEditWindow(db, meta);
     return meta;
   };
   const insertGate = async (db, meta, item, park) => {
@@ -211,6 +213,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         const meta = await lock(db, input.executionId);
         const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
         if (!gate || gate.status !== 'pending') return null;
+        await checkEditWindow(db, meta);
         // Preconditions can narrow the saved owner, never redirect its signal.
         const { orchestratorRunId: runId, stageCallbackId: callback } = gate;
         if (

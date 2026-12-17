@@ -916,3 +916,47 @@ describe('parallel batch review', () => {
     expect(await platform.execution.listEvents(f.id)).toEqual([]);
   });
 });
+
+it.each(['PLANNING', 'AWAITING_APPROVAL', 'APPLYING'])(
+  'holds gate answers and restart during a %s Quorum edit',
+  async (state) => {
+    const { id } = await run();
+    const task = {
+      executionId: id,
+      intentId: id,
+      projectId: 'space-' + id,
+      humanTaskId: 'review',
+      orchestratorRunId: 'run-1',
+    };
+    await platform.controllerActivities.openEngineGate({ ...task, kind: 'approval' });
+    const setEdit = async (value) =>
+      pool.query(
+        "INSERT INTO process_records(execution_id,record_key,data) VALUES($1,'QEDIT#active',$2) ON CONFLICT(execution_id,record_key) DO UPDATE SET data=EXCLUDED.data",
+        [id, { state: value }],
+      );
+    const answer = () =>
+      platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId: 'review',
+        status: 'answered',
+        answer: 'approve',
+        answeredBy: 'reviewer',
+      });
+    await setEdit(state);
+    const expected = { code: 'quorum_edit_active' };
+    await expect(answer()).rejects.toMatchObject(expected);
+    await expect(
+      platform.execution.updateExecution({ executionId: id, status: 'RUNNING' }),
+    ).rejects.toMatchObject(expected);
+    expect(await platform.outbox.claim({ executionId: id })).toHaveLength(0);
+    await setEdit('REJECTED');
+    await answer();
+    await setEdit(state);
+    await expect(platform.controllerActivities.resumeHumanTask(task)).rejects.toMatchObject(
+      expected,
+    );
+    expect((await platform.execution.getExecution(id)).status).toBe('WAITING');
+    await setEdit('CANCELLED');
+    expect((await platform.controllerActivities.resumeHumanTask(task)).gate.answer).toBe('approve');
+  },
+);

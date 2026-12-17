@@ -17,7 +17,7 @@ import { validateStructuredBlock, REGISTRY } from '../../artifact-extractors.js'
 import { compactArtifact } from '../../graph-rows.js';
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
-import { editBlockReason } from '../../artifact-impact.js';
+import { checkEditWindow } from './quorum-state.js';
 import { evaluateStageAccess } from '../../stage-access.js';
 import { buildEventRow, buildSteeringRow, isNativeExecution } from '../../v2-process-keys.js';
 import { mapSteering } from '../../intent-dto.js';
@@ -331,7 +331,7 @@ export function createPostgresArtifactRepository(
       throw error;
     });
   };
-  const humanArtifact = async (db, scope, artifactId, actor, editing) => {
+  const lockEditor = async (db, scope, actor) => {
     requireIdentifier(actor?.userId, 'actor.userId');
     const policy = (
       await db.query(
@@ -342,32 +342,9 @@ export function createPostgresArtifactRepository(
     const member = await requireSpaceAccess(db, scope.projectId, actor.userId, 'write');
     const meta = await lockScope(db, scope);
     if (!meta) throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found', 404);
-    if (editing) {
-      const quorumEdits = (
-        await db.query(
-          "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%'",
-          [scope.intentId],
-        )
-      ).rows.map((row) => row.data);
-      const reason = editBlockReason({ meta, quorumEdits });
-      if (reason)
-        throw new PlatformError(
-          reason,
-          reason === 'execution_active'
-            ? `Intent is ${meta.status}; wait for the stage to park or finish before editing`
-            : 'A Quorum edit is in progress for this intent',
-          409,
-        );
-    }
-    const all = await entries(db, scope);
-    const head = headFor(all, scope, artifactId);
-    if (!head) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
-    if (head.data.supersededAt)
-      throw new PlatformError(
-        'ARTIFACT_SUPERSEDED',
-        'Artifact is superseded; use its replacement',
-        409,
-      );
+    return { meta, member, actor, policy };
+  };
+  const authorizeHeads = async (db, scope, { meta, member, actor, policy }, heads) => {
     if (policy?.stage_role_override !== false && !isNativeExecution(meta)) {
       if (!library)
         throw new PlatformError(
@@ -384,17 +361,19 @@ export function createPostgresArtifactRepository(
       });
       if (!workflow)
         throw new PlatformError('WORKFLOW_UNAVAILABLE', 'Pinned workflow not found', 503);
-      const stage = head.data.provenance?.stageInstanceId
-        ? (
-            await db.query(
-              'SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2',
-              [scope.intentId, `STAGE#${head.data.provenance.stageInstanceId}`],
-            )
-          ).rows[0]?.data
-        : null;
+      const keys = heads.map((head) =>
+        head.data.provenance?.stageInstanceId
+          ? 'STAGE#' + head.data.provenance.stageInstanceId
+          : null,
+      );
+      const { rows } = await db.query(
+        "SELECT record_key,data->>'stageId' AS stage_id FROM process_records WHERE execution_id=$1 AND record_key=ANY($2::text[])",
+        [scope.intentId, keys],
+      );
+      const stageIds = new Map(rows.map((row) => [row.record_key, row.stage_id]));
       const allowed = await evaluateStageAccess({
         workflow,
-        stageIds: [stage?.stageId],
+        stageIds: keys.map((key) => stageIds.get(key)),
         userId: actor.userId,
         role: member.membershipRole,
         action: 'decide',
@@ -417,6 +396,25 @@ export function createPostgresArtifactRepository(
           403,
         );
     }
+  };
+  const currentHead = (all, scope, artifactId) => {
+    const head = headFor(all, scope, artifactId);
+    if (!head) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
+    if (head.data.supersededAt)
+      throw new PlatformError(
+        'ARTIFACT_SUPERSEDED',
+        'Artifact is superseded; use its replacement',
+        409,
+      );
+    return head;
+  };
+  const humanArtifact = async (db, scope, artifactId, actor, editing) => {
+    const editor = await lockEditor(db, scope, actor);
+    const { meta } = editor;
+    if (editing) await checkEditWindow(db, meta, { editing: true });
+    const all = await entries(db, scope);
+    const head = currentHead(all, scope, artifactId);
+    await authorizeHeads(db, scope, editor, [head]);
     return { meta, all, head, before: await load(db, scope, head.artifact_id) };
   };
   const appendProcess = (db, record) =>

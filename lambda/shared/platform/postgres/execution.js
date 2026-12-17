@@ -18,6 +18,7 @@ import { canonicalJson } from '../../workflow-checkpoint.js';
 import { inventoryScopes, authScopeKey } from '../../agent-auth-inventory.js';
 import { transaction } from './database.js';
 import { createHumanTaskRepository } from './human-tasks.js';
+import { checkEditWindow } from './quorum-state.js';
 import { createStageLifecycleRepository, stageOwnerHash } from './stage-lifecycle.js';
 import { createUnitRepository } from './unit-repository.js';
 import { requireSpaceAccess } from './access.js';
@@ -274,6 +275,11 @@ export function createPostgresExecutionRepository(
       ]);
       return transaction(pool, async (db) => {
         const before = await lock(db, input.executionId, input.ownership);
+        if (
+          (['CREATED', 'RUNNING'].includes(input.status) && input.status !== before.status) ||
+          (input.orchestratorRunId != null && input.orchestratorRunId !== before.orchestratorRunId)
+        )
+          await checkEditWindow(db, before);
         // A worker may repeat its progress update after a park or resume.
         // Only the gate transactions can change the execution's wait.
         if (
