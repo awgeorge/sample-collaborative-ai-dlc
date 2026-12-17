@@ -99,6 +99,8 @@ revision. The published checkout contains migrations through
   and simulated OneDeploy success and failure paths. The manual Quorum
   workflow binds an OCI worker and three ZIPs to one release manifest,
   with separate image publisher and application deployment identities.
+  The application deployer checkpoints OneDeploy IDs in a private versioned
+  blob. Manual recovery and rollback verify the approved source and target.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -208,7 +210,11 @@ unchanged. Hosted deployment, inference and recovery checks remain deferred.
 The [worker publication and release guide](docs/development/azure-platform.md#quorum-worker-publication-and-release-automation)
 covers the new optional publisher, candidate approval, private runner
 and staged release. The worker digest must be pinned by a separately
-approved infrastructure change before the applications stage. Keep
+approved infrastructure change before the applications stage. The
+[recovery and rollback guide](docs/development/azure-platform.md#quorum-release-recovery-and-rollback)
+covers the new `journal_url` binding, protected `QUORUM_RELEASE_FROM` value,
+retained candidates and interrupted submissions. Restoring the previous
+pool remains a separate infrastructure decision. Keep
 `QUORUM_RELEASES_ENABLED` unset. The manual workflow has no deployment
 authority in this code-only scope.
 
@@ -232,6 +238,14 @@ authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum recovery and rollback through `6ee4b5ab` passed 133 focused
+release and packaging tests and 16 mocked Terraform plans on 2026-12-17.
+In-memory registry and Blob transports covered competing publishers,
+interrupted operations, partial and complete rollback and stale receipts.
+The offline dependency install, Actionlint, formatting and secret checks
+passed. Lint and dependency checks reported 93 and 37 warnings respectively
+with zero errors. No live Azure operations or GitHub workflow runs occurred.
 
 Quorum release changes through `01ccd082` passed 121 focused tooling tests,
 114 runtime tests across eight files and 15 mocked Terraform plans on

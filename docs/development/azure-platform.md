@@ -1406,10 +1406,12 @@ The artifact contains the OCI layout in `worker/`, the three ZIPs and
 `release.json`. The latter records the source commit, worker manifest
 digest and each ZIP hash. The job summary shows the prepare run ID and
 the SHA-256 of the release file. Review those bytes independently. The
-workflow keeps the artifact for seven days. Each publication stage
-checks the successful prepare run, its attempt and the default-branch
-revision. Prepare a new candidate if the branch advances or the artifact
-expires.
+workflow keeps the artifact for seven days. Retain the original bytes,
+prepare run ID, attempt, revision and approval for the entire rollback
+window. Both `worker` and `applications` require the preparation commit
+to match the dispatch commit on the default branch. Only `recover` and
+`rollback` accept an earlier preparation from that branch. The runner
+always executes the release tooling from the dispatch commit.
 
 **Separate identities.** The optional Terraform input
 `quorum_worker_publisher` takes the federated application `client_id`
@@ -1426,7 +1428,7 @@ verify the image and also needs ARM read access to the registry and pool.
 **Protected runner.** Keep `QUORUM_RELEASES_ENABLED` unset until a
 separate authorization. Publication requires that repository variable
 to equal `true` and a dedicated, ephemeral Linux x64 runner labelled
-`quorum-release` with private ACR and SCM connectivity. Restrict runner
+`quorum-release` with private ACR, Blob and SCM connectivity. Restrict runner
 access to the trusted workflow. Protect both GitHub environments with
 default-branch restrictions and independent reviewers. Bind each Entra
 federated identity to its own repository and environment. Configure these
@@ -1437,6 +1439,7 @@ environment variables through GitHub Actions configuration variables.
 | `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                   |
 | `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                      |
 | `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file |
+| `QUORUM_RELEASE_FROM`                                         | Application environment only. Expected source hash or `initial` for the first release  |
 
 **Publish in order.** Set `candidate_run_id` to the original prepare run
 ID for both dispatches. The GitHub path requests an Entra OIDC assertion
@@ -1459,12 +1462,78 @@ directory and uses the same variables plus `AZURE_FEDERATED_TOKEN_FILE`.
    output `quorum_deployment`. It verifies the registry without writing
    and checks the live session pool's environment, origin and image before
    and after the stopped-site deployment. A missing image, wrong pool
-   or failed operation halts the release. Reconcile submitted operations
-   before retrying. The original ZIP-only command remains available for
-   separate application maintenance and does not verify the worker.
+   or failed operation halts the release. For a new candidate, set
+   `QUORUM_RELEASE_FROM` to the current verified release hash.
 
-Local checks use fixture OCI files, the Azure SDK with an in-memory
-transport, mocked ARM and SCM requests and Terraform mock plans. Real
+### Quorum release recovery and rollback
+
+**Establish the baseline.** Refresh `quorum_deployment` after the separately
+approved infrastructure update. It now includes `journal_url`. Only the
+application deployer receives a grant on the private `quorum-releases`
+container. Its versioned `applications.json` blob records the current
+verified release, the previous verified release and any pending attempt.
+Each record binds the release hash to its source, commit, worker digest,
+pool origin and ordered OneDeploy IDs. The runner uses
+[conditional Blob writes](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage)
+before and after each submission. A conflicting write halts that runner.
+The final receipt requires all three successful operations, stopped sites
+and a matching live pool.
+
+Use `initial` only for a reviewed first publication with no prior journal.
+Older ZIP-only deployments have no verified rollback record. Reconcile any
+outstanding operations before establishing the first baseline. Preserve
+the container and its versions during infrastructure changes. If history
+is unexpectedly missing, investigate and restore it under change control.
+The standalone `--publish-stopped` command bypasses this history. Keep it
+off journal-managed sites.
+
+**Choose the source and target.** Keep the apps stopped and dispatch
+disabled. Review both hashes in the protected `quorum-applications`
+environment. Hashes below are SHA-256 values of the original `release.json`
+files. Supply the target's original prepare run as `candidate_run_id`.
+
+| Situation                             | Stage          | `QUORUM_RELEASE_FROM` | `QUORUM_APPROVED_SHA256` |
+| ------------------------------------- | -------------- | --------------------- | ------------------------ |
+| First publication of A                | `applications` | `initial`             | A                        |
+| Update A to B                         | `applications` | A                     | B                        |
+| Resume interrupted update to B        | `recover`      | A                     | B                        |
+| Restore A after partial or complete B | `rollback`     | B                     | A                        |
+| Resume interrupted rollback to A      | `recover`      | B                     | A                        |
+
+**Recover.** Inspect the journal and the runner's operation IDs first.
+An interrupted worker publication can repeat the digest check in the
+`worker` stage for the same approved revision. For applications, repeat
+the original stage if it stopped before the first checkpoint. Once an
+attempt is pending, `recover` checks the exact recorded operations and
+skips successful uploads. Only a confirmed `BuildFailed`, `BuildAborted`
+or `RuntimeFailed` on the last operation permits another submission for
+that site. A lost final receipt can be verified again without writes.
+
+A null operation ID means the runner checkpointed a submission but could
+not durably confirm its result. Missing, mismatched, timed-out or unknown
+statuses also halt automation. Keep the sites stopped, preserve journal
+versions and reconcile with the provider's deployment history and
+independent release evidence. Never infer an ID from the latest operation,
+reset the baseline or blindly repeat a POST. Ambiguous submissions need
+separate operator review before any repair.
+
+**Roll back.** After a partial update, the only destination is the last
+complete release. After a complete update, it is the previous verified
+release. Drain work on the original route first. Separately restore the
+target's approved worker digest, egress policy and pool origin and refresh
+the binding. Retain the untagged manifest in ACR. The release verifies
+that manifest and the live pool, reconciles any pending operation and
+republishes all three original ZIPs in order. It never changes the pool,
+starts sites, rewinds data or transfers running histories to AWS. Keep the
+original hub and provider available for existing work.
+
+If the Actions artifact has expired, the standalone publisher can use an
+independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
+to its full 40-character source commit for `recover` or `rollback`. A
+rebuild with different bytes cannot substitute for the approved candidate.
+
+Local checks use fixture OCI files, the registry and Blob SDKs with
+in-memory transports, mocked ARM and SCM requests and Terraform mock plans. Real
 image builds, scans, OIDC trust, private registry publication, pool image
 pulls and deployment behavior still need qualification.
 
