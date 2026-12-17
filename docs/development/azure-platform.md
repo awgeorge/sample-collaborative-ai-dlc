@@ -1269,6 +1269,16 @@ and lifecycle `None`. The worker receives only the signing public key as
 application configuration. The model identity holds the pool executor role
 and signing rights on `quorum-sessions`.
 
+**Retain a rollback pool.** Keep the first `quorum.worker_digest` and
+`max_sessions` in place. Add each new worker to `quorum.additional_workers`,
+a map from immutable image digest to positive session limit. Select a
+configured digest with `quorum.active_worker_digest`. Omitting the selector
+uses the first pool. The original Terraform addresses stay unchanged.
+Both hosts receive the selected origin. The model identity has a scoped
+executor grant on each retained pool. Workers share one environment,
+egress policy, signing key and pull identity. Account for extra pool
+capacity, quotas and cost. Cleanup requires separate review.
+
 **Host.** The additional `quorum_host` input requires a pool, `hub_name`,
 `model_audience`, `api_audience`, `api_scope`, `admin_role`,
 `oauth_client_id`, `workflow_version`, `runtime_profile` and
@@ -1387,9 +1397,9 @@ migration is needed beyond 020.
 The manual `.github/workflows/quorum-release.yml` workflow builds one
 candidate for the worker and three Functions packages. It defaults to
 `prepare`. No push, pull request, scheduled job or AWS release triggers
-publication. Each publication stage requires its own dispatch. The workflow
-never applies Terraform, migrates a database, enables dispatch or starts a
-site.
+publication. Each publication stage requires its own dispatch. Only the
+separately gated `restore` stage can apply a Terraform plan. The workflow
+never migrates a database, enables dispatch or starts a site.
 
 **Prepare.** On the default branch, the unprivileged job uses a clean Git
 checkout and runs `npm run package:quorum-release -- <new-directory>`.
@@ -1409,8 +1419,8 @@ the SHA-256 of the release file. Review those bytes independently. The
 workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
-to match the dispatch commit on the default branch. Only `recover` and
-`rollback` accept an earlier preparation from that branch. The runner
+to match the dispatch commit on the default branch. Only `recover`,
+`rollback` and `restore` accept an earlier preparation from that branch. The runner
 always executes the release tooling from the dispatch commit.
 
 **Separate identities.** The optional Terraform input
@@ -1429,9 +1439,9 @@ verify the image and also needs ARM read access to the registry and pool.
 separate authorization. Publication requires that repository variable
 to equal `true` and a dedicated, ephemeral Linux x64 runner labelled
 `quorum-release` with private ACR, Blob and SCM connectivity. Restrict runner
-access to the trusted workflow. Protect both GitHub environments with
+access to the trusted workflow. Protect all release environments with
 default-branch restrictions and independent reviewers. Bind each Entra
-federated identity to its own repository and environment. Configure these
+federated identity to the approved repository and environments. Configure these
 environment variables through GitHub Actions configuration variables.
 
 | Variable                                                      | Value                                                                                  |
@@ -1439,7 +1449,7 @@ environment variables through GitHub Actions configuration variables.
 | `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                   |
 | `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                      |
 | `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file |
-| `QUORUM_RELEASE_FROM`                                         | Application environment only. Expected source hash or `initial` for the first release  |
+| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` |
 
 **Publish in order.** Set `candidate_run_id` to the original prepare run
 ID for both dispatches. The GitHub path requests an Entra OIDC assertion
@@ -1455,9 +1465,10 @@ directory and uses the same variables plus `AZURE_FEDERATED_TOKEN_FILE`.
    The receipt includes `worker_digest`. Retain that untagged manifest
    while any pool or recovery route depends on it. Retrying a matching
    publication only verifies the existing bytes.
-2. A separately approved infrastructure change must pin that digest in
-   `quorum.worker_digest`. Preserve the selected session limit and egress
-   policy, drain older routes and refresh the Terraform deployment binding.
+2. A separately approved infrastructure change must pin and select that
+   digest. Use `quorum.worker_digest` for the original pool. For subsequent
+   workers, retain the old pool and select the additional digest. Preserve
+   egress policy, drain older routes and refresh `quorum_deployment`.
 3. The `applications` stage uses environment `quorum-applications` and
    output `quorum_deployment`. It verifies the registry without writing
    and checks the live session pool's environment, origin and image before
@@ -1519,21 +1530,80 @@ separate operator review before any repair.
 
 **Roll back.** After a partial update, the only destination is the last
 complete release. After a complete update, it is the previous verified
-release. Drain work on the original route first. Separately restore the
-target's approved worker digest, egress policy and pool origin and refresh
-the binding. Retain the untagged manifest in ACR. The release verifies
-that manifest and the live pool, reconciles any pending operation and
+release. Drain work on the original route first. For the ZIP-only
+`rollback` stage, separately restore the target's approved worker digest,
+egress policy and pool origin and refresh the binding. Retain the untagged
+manifest in ACR. The release verifies that manifest and the live pool,
+reconciles any pending operation and
 republishes all three original ZIPs in order. It never changes the pool,
 starts sites, rewinds data or transfers running histories to AWS. Keep the
 original hub and provider available for existing work.
 
 If the Actions artifact has expired, the standalone publisher can use an
 independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
-to its full 40-character source commit for `recover` or `rollback`. A
-rebuild with different bytes cannot substitute for the approved candidate.
+to its full 40-character source commit for `recover`, `rollback` or
+`restore`. Rebuilding with different bytes invalidates the approval.
+
+### Quorum worker pool restoration
+
+The manual `restore` stage switches both stopped hosts to a retained
+worker and rolls back the three ZIPs in one dispatch. It requires two
+different workers with matching egress, runtime settings and signing key.
+Each release must have a journal record with `pool_settings`, including
+its session limit and the fingerprints of the runtime and public key.
+Earlier records remain usable for the ZIP-only path. Missing pools, a
+changed hub or network policy, and unjournaled releases need a separately
+reviewed infrastructure change. Restore cannot create or delete a pool,
+change roles or disable the foundation lock.
+
+**Approved inputs.** Keep `QUORUM_POOL_RESTORE_ENABLED` unset until live
+qualification is authorized. The workflow requires both that repository
+variable and `QUORUM_RELEASES_ENABLED` to equal `true`. Protect the separate
+`quorum-pool-restore` environment and authorize its OIDC subject for the
+application deployer. The runner needs private access to the existing
+[Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
+provider resources and application settings. Review the plan permissions,
+state access and app writes independently. Use the approved, ephemeral
+runner and never export a plan, state file or app settings to job logs.
+
+For an update from A to B, including a partial B with a recorded operation,
+drain B, keep the sites stopped and dispatch disabled, and select A's
+original prepare run. Set the protected environment variables below along
+with the existing Azure identity settings.
+
+| Variable                 | Approved value                                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `QUORUM_RELEASE_FROM`    | B's release hash                                                                                                                 |
+| `QUORUM_DRAINED_SHA256`  | B's release hash after an operator confirms the drain. The workflow cannot observe running edits.                                |
+| `QUORUM_APPROVED_SHA256` | A's release hash                                                                                                                 |
+| `QUORUM_RELEASE_BINDING` | Original source B's `quorum_deployment` JSON, including `pool_settings`                                                          |
+| `QUORUM_RESTORE_BACKEND` | JSON object containing only `storage_account_name`, `container_name` and `key` for this foundation's default Terraform workspace |
+| `QUORUM_RESTORE_TFVARS`  | Complete, nonsecret foundation variable JSON with both pools configured and their approved session limits                        |
+
+The runner verifies A's exact bytes, registry manifest and live pool,
+checks the app identities and reconciles prior OneDeploy operations.
+It stages the repository's Terraform modules and lockfile in a temporary
+directory and changes only the selected digest in the supplied variables.
+The [saved plan](https://developer.hashicorp.com/terraform/cli/commands/apply)
+must show the expected deployment binding and only the pool-origin change
+on the stopped model and API sites. Drift or unrelated writes halt the run.
+The journal reserves the rollback before apply. The runner verifies the
+resulting Terraform output and reads both live routes before uploading
+the ZIPs and again before finalizing the receipt.
+
+**Retry the same `restore` dispatch** with the same source binding and
+approvals after interruption. A pending restoration with an empty operation
+list means the switch was reserved before the first ZIP. A retry can
+finish a partial switch or verify an already restored configuration.
+An ambiguous ZIP submission still requires operator reconciliation.
+After success, persist A's `quorum.active_worker_digest` in the authoritative
+deployment inputs and refresh the application environment's binding before
+the next release. Clear the drain approval. The workflow updates Terraform
+state and leaves the independent configuration store untouched.
 
 Local checks use fixture OCI files, the registry and Blob SDKs with
-in-memory transports, mocked ARM and SCM requests and Terraform mock plans. Real
+in-memory transports, mocked ARM and SCM requests, Terraform mock plans
+and a simulated restore executor. Live state access, provider updates,
 image builds, scans, OIDC trust, private registry publication, pool image
 pulls and deployment behavior still need qualification.
 

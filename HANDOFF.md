@@ -101,6 +101,8 @@ revision. The published checkout contains migrations through
   with separate image publisher and application deployment identities.
   The application deployer checkpoints OneDeploy IDs in a private versioned
   blob. Manual recovery and rollback verify the approved source and target.
+  An opt-in restore stage can switch both stopped hosts to a retained pool
+  and resume the ZIP rollback after an interruption.
 - Existing dashboard APIs for spaces, drafts, settings, discussions, files,
   artifacts/history/editing, stored execution detail/transcripts/audits, directory,
   access requests and supported member/account lifecycle.
@@ -213,10 +215,13 @@ and staged release. The worker digest must be pinned by a separately
 approved infrastructure change before the applications stage. The
 [recovery and rollback guide](docs/development/azure-platform.md#quorum-release-recovery-and-rollback)
 covers the new `journal_url` binding, protected `QUORUM_RELEASE_FROM` value,
-retained candidates and interrupted submissions. Restoring the previous
-pool remains a separate infrastructure decision. Keep
-`QUORUM_RELEASES_ENABLED` unset. The manual workflow has no deployment
-authority in this code-only scope.
+retained candidates and interrupted submissions. The
+[pool restoration guide](docs/development/azure-platform.md#quorum-worker-pool-restoration)
+covers retained worker selection and the separate `quorum-pool-restore`
+environment. Restore requires an operator-confirmed drain and matching
+recorded settings. Pool creation, egress changes and cleanup remain independent.
+Keep `QUORUM_RELEASES_ENABLED` and `QUORUM_POOL_RESTORE_ENABLED` unset.
+The manual workflow has no deployment authority in this code-only scope.
 
 ## Confirmed decisions and constraints
 
@@ -238,6 +243,14 @@ authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Quorum pool restoration through `8837a5a7` passed 144 focused release and
+packaging tests and 19 Terraform mock plans on 2026-12-17. The local
+restore executor simulated plan inspection, an interrupted switch, route
+readback and resumed ZIP rollback. Actionlint, formatting, secret checks
+and the strict docs build passed. Lint and dependency checks reported 93
+and 37 warnings respectively with zero errors. No live Terraform apply,
+Azure operations, service activation or GitHub workflow ran.
 
 Quorum recovery and rollback through `6ee4b5ab` passed 133 focused
 release and packaging tests and 16 mocked Terraform plans on 2026-12-17.
