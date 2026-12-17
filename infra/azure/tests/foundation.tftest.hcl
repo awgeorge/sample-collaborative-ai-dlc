@@ -652,3 +652,37 @@ run "quorum_publisher_rejects_runtime" {
   }
   expect_failures = [azurerm_role_assignment.quorum_publisher]
 }
+
+
+run "quorum_release_journal_rejects_runtime" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  override_resource {
+    target          = azurerm_user_assigned_identity.control
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-control"
+      client_id    = "00000000-0000-0000-0000-000000000001"
+      principal_id = "55555555-5555-5555-5555-555555555555"
+    }
+  }
+  expect_failures = [azurerm_role_assignment.quorum_releases]
+}

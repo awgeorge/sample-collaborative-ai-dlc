@@ -79,4 +79,14 @@ resource "azurerm_role_assignment" "quorum_releases" {
   scope                = azurerm_storage_container.quorum_releases[0].id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = var.deployer_object_id
+  principal_type       = "ServicePrincipal"
+  lifecycle {
+    precondition {
+      condition = (
+        !contains([for identity in local.quorum_runtime_identities : lower(identity.principal_id)], lower(var.deployer_object_id)) &&
+        !contains([for identity in local.quorum_runtime_identities : lower(identity.client_id)], lower(var.deployer_client_id))
+      )
+      error_message = "Release history requires a deployer distinct from the runtime and pull identities."
+    }
+  }
 }
