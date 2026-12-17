@@ -99,9 +99,15 @@ output "quorum_deployment" {
   value = length(local.quorum_apps) == 0 ? null : merge(local.quorum_registry, {
     client_id     = var.deployer_client_id
     journal_url   = "${azurerm_storage_account.artifacts.primary_blob_endpoint}${azurerm_storage_container.quorum_releases[0].name}/applications.json"
-    worker_digest = var.quorum.worker_digest
-    pool_origin   = local.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN
-    sites         = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }
+    worker_digest = local.quorum_pools[local.quorum_active_key].worker_digest
+    pool_settings = {
+      max_sessions   = local.quorum_pools[local.quorum_active_key].max_sessions
+      copilot_egress = var.quorum.copilot_egress
+      # Do not allow a rollback across a hub, key or runtime change.
+      route_sha256 = sha256(jsonencode({ for key, value in local.quorum_controller_settings : key => value if key != "QUORUM_SESSION_POOL_ORIGIN" }))
+    }
+    pool_origin = local.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN
+    sites       = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }
   })
   depends_on = [azurerm_private_endpoint.quorum_model, azurerm_role_assignment.quorum_release_reader, azurerm_role_assignment.quorum_releases]
 }

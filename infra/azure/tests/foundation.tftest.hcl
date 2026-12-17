@@ -207,7 +207,12 @@ run "quorum_private_host" {
       client_id = "88888888-0000-0000-0000-000000000001"
       object_id = "88888888-0000-0000-0000-000000000002"
     }
-    quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
+    quorum = {
+      worker_digest        = "sha256:${sha256("base-worker")}"
+      max_sessions         = 2
+      additional_workers   = { "sha256:${sha256("worker-fixture")}" = 3 }
+      active_worker_digest = "sha256:${sha256("worker-fixture")}"
+    }
     quorum_host = {
       hub_name         = "QuorumEditV1"
       model_audience   = "66666666-6666-6666-6666-666666666666"
@@ -336,7 +341,7 @@ run "quorum_private_host" {
     }
   }
   override_resource {
-    target          = azurerm_resource_group_template_deployment.quorum["private"]
+    target          = azurerm_resource_group_template_deployment.quorum["sha256:4ade06f924a4931043b4c62b7214f2469606d1fbbfef34cba46fdb6b636202a5"]
     override_during = plan
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestquorum4ade06f924a4931043b4c62b7214f2469606d1fb.fixture.region.azurecontainerapps.io/\"}}" }
   }
@@ -360,7 +365,15 @@ run "quorum_private_host" {
   }
   assert {
     condition = (
-      output.quorum_deployment.worker_digest == var.quorum.worker_digest &&
+      length(azurerm_resource_group_template_deployment.quorum) == 2 &&
+      length(azurerm_role_assignment.quorum_executor) == 2 &&
+      length(azurerm_container_app_environment.quorum) == 1 &&
+      azurerm_resource_group_template_deployment.quorum["private"].name == "aidlctestquorum${substr(sha256("base-worker"), 0, 40)}" &&
+      output.quorum_deployment.worker_digest == var.quorum.active_worker_digest &&
+      output.quorum_deployment.pool_settings.max_sessions == 3 &&
+      output.quorum_deployment.pool_settings.copilot_egress == "disabled" &&
+      length(output.quorum_deployment.pool_settings.route_sha256) == 64 &&
+      output.quorum_deployment.pool_origin == azurerm_function_app_flex_consumption.quorum["private"].app_settings["QUORUM_SESSION_POOL_ORIGIN"] &&
       output.quorum_deployment.pool_origin == output.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN &&
       output.quorum_deployment.client_id != output.quorum_worker_publication.client_id &&
       output.quorum_worker_publication.registry_id == output.quorum_deployment.registry_id &&
@@ -685,4 +698,49 @@ run "quorum_release_journal_rejects_runtime" {
     }
   }
   expect_failures = [azurerm_role_assignment.quorum_releases]
+}
+
+run "quorum_rejects_unconfigured_worker" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("base")}", max_sessions = 2, active_worker_digest = "sha256:${sha256("absent")}" }
+  }
+  expect_failures = [var.quorum]
+}
+
+run "quorum_rejects_colliding_worker_routes" {
+  command = plan
+  variables {
+    quorum = {
+      worker_digest      = "sha256:${sha256("base")}"
+      max_sessions       = 2
+      additional_workers = { "sha256:${substr(sha256("base"), 0, 40)}000000000000000000000000" = 1 }
+    }
+  }
+  expect_failures = [var.quorum]
+}
+
+run "quorum_retain_with_egress" {
+  command = plan
+  variables {
+    quorum = {
+      worker_digest        = "sha256:${sha256("base")}"
+      max_sessions         = 2
+      copilot_egress       = "business"
+      additional_workers   = { "sha256:${sha256("candidate")}" = 5 }
+      active_worker_digest = "sha256:${sha256("base")}"
+    }
+  }
+  assert {
+    condition = (
+      local.quorum_active_key == "private" &&
+      length(azurerm_firewall.quorum) == 1 &&
+      length(distinct(values(local.quorum_pool_names))) == 2 &&
+      alltrue([for key, deployment in azurerm_resource_group_template_deployment.quorum : (
+        jsondecode(deployment.template_content).resources[0].properties.sessionNetworkConfiguration.status == "EgressEnabled" &&
+        jsondecode(deployment.template_content).resources[0].properties.scaleConfiguration.maxConcurrentSessions == (key == "private" ? 2 : 5)
+      )])
+    )
+    error_message = "Restoring the base worker preserves the alternate pool and shared egress policy."
+  }
 }

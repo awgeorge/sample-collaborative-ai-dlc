@@ -31,7 +31,9 @@ function verifyQuorumPlan(plan) {
   }
   const deployment = plan.resource_changes.find(
     (resource) =>
-      resource.type === 'azurerm_resource_group_template_deployment' && resource.name === 'quorum',
+      resource.type === 'azurerm_resource_group_template_deployment' &&
+      resource.name === 'quorum' &&
+      resource.index === binding.worker_digest,
   ).change.after;
   const { publicKey, registry } = JSON.parse(deployment.parameters_content);
   const pool = JSON.parse(deployment.template_content).resources[0];

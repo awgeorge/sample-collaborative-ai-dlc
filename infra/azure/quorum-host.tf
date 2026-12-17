@@ -203,7 +203,7 @@ locals {
     ENTRA_PLATFORM_ADMIN_ROLE     = host.admin_role
     COPILOT_OAUTH_CLIENT_ID       = host.oauth_client_id
     QUORUM_MODEL_AUDIENCE         = host.model_audience
-    QUORUM_SESSION_POOL_ORIGIN    = trimsuffix(jsondecode(azurerm_resource_group_template_deployment.quorum[key].output_content).endpoint.value, "/")
+    QUORUM_SESSION_POOL_ORIGIN    = trimsuffix(jsondecode(azurerm_resource_group_template_deployment.quorum[local.quorum_active_key].output_content).endpoint.value, "/")
     QUORUM_SESSION_SIGNING_KEY_ID = azurerm_key_vault_key.quorum[key].id
   } }
 }
