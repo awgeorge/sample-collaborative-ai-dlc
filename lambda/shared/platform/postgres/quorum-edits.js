@@ -22,6 +22,7 @@ import { quorumCliModels } from '../../quorum-models.js';
 import { quorumSignal } from '../quorum-signals.js';
 import { readArtifactEntries } from './artifact-rows.js';
 import { transaction } from './database.js';
+import { createQuorumDispatchActivities } from './quorum-dispatch.js';
 import { readQuorumDocuments } from './quorum-documents.js';
 import { checkEditWindow, dueQuorumEdits } from './quorum-state.js';
 
@@ -59,7 +60,7 @@ async function readEdit(db, scope, editId, route) {
 // Capture only a digest of the public account binding. A new token for the
 // same account and generation is valid. Reconnecting after revocation is not.
 async function captureDispatch(db, profile, meta, userId, now) {
-  if (!profile) return {};
+  if (!profile) return { fields: {} };
   const model = quorumCliModels(meta)?.copilot;
   if (
     meta.agentCli !== 'copilot' ||
@@ -85,7 +86,14 @@ async function captureDispatch(db, profile, meta, userId, now) {
     !Number.isSafeInteger(account.revision)
   )
     throw new PlatformError('COPILOT_RECONNECT_REQUIRED', 'Reconnect your Copilot account', 403);
-  return { dispatchRoute: profile.route, dispatchModel: model, dispatchBinding: digest(account) };
+  return {
+    account,
+    fields: {
+      dispatchRoute: profile.route,
+      dispatchModel: model,
+      dispatchBinding: digest(account),
+    },
+  };
 }
 
 async function transition(db, edit, state, fields, now) {
@@ -107,6 +115,11 @@ async function transition(db, edit, state, fields, now) {
     [edit.executionId, edit.sk, next, edit.state],
   );
   if (!result.rowCount) throw conditionalFailure('Quorum edit changed');
+  if (edit.dispatchRoute)
+    await db.query('DELETE FROM quorum_dispatches WHERE execution_id=$1 AND record_key=$2', [
+      edit.executionId,
+      edit.sk,
+    ]);
   return mapQuorumEdit(next);
 }
 
@@ -246,13 +259,19 @@ export function createQuorumEdits({
         editor,
         [edit.artifactId, ...(edit.approvedArtifactIds ?? [])].map((id) => state.targets.get(id)),
       );
-      const dispatch = await captureDispatch(db, quorum, editor.meta, userId, clock());
+      const { fields: dispatch, account } = await captureDispatch(
+        db,
+        quorum,
+        editor.meta,
+        userId,
+        clock(),
+      );
       if (
         dispatch.dispatchBinding !== edit.dispatchBinding ||
         dispatch.dispatchModel !== edit.dispatchModel
       )
         throw conditionalFailure('Quorum authorization changed');
-      return run(db, edit, state, editor.meta);
+      return run(db, edit, state, editor.meta, account);
     });
   return {
     async requestQuorumEdit(scope, { actor, artifactId, changeDescription }) {
@@ -308,7 +327,7 @@ export function createQuorumEdits({
             requestedByName: actor.displayName,
             now,
           }),
-          ...(await captureDispatch(db, quorum, meta, actor.userId, now)),
+          ...(await captureDispatch(db, quorum, meta, actor.userId, now)).fields,
           workflowRunId: ids(),
           intentRunId: meta.orchestratorRunId ?? null,
           intentStatus: meta.status,
@@ -363,7 +382,7 @@ export function createQuorumEdits({
         }
         const now = clock();
         const dispatch = approve
-          ? await captureDispatch(db, quorum, editor.meta, actor.userId, now)
+          ? (await captureDispatch(db, quorum, editor.meta, actor.userId, now)).fields
           : {};
         if (
           approve &&
@@ -400,6 +419,7 @@ export function createQuorumEdits({
       });
     },
     quorumActivities: {
+      ...(quorum ? createQuorumDispatchActivities({ withEditor, clock, deadline }) : {}),
       checkQuorumDeadline,
       async expireDueQuorumEdits(options) {
         const due = await dueQuorumEdits(pool, binding, clock(), options, quorum?.route);

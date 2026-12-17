@@ -229,6 +229,7 @@ const omitted = Object.freeze({
   copilot_user_connections: 'Per-user Copilot authorization must be repeated.',
   copilot_oauth_requests: 'Consent requests and PKCE state are not portable.',
   gateway_retirements: 'Invocation grants and their authority are not transferred.',
+  quorum_dispatches: 'In-flight model claims and private candidate results stay with their edit.',
   workflow_outbox: 'Durable signals stay with their source workflow host.',
   application_events: 'Refresh hints are not historical business state.',
   collaboration_members: 'Live collaboration membership is not transferable.',

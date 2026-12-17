@@ -105,6 +105,7 @@ const migrationFiles = [
   './migrations/017-release-registry.sql',
   './migrations/018-membership-revocation.sql',
   './migrations/019-user-retirement.sql',
+  './migrations/020-quorum-dispatch.sql',
 ];
 const readMigrations = async () =>
   Promise.all(

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { quorumDispatchKey } from '../quorum-signals.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { createCopilotAuthorizationRepository } from '../postgres/copilot-authorizations.js';
@@ -161,4 +162,95 @@ it('isolates queued work, activities and recovery by the captured route', async 
     expired: 0,
   });
   expect(await f.actions.expireDueQuorumEdits()).toEqual({ checked: 1, expired: 1 });
+});
+
+async function pending() {
+  const f = await scene();
+  await f.connect();
+  await f.request();
+  const [{ payload: scope }] = await f.claim();
+  const input = {
+    scope,
+    phase: 'PLANNING',
+    artifactId: f.source.logicalKey,
+    attempt: 1,
+    prompt: 'Private document',
+    model: 'pinned',
+  };
+  const request = { ...input, idempotencyKey: quorumDispatchKey(input) };
+  const receipts = async () =>
+    (await pool.query('SELECT * FROM quorum_dispatches WHERE execution_id=$1', [scope.intentId]))
+      .rows;
+  return { ...f, request, receipts, scope };
+}
+
+it('serializes reservations and starts across hosts, then reuses the result until publication', async () => {
+  const f = await pending();
+  const other = (await f.open()).controllerActivities;
+  const claims = await Promise.allSettled(
+    [f.actions, other].map((a) => a.reserveQuorumDispatch(f.request, 10000)),
+  );
+  expect(claims.filter((c) => c.status === 'fulfilled')).toHaveLength(1);
+  const { grant } = claims.find((c) => c.status === 'fulfilled').value;
+  const receipt = JSON.stringify(await f.receipts());
+  for (const field of [grant.prompt, grant.claimId, 'secretReference'])
+    expect(receipt).not.toContain(field);
+  const auth = await other.authorizeQuorumInvocation(grant);
+  expect(auth.binding).toMatchObject({ userId: f.actor.userId, provider: 'copilot' });
+  expect(auth.binding).not.toHaveProperty('secretReference');
+  const starts = await Promise.allSettled(
+    [other, f.actions].map((a) => a.startQuorumInvocation(grant)),
+  );
+  expect(starts.filter((s) => s.status === 'fulfilled')).toHaveLength(1);
+  const result = { ok: true, text: '{"items":[]}' };
+  await other.finishQuorumInvocation(grant, { ...result, debug: 'private' });
+  await expect(other.finishQuorumInvocation(grant, { ok: false })).rejects.toThrow();
+  expect(await f.actions.readQuorumResult(f.request)).toEqual(result);
+  expect(
+    await (await f.open()).controllerActivities.reserveQuorumDispatch(f.request, 5000),
+  ).toEqual({ result });
+  await expect(
+    other.reserveQuorumDispatch({ ...f.request, prompt: 'different' }, 5000),
+  ).rejects.toThrow();
+  await f.actions.recordQuorumPlan({ ...f.scope, plan: JSON.parse(result.text) });
+  expect(await f.receipts()).toEqual([]);
+  await expect(other.readQuorumResult(f.request)).rejects.toThrow();
+});
+
+it('reclaims only unused grants and never repeats an ambiguous model attempt', async () => {
+  const f = await pending();
+  const reserve = () => f.actions.reserveQuorumDispatch(f.request, 1000);
+  const { grant: old } = await reserve();
+  f.advance(1000);
+  const { grant } = await reserve();
+  expect(grant.claimId).not.toBe(old.claimId);
+  await expect(f.actions.authorizeQuorumInvocation(old)).rejects.toThrow();
+  await f.actions.startQuorumInvocation(grant);
+  f.advance(1000);
+  await expect(
+    f.actions.finishQuorumInvocation(grant, { ok: true, text: 'late' }),
+  ).rejects.toThrow();
+  expect(await reserve()).toEqual({ result: { ok: false } });
+  f.advance(3600_000);
+  await f.actions.checkQuorumDeadline(f.scope);
+  expect(await f.receipts()).toEqual([]);
+});
+
+it('binds the grant to its prompt, model, phase, attempt, document and current account', async () => {
+  const f = await pending();
+  const { grant } = await f.actions.reserveQuorumDispatch(f.request, 10000);
+  for (const override of [
+    { prompt: 'other' },
+    { model: 'other' },
+    { phase: 'APPLYING' },
+    { attempt: 2 },
+    { artifactId: f.consumer.logicalKey },
+    { idempotencyKey: randomUUID() },
+    { claimId: randomUUID() },
+    { userId: f.viewer.userId },
+  ])
+    await expect(f.actions.authorizeQuorumInvocation({ ...grant, ...override })).rejects.toThrow();
+  await f.connect(f.actor, { githubUserId: 'changed' });
+  await expect(f.actions.startQuorumInvocation(grant)).rejects.toThrow();
+  expect((await f.receipts())[0].started).toBe(false);
 });

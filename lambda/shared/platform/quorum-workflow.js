@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { extractJsonObject } from '../extract-json-object.js';
 import { quorumCliModels } from '../quorum-models.js';
 import {
@@ -7,7 +6,7 @@ import {
   buildDownstreamRewritePrompt,
   generateQuorumRewrite,
 } from '../quorum-edit-prompts.js';
-import { parseQuorumSignal, quorumScope } from './quorum-signals.js';
+import { parseQuorumSignal, quorumScope, quorumDispatchKey } from './quorum-signals.js';
 
 async function generateCandidates({ artifact, changeDescription, updates }, generate) {
   const rewrite = (doc, buildPrompt) =>
@@ -60,9 +59,10 @@ export function createQuorumPhaseHandler({ activities, oneShot, dispatchBudgetMs
       if (timeoutMs < 1) throw new Error('Quorum dispatch budget exhausted');
       const result = await oneShot({
         scope: { ...scope },
-        idempotencyKey: createHash('sha256')
-          .update(JSON.stringify([scope.runId, scope.editId, phase, artifactId, attempt]))
-          .digest('hex'),
+        phase,
+        artifactId,
+        attempt,
+        idempotencyKey: quorumDispatchKey({ scope, phase, artifactId, attempt }),
         prompt,
         requestedCli: work.requestedCli,
         cliModels: quorumCliModels(work),

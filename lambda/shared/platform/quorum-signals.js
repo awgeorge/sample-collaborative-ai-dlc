@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { requireFields, requireIdentifier } from './contracts.js';
 
 const fields = ['projectId', 'intentId', 'editId', 'runId'];
@@ -26,4 +27,10 @@ export function parseQuorumSignal({ id, name, executionId, runId, payload }) {
   if (id !== expected.id || executionId !== expected.executionId || runId !== expected.runId)
     return null;
   return { scope: expected.payload, action };
+}
+
+export function quorumDispatchKey({ scope, phase, artifactId, attempt }) {
+  return createHash('sha256')
+    .update(JSON.stringify([scope.runId, scope.editId, phase, artifactId, attempt]))
+    .digest('hex');
 }
