@@ -907,7 +907,9 @@ stage, including unattributed legacy heads, and the learning disposition.
 Retries preserve the first receipt even after later edits. A different
 decision for the same attempt conflicts. Sensor override evidence includes
 the reviewer, bounded reason, affected sensor IDs, results and diagnostics.
-Workers and browser clients cannot invoke this activity.
+Workers and browser clients cannot invoke this activity. The PostgreSQL
+worker gateway also reserves the approval, override and learning audit
+events for the controller.
 
 The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
 once-per-workflow validation gate. After recording the stage approval, the
@@ -919,7 +921,7 @@ receipt under the execution lock. Empty answers produce no rule.
 The project rule, immutable revision, timeline event and `knowledge.changed`
 refresh hint commit together. Retries use the gate's timeline event to avoid
 reapplying the original text over a later edit. Cancellation, rewind and
-attempt changes invalidate stale calls. A failed write leaves the approval
+attempt or dispatch changes invalidate stale calls. A failed write leaves the approval
 intact. The eventual workflow host must handle recording failures separately
 from the approval decision.
 

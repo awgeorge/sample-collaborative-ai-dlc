@@ -206,6 +206,13 @@ export const createStoreGateway = ({
     const spec = STORE_OPS[method];
     const { parsed: args, stripped } = parseArgs(spec, event.args);
     if (stripped.length) record.strippedKeys = stripped;
+    // Only a controller transaction may attest to these human decisions.
+    if (
+      atomicStageWrites &&
+      method === 'appendEvent' &&
+      ['v2.gate.override', 'v2.stage.validated', 'v2.learning.recorded'].includes(args[0].type)
+    )
+      deny('op_not_allowed');
 
     const executionId = spec.executionId(args);
     if (executionId !== (discussion ? grant.intentId : grant.executionId)) {

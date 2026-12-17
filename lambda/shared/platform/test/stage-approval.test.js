@@ -345,6 +345,23 @@ it('returns a revision without authorizing the stage', async () => {
   expect(await platform.execution.listEvents(f.input.executionId)).toEqual([]);
 });
 
+it('retires unfinished learning work if a new dispatch replaces the approved callback', async () => {
+  const f = await fixture();
+  await f.sensor({ result: 'PASS' });
+  await f.open();
+  await f.answer({ decision: 'approve', learnings: 'Keep a revision history.' });
+  await f.resume();
+  await approve(f);
+  await platform.execution.claimStageAttempt({
+    executionId: f.input.executionId,
+    ownership: { ...f.ownership, stageCallbackId: randomUUID() },
+  });
+  await expect(platform.controllerActivities.recordGateLearning(f.input)).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  expect(await platform.knowledge.getLearningRules(f.scope)).toEqual([]);
+});
+
 it('rolls back the entire override when the final audit write fails and retries from the saved answer', async () => {
   const f = await fixture();
   await f.sensor();

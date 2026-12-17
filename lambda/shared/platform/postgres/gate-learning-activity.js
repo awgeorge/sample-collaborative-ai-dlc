@@ -4,8 +4,9 @@ import { gateLearnings, gateOverrideReason, GATE_CHOICES, parseChoice } from '..
 import { GRANT_AUTONOMY_OPTION } from '../../construction-autonomy.js';
 import { buildEventRow, humanTaskKey, receiptKey } from '../../v2-process-keys.js';
 import { conditionalFailure, requireIdentifier } from '../contracts.js';
+import { stageOwnerHash } from './stage-lifecycle.js';
 
-function requireApproval(input, gate, receipt) {
+function requireApproval(input, gate, receipt, stage) {
   const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
   if (
     gate?.kind !== 'validation' ||
@@ -15,6 +16,7 @@ function requireApproval(input, gate, receipt) {
     gate.orchestratorRunId !== orchestratorRunId ||
     gate.stageInstanceId !== stageInstanceId ||
     (gate.stageAttempt != null && gate.stageAttempt !== attempt) ||
+    (gate.validationOwnerHash && gate.validationOwnerHash !== stageOwnerHash(stage)) ||
     gate.stageCallbackId != null ||
     gate.unitSlug != null ||
     gate.laneGate ||
@@ -79,7 +81,7 @@ export async function recordGateLearning(db, input, stage, save) {
   const receipt = await read(
     receiptKey(executionId, { kind: 'stage-approval', stageInstanceId, attempt }),
   );
-  requireApproval(input, gate, receipt);
+  requireApproval(input, gate, receipt, stage);
   const rule = buildGateLearning({
     stageId: stage.stageId,
     stageInstanceId,
