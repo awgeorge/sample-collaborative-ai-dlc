@@ -346,10 +346,13 @@ export const runChild = ({
       timer.unref?.();
     }
     if (promptViaStdin) {
+      // A private CLI can close stdin while the prompt is still draining.
+      // EPIPE is asynchronous and may arrive after the exit event.
+      if (privateOutput) child.stdin?.on('error', cancel);
       try {
         child.stdin?.end(prompt ?? '');
       } catch {
-        /* stdin may already be closed */
+        if (privateOutput) void cancel();
       }
     }
   });
