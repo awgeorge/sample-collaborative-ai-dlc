@@ -11,6 +11,7 @@ import { azureApiConfiguration, azureQuorumConfiguration } from '../lambda/azure
 import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
+import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
@@ -137,20 +138,8 @@ const run = (args, onEvent) =>
     );
   });
 try {
-  for (const name of [
-    'main.tf',
-    'quorum.tf',
-    'quorum-egress.tf',
-    'quorum-host.tf',
-    'quorum-applications.tf',
-    'quorum-publication.tf',
-    'variables.tf',
-    'outputs.tf',
-    'versions.tf',
-    '.terraform.lock.hcl',
-    'tests',
-  ])
-    await cp(path.join(source, name), path.join(temporary, name), { recursive: true });
+  await copyAzureFoundation(temporary);
+  await cp(path.join(source, 'tests'), path.join(temporary, 'tests'), { recursive: true });
   await writeFile(
     path.join(temporary, 'ci_backend_override.tf'),
     'terraform {\n  backend "local" {}\n}\n',
