@@ -30,9 +30,8 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
           await db.query(
             `WITH pending AS (
            SELECT id FROM workflow_outbox w WHERE delivered_at IS NULL
-           AND ($5::jsonb IS NULL OR (
-             w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
-             AND EXISTS (
+           AND CASE WHEN w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
+             THEN EXISTS (
                SELECT 1 FROM executions e JOIN process_records q USING (execution_id)
                WHERE e.execution_id=w.execution_id AND e.data->'platform'=$5::jsonb
                  AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
@@ -42,7 +41,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
                  AND q.data->>'workflowRunId'=w.run_id
                  AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $6::text
              )
-           ))
+             ELSE NOT $7::boolean END
            AND ($4::text IS NULL OR execution_id=$4)
            AND (lease_until IS NULL OR lease_until<=now()) ORDER BY created_at,id
            LIMIT $1 FOR UPDATE SKIP LOCKED
@@ -53,8 +52,9 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
               leaseId,
               leaseSeconds,
               executionId,
-              quorumOnly ? validatePlatformBinding(binding) : null,
+              validatePlatformBinding(binding),
               quorumRoute,
+              quorumOnly,
             ],
           )
         ).rows.map((row) => ({

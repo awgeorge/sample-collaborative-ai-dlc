@@ -157,6 +157,7 @@ it('isolates queued work, activities and recovery by the captured route', async 
   await f.connect();
   await f.request();
   expect(await f.claim(other)).toEqual([]);
+  expect(await other.outbox.claim({ executionId: f.scope.intentId })).toEqual([]);
   const [{ payload }] = await f.claim();
   await expect(other.controllerActivities.readQuorumEdit(payload)).rejects.toMatchObject({
     code: 'CONDITION_FAILED',
