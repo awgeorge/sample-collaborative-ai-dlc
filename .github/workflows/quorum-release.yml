@@ -6,7 +6,7 @@ on:
       stage:
         description: Prepare a candidate or publish an independently approved stage
         type: choice
-        options: [prepare, worker, applications, recover, rollback]
+        options: [prepare, worker, applications, recover, rollback, restore]
         default: prepare
         required: true
       candidate_run_id:
@@ -58,11 +58,12 @@ jobs:
   publish:
     if: >-
       vars.QUORUM_RELEASES_ENABLED == 'true' &&
-      (inputs.stage == 'worker' || inputs.stage == 'applications' || inputs.stage == 'recover' || inputs.stage == 'rollback') &&
+      (inputs.stage == 'worker' || inputs.stage == 'applications' || inputs.stage == 'recover' || inputs.stage == 'rollback' ||
+       (inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED == 'true')) &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    environment: ${{ inputs.stage == 'worker' && 'quorum-worker' || 'quorum-applications' }}
+    environment: ${{ inputs.stage == 'worker' && 'quorum-worker' || inputs.stage == 'restore' && 'quorum-pool-restore' || 'quorum-applications' }}
     runs-on: [self-hosted, linux, x64, quorum-release]
-    timeout-minutes: 35
+    timeout-minutes: 45
     concurrency:
       group: quorum-publication
       cancel-in-progress: false
@@ -79,6 +80,11 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        if: inputs.stage == 'restore'
+        with:
+          terraform_version: '1.15.0'
+          terraform_wrapper: false
       - name: Check the source workflow, commit and run attempt
         id: candidate
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
@@ -103,6 +109,10 @@ jobs:
         env:
           QUORUM_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
           QUORUM_RELEASE_FROM: ${{ vars.QUORUM_RELEASE_FROM }}
+          QUORUM_POOL_RESTORE_ENABLED: ${{ vars.QUORUM_POOL_RESTORE_ENABLED }}
+          QUORUM_DRAINED_SHA256: ${{ vars.QUORUM_DRAINED_SHA256 }}
+          QUORUM_RESTORE_BACKEND: ${{ vars.QUORUM_RESTORE_BACKEND }}
+          QUORUM_RESTORE_TFVARS: ${{ vars.QUORUM_RESTORE_TFVARS }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}

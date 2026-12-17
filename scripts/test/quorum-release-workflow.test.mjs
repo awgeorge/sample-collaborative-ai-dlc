@@ -27,6 +27,7 @@ test('only manual protected publication can request OIDC and the build only prod
     'applications',
     'recover',
     'rollback',
+    'restore',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
     'stage',
@@ -61,6 +62,26 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });
 
+test('pool restoration requires the separate protected environment and a second opt-in', () => {
+  const { publish } = workflow.jobs;
+  assert.match(
+    publish.if,
+    /inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED == 'true'/,
+  );
+  assert.match(publish.environment, /inputs.stage == 'restore' && 'quorum-pool-restore'/);
+  const setup = publish.steps.find((step) => step.uses?.startsWith('hashicorp/setup-terraform@'));
+  assert.equal(setup.if, "inputs.stage == 'restore'");
+  assert.equal(setup.with.terraform_wrapper, false);
+  const { env } = publish.steps.at(-1);
+  for (const name of [
+    'QUORUM_POOL_RESTORE_ENABLED',
+    'QUORUM_DRAINED_SHA256',
+    'QUORUM_RESTORE_BACKEND',
+    'QUORUM_RESTORE_TFVARS',
+  ])
+    assert.equal(env[name], '${{ vars.' + name + ' }}');
+});
+
 test('download is pinned to the successful prepare attempt on the same repository, branch and revision', async () => {
   const data = {
     path: '.github/workflows/quorum-release.yml',
@@ -89,7 +110,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
   assert.deepEqual(await check({}), { name: 'quorum-123-2', revision });
   const older = 'b'.repeat(40);
   await assert.rejects(check({ head_sha: older }, '123', 'applications'), /successful Quorum/);
-  for (const stage of ['recover', 'rollback']) {
+  for (const stage of ['recover', 'rollback', 'restore']) {
     assert.deepEqual(await check({ head_sha: older }, '123', stage), {
       name: 'quorum-123-2',
       revision: older,
@@ -159,7 +180,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
   assert.deepEqual(summaries, [receipt]);
   const older = 'c'.repeat(40);
   const restore = { ...env, QUORUM_CANDIDATE_REVISION: older, QUORUM_RELEASE_FROM: 'd'.repeat(64) };
-  for (const stage of ['recover', 'rollback']) {
+  for (const stage of ['recover', 'rollback', 'restore']) {
     const historical = { ...context, payload: { ...context.payload, inputs: { stage } } };
     await publishFromActions(core, historical, restore, async (options) => {
       assert.equal(options.stage, stage);
@@ -174,6 +195,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
     receipt,
     { stage: 'recover', revision: older },
     { stage: 'rollback', revision: older },
+    { stage: 'restore', revision: older },
   ];
   assert.deepEqual(summaries, expected);
   let attempts = 0;
