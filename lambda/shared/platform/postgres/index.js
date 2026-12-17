@@ -53,6 +53,11 @@ export async function createPostgresPlatform({
   const library = blobs ? createPostgresLibrary(pool, { blobs, clock }) : undefined;
   // Only the trusted workflow host receives these handlers. The worker
   // gateway is composed from the remaining repositories and its allowlists.
+  const { resumeHumanTask, ...execution } = createPostgresExecutionRepository(pool, {
+    binding: pinned,
+    clock,
+    ids,
+  });
   const { recordGateLearning, ...knowledge } = createPostgresKnowledgeRepository(pool, {
     clock,
     ids,
@@ -122,12 +127,12 @@ export async function createPostgresPlatform({
           ]
         : []),
     ]),
-    execution: createPostgresExecutionRepository(pool, { binding: pinned, clock, ids }),
+    execution: Object.freeze(execution),
     membership: createPostgresMembershipRepository(pool, { clock, ids }),
     identities: createIdentityRepository(pool, ids),
     adminUsers: createPostgresAdminUsers(pool, { clock, ids }),
     knowledge: Object.freeze(knowledge),
-    controllerActivities: Object.freeze({ recordGateLearning }),
+    controllerActivities: Object.freeze({ resumeHumanTask, recordGateLearning }),
     catalog: createPostgresCatalogRepository(pool),
     discussions: createPostgresDiscussionRepository(pool, {
       clock,

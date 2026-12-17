@@ -210,6 +210,155 @@ describe('atomic execution ownership', () => {
     );
     await platform.outbox.acknowledge(signals[0]);
   });
+  it('resumes the saved answer once even when delivery is early or repeated', async () => {
+    const { id, ownership } = await run();
+    const { humanTaskId } = await platform.execution.createHumanTask({
+      executionId: id,
+      stageInstanceId: ownership.stageInstanceId,
+      ownership,
+      kind: 'question',
+    });
+    const input = {
+      projectId: `space-${id}`,
+      intentId: id,
+      executionId: id,
+      humanTaskId,
+      ...ownership,
+    };
+    const resume = (overrides = {}) =>
+      platform.controllerActivities.resumeHumanTask({ ...input, ...overrides });
+    expect(platform.execution.resumeHumanTask).toBeUndefined();
+    expect(await resume()).toEqual({ pending: true });
+    const answer = await platform.execution.answerHumanTask({
+      executionId: id,
+      humanTaskId,
+      status: 'answered',
+      answer: { answers: [{ freeText: 'Use the saved design' }] },
+      answeredBy: 'reviewer',
+    });
+    await expect(resume({ answer: 'forged' })).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+    await expect(resume({ orchestratorRunId: undefined })).rejects.toMatchObject({
+      code: 'INVALID_IDENTIFIER',
+    });
+    for (const field of [
+      'projectId',
+      'intentId',
+      'orchestratorRunId',
+      'stageInstanceId',
+      'stageCallbackId',
+      'humanTaskId',
+    ])
+      await expect(resume({ [field]: 'other' })).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: humanTaskId,
+    });
+    const [first, retry] = await Promise.all([resume(), resume()]);
+    expect(first).toEqual({ gate: { ...answer, callbackConsumedAt: expect.any(String) } });
+    expect(retry).toEqual(first);
+    const meta = await platform.execution.getExecution(id);
+    expect(meta).toMatchObject({
+      status: 'RUNNING',
+      pendingHumanTaskId: null,
+      resumeRequired: null,
+    });
+    expect(await platform.execution.getStage(id, ownership.stageInstanceId)).toMatchObject({
+      state: 'WAITING_FOR_HUMAN',
+      pendingHumanTaskId: humanTaskId,
+    });
+    expect(await resume()).toEqual(first);
+    expect(await platform.execution.getExecution(id)).toEqual(meta);
+    const next = await platform.execution.createHumanTask({
+      executionId: id,
+      orchestratorRunId: 'run-1',
+      kind: 'approval',
+    });
+    await expect(resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: next.humanTaskId,
+    });
+  });
+  it.each(['run', 'callback', 'cancellation'])(
+    'retires a committed answer after %s changes',
+    async (change) => {
+      const { id, ownership } = await run();
+      const { humanTaskId } = await platform.execution.createHumanTask({
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        ownership,
+        kind: 'question',
+      });
+      const answer = await platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId,
+        status: 'answered',
+        answer: 'confirmed',
+      });
+      if (change === 'callback')
+        await platform.execution.claimStageAttempt({
+          executionId: id,
+          ownership: { ...ownership, stageCallbackId: 'replacement' },
+        });
+      else
+        await platform.execution.updateExecution({
+          executionId: id,
+          ...(change === 'run' ? { orchestratorRunId: 'replacement' } : { status: 'CANCELLED' }),
+        });
+      const meta = await platform.execution.getExecution(id);
+      await expect(
+        platform.controllerActivities.resumeHumanTask({
+          projectId: `space-${id}`,
+          intentId: id,
+          executionId: id,
+          humanTaskId,
+          ...ownership,
+        }),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      expect(await platform.execution.getExecution(id)).toEqual(meta);
+      expect(await platform.execution.getHumanTask(id, humanTaskId)).toEqual(answer);
+    },
+  );
+  it.each(['question', 'approval'])(
+    'resumes a lane %s without clearing another wait',
+    async (kind) => {
+      const { id, ownership } = await run();
+      const scope = { executionId: id, orchestratorRunId: 'run-1' };
+      const controller = await platform.execution.createHumanTask({ ...scope, kind: 'validation' });
+      const stage = { stageInstanceId: ownership.stageInstanceId, unitSlug: 'lane-a' };
+      const { humanTaskId } = await platform.execution.createHumanTask({
+        executionId: id,
+        ...stage,
+        kind,
+        ...(kind === 'question' ? { ownership } : { orchestratorRunId: 'run-1', laneGate: true }),
+      });
+      await platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId,
+        status: 'rejected',
+        answer: 'revise',
+      });
+      const input = {
+        projectId: `space-${id}`,
+        intentId: id,
+        ...scope,
+        humanTaskId,
+        ...stage,
+        ...(kind === 'question' ? { stageCallbackId: ownership.stageCallbackId } : {}),
+      };
+      const before = await platform.execution.getExecution(id);
+      expect(before.pendingHumanTaskId).toBe(controller.humanTaskId);
+      await expect(
+        platform.controllerActivities.resumeHumanTask({ ...input, unitSlug: 'lane-b' }),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      const result = await platform.controllerActivities.resumeHumanTask(input);
+      expect(result.gate).toMatchObject({ humanTaskId, answer: 'revise', status: 'rejected' });
+      expect(await platform.controllerActivities.resumeHumanTask(input)).toEqual(result);
+      expect(await platform.execution.getExecution(id)).toEqual(before);
+    },
+  );
   it.each(['run', 'callback', 'question'])(
     'cannot redirect an older answer to a replacement %s',
     async (replacement) => {

@@ -832,6 +832,19 @@ Caller preconditions must agree with that task. A worker question must still
 be the pending question for the same stage callback. A stale answer changes
 neither the task nor the workflow outbox.
 
+The host calls `controllerActivities.resumeHumanTask` before waiting and
+again when woken. It supplies the captured project, intent, execution, run
+and task IDs, plus the stage instance, callback, unit and section when
+applicable. A pending task returns `{ pending: true }`. An answered task
+returns the saved gate for the host to evaluate, including rejections. The
+activity accepts no decision or reviewer from a signal.
+
+The first consumption marks the task and clears its linear wait atomically.
+Retries return the same gate without rewriting the execution. Changed owners
+and replaced waits fail the condition. Lane gates preserve the execution's
+other waits. A parked question keeps its stage and conversation intact until
+the worker resumes. Consuming an answer grants no stage approval.
+
 The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
 once-per-workflow validation gate. After recording the stage approval, the
 trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,
@@ -846,8 +859,8 @@ attempt changes invalidate stale calls. A failed write leaves the approval
 intact. The eventual workflow host must handle recording failures separately
 from the approval decision.
 
-Local tests invoke the handler directly. There is no worker or browser route
-for this activity. Hosted dispatch and human gate submission remain disabled.
+Local tests invoke these handlers directly. There is no worker or browser route
+for them. Hosted dispatch and human gate submission remain disabled.
 
 ### Offline index backfill
 

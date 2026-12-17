@@ -1172,7 +1172,11 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
     code: 'operation_unavailable',
   });
   await expect(f.graph.recordLearningRule(rule)).rejects.toMatchObject({ code: 'op_not_allowed' });
-  for (const op of ['graph.recordGateLearning', 'store.recordGateLearning']) {
+  for (const op of [
+    'graph.recordGateLearning',
+    'store.recordGateLearning',
+    'store.resumeHumanTask',
+  ]) {
     const response = await invokeGraph({ op, args: [{}], grant: token });
     expect(response.error).toMatchObject({ code: 'op_not_allowed' });
   }
@@ -1210,6 +1214,9 @@ it('keeps controller writes out of the worker store without blocking stage evide
   const call = (grant, method, input) =>
     invokeGraph({ grant, op: 'store.' + method, args: [input] });
   expect(await call(execution, 'getExecution', executionId)).toMatchObject({ ok: true });
+  expect(await call(token, 'resumeHumanTask', { executionId, ...ownership })).toMatchObject({
+    error: { code: 'op_not_allowed' },
+  });
   const receipt = {
     executionId,
     stageInstanceId: ownership.stageInstanceId,

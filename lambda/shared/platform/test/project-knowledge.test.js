@@ -412,11 +412,13 @@ const approval = async ({ projectId, gate = {}, answer = {}, receipt = {} } = {}
   await pool.query('UPDATE workflow_outbox SET delivered_at=now() WHERE execution_id=$1', [
     executionId,
   ]);
-  await platform.execution.updateExecution({
+  await platform.controllerActivities.resumeHumanTask({
+    ...scope,
     executionId,
-    ifOrchestratorRunId: orchestratorRunId,
-    status: 'RUNNING',
-    pendingHumanTaskId: null,
+    orchestratorRunId,
+    humanTaskId,
+    stageInstanceId,
+    unitSlug: gate.unitSlug,
   });
   if (receipt)
     await platform.execution.putReceipt({
@@ -511,7 +513,7 @@ it.each([
   ],
   ['rejected gate', { answer: { status: 'rejected' } }],
   ['ordinary question', { gate: { kind: 'question' } }],
-  ['lane gate', { gate: { laneGate: true } }],
+  ['lane gate', { gate: { laneGate: true, unitSlug: 'api' } }],
   ['disabled ritual', { gate: { learningsRitual: false } }],
   ['disallowed approval', { gate: { options: ['request-changes'] } }],
   [
