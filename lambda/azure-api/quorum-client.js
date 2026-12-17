@@ -1,3 +1,4 @@
+import { lookup } from './durable-status.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { OrchestrationRuntimeStatus as Status } from 'durable-functions';
@@ -11,21 +12,6 @@ export function quorumInstanceId({ projectId, intentId, editId, runId }) {
     .update(JSON.stringify([projectId, intentId, editId, runId]))
     .digest('hex');
   return 'quorum-' + digest;
-}
-
-async function lookup(client, instanceId) {
-  try {
-    return await client.getStatus(instanceId, { showInput: true });
-  } catch (error) {
-    // durable-functions 3.7 reports a missing instance as an untyped error.
-    if (
-      error.message?.startsWith(
-        'DurableClient error: Durable Functions extension replied with HTTP 404 response.',
-      )
-    )
-      return null;
-    throw error;
-  }
 }
 
 export function createQuorumWorkflow({ client, activities }) {
