@@ -11,6 +11,7 @@ import { azureApiConfiguration, azureQuorumConfiguration } from '../lambda/azure
 import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
+import { drainTarget } from './azure-release-identity.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
@@ -21,6 +22,8 @@ function verifyQuorumPlan(plan) {
   const publisher = plan.output_changes.quorum_worker_publication.after;
   assert.deepEqual(registryTarget(publisher), registryTarget(binding));
   journalTarget(binding);
+  const verifier = drainTarget(binding, plan.output_changes.quorum_drain.after);
+  assert.notEqual(verifier.client_id, publisher.client_id);
   validatePoolSettings(binding.pool_settings);
   const sites = deploymentSites(binding);
   for (const { id, identity } of sites) {
@@ -111,6 +114,8 @@ function verifyQuorumPlan(plan) {
     },
   );
   assert.ok(model.session);
+  assert.equal(model.taskHub.name, verifier.hub_name);
+  assert.equal(model.taskHub.account, verifier.storage_account);
   assert.deepEqual(
     api,
     model,

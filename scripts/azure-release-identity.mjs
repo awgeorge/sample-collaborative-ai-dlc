@@ -36,3 +36,19 @@ export function federatedCredential(binding, env, getAssertion) {
     authorityHost,
   });
 }
+
+export function drainTarget(binding, verifier) {
+  const { prefix } = binding;
+  if (
+    releaseGroup(verifier) !== releaseGroup(binding) ||
+    binding.tenant_id !== verifier.tenant_id ||
+    binding.client_id.toLowerCase() === verifier.client_id.toLowerCase() ||
+    verifier.database_host !== prefix + '-postgres.postgres.database.azure.com' ||
+    verifier.database_name !== 'aidlc' ||
+    verifier.database_user !== prefix + '-quorum-drain' ||
+    verifier.storage_account !== prefix + 'qjobs' ||
+    !/^[A-Za-z][A-Za-z0-9]{2,44}$/.test(verifier.hub_name ?? '')
+  )
+    throw new Error('Unexpected Quorum drain binding');
+  return verifier;
+}

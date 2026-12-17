@@ -76,6 +76,9 @@ run "quorum_is_absent_by_default" {
       length(azurerm_role_assignment.quorum_release_reader) == 0 &&
       length(azurerm_storage_container.quorum_releases) == 0 &&
       length(azurerm_role_assignment.quorum_releases) == 0 &&
+      length(azurerm_role_assignment.quorum_drain_instances) == 0 &&
+      length(azurerm_role_assignment.quorum_drain_sessions) == 0 &&
+      output.quorum_drain == null &&
       output.quorum_worker_publication == null &&
       length(azurerm_container_app_environment.quorum) == 0 &&
       length(azurerm_key_vault_key.quorum) == 0 &&
@@ -203,6 +206,10 @@ run "quorum_applications_require_host" {
 run "quorum_private_host" {
   command = plan
   variables {
+    quorum_drain_verifier = {
+      client_id = "99999999-7777-0000-0000-000000000001"
+      object_id = "99999999-7777-0000-0000-000000000002"
+    }
     quorum_worker_publisher = {
       client_id = "88888888-0000-0000-0000-000000000001"
       object_id = "88888888-0000-0000-0000-000000000002"
@@ -231,6 +238,11 @@ run "quorum_private_host" {
     }
   }
   override_resource {
+    target          = azurerm_resource_group.platform
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform" }
+  }
+  override_resource {
     target          = azurerm_function_app_flex_consumption.applications["api"]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-api" }
@@ -248,7 +260,7 @@ run "quorum_private_host" {
   override_resource {
     target          = azurerm_postgresql_flexible_server.platform
     override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-pg", fqdn = "aidlctest-pg.postgres.database.azure.com" }
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-postgres", fqdn = "aidlctest-postgres.postgres.database.azure.com" }
   }
   override_resource {
     target          = azurerm_storage_container.quorum_releases[0]
@@ -349,6 +361,23 @@ run "quorum_private_host" {
     target          = azurerm_function_app_flex_consumption.quorum["private"]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-quorum", default_hostname = "aidlctest-quorum.region.azurewebsites.net" }
+  }
+  assert {
+    condition = (
+      output.quorum_drain.client_id == var.quorum_drain_verifier.client_id &&
+      output.quorum_drain.database_user == "aidlctest-quorum-drain" &&
+      output.quorum_drain.hub_name == var.quorum_host.hub_name &&
+      azurerm_role_assignment.quorum_drain_instances[0].role_definition_name == "Storage Table Data Reader" &&
+      azurerm_role_assignment.quorum_drain_instances[0].principal_id == var.quorum_drain_verifier.object_id &&
+      azurerm_role_assignment.quorum_drain_instances[0].scope == "${azurerm_storage_account.quorum["jobs"].id}/tableServices/default/tables/QuorumEditV1Instances" &&
+      length(azurerm_role_assignment.quorum_drain_sessions) == 2 &&
+      alltrue([for key, role in azurerm_role_assignment.quorum_drain_sessions :
+        role.role_definition_name == "Azure ContainerApps Session Executor" &&
+        role.principal_id == var.quorum_drain_verifier.object_id &&
+        role.scope == azurerm_role_assignment.quorum_executor[key].scope
+      ])
+    )
+    error_message = "Limit the dedicated drain verifier to the hub instance table and configured sessions."
   }
   assert {
     condition = (
@@ -743,4 +772,38 @@ run "quorum_retain_with_egress" {
     )
     error_message = "Restoring the base worker preserves the alternate pool and shared egress policy."
   }
+}
+
+
+run "quorum_rejects_deployer_as_drain_verifier" {
+  command = plan
+  variables {
+    quorum_drain_verifier = {
+      client_id = "33333333-3333-3333-3333-333333333333"
+      object_id = "55555555-5555-5555-5555-555555555555"
+    }
+    quorum = {
+      worker_digest        = "sha256:${sha256("base-worker")}"
+      max_sessions         = 2
+      additional_workers   = { "sha256:${sha256("worker-fixture")}" = 3 }
+      active_worker_digest = "sha256:${sha256("worker-fixture")}"
+    }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  expect_failures = [var.quorum_drain_verifier]
 }
