@@ -104,6 +104,7 @@ export async function publishQuorumRelease({
   approvedHash,
   env = process.env,
   credential,
+  getAssertion,
   fetcher = fetch,
   registryTransport,
   wait,
@@ -122,7 +123,7 @@ export async function publishQuorumRelease({
     pool = poolTarget(binding, release.worker_digest);
   }
   const request = {
-    credential: credential ?? federatedCredential(binding, env),
+    credential: credential ?? federatedCredential(binding, env, getAssertion),
     fetcher,
     signal: AbortSignal.timeout(15 * 60 * 1000),
   };

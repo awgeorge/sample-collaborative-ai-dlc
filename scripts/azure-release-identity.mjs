@@ -1,4 +1,4 @@
-import { WorkloadIdentityCredential } from '@azure/identity';
+import { ClientAssertionCredential, WorkloadIdentityCredential } from '@azure/identity';
 
 export const management = 'https://management.azure.com';
 export const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -15,19 +15,24 @@ export function releaseGroup(binding) {
   return '/subscriptions/' + subscription_id + '/resourceGroups/' + prefix + '-platform';
 }
 
-export function federatedCredential(binding, env) {
+export function federatedCredential(binding, env, getAssertion) {
   if (
     env.AZURE_SUBSCRIPTION_ID !== binding.subscription_id ||
     env.AZURE_TENANT_ID !== binding.tenant_id ||
     env.AZURE_CLIENT_ID !== binding.client_id ||
-    !env.AZURE_FEDERATED_TOKEN_FILE ||
+    (!env.AZURE_FEDERATED_TOKEN_FILE && !getAssertion) ||
     env.AZURE_KUBERNETES_TOKEN_PROXY
   )
     throw new Error('Expected the deployment workload identity and explicit subscription');
+  const authorityHost = 'https://login.microsoftonline.com';
+  if (getAssertion)
+    return new ClientAssertionCredential(binding.tenant_id, binding.client_id, getAssertion, {
+      authorityHost,
+    });
   return new WorkloadIdentityCredential({
     tenantId: binding.tenant_id,
     clientId: binding.client_id,
     federatedTokenFilePath: env.AZURE_FEDERATED_TOKEN_FILE,
-    authorityHost: 'https://login.microsoftonline.com',
+    authorityHost,
   });
 }
