@@ -185,6 +185,9 @@ it('detects a replaced downstream document but still allows rejection', async ()
   expect((await request(f)).state).toBe('PLANNING');
 });
 
+const work = (f, phase, fields) =>
+  platform.controllerActivities.readQuorumWork({ ...f.input, phase, ...fields });
+
 const candidate = (row, content = '# Updated\n') => ({ artifactId: row.logicalKey, content });
 const apply = (f, rewrites, overrides = {}) =>
   platform.controllerActivities.applyQuorumEdit({ ...f.input, rewrites, ...overrides });
@@ -378,6 +381,7 @@ it('rechecks the deciding member before committing a delayed application', async
   await change('member');
   await f.decide({ actor: f.viewer });
   await change('viewer');
+  await expect(work(f, 'APPLYING')).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
   await expect(apply(f, [candidate(f.source)])).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
   expect((await readDocument(f, f.source)).revision).toBe(1);
   await f.close('APPLYING');
@@ -505,3 +509,104 @@ it.each([
     expect(gate.answer).toBe(valid ? 'approve' : 'request-changes');
   },
 );
+
+it('prepares bounded planning context and only approved rewrite inputs for the captured run', async () => {
+  const base = await humanArtifactScope(platform);
+  const companion = await platform.knowledge.createArtifact(
+    base.scope,
+    artifact('release', 'release-stage', 'Private downstream text'),
+  );
+  await platform.knowledge.linkArtifacts(base.scope, {
+    sourceId: companion.logicalKey,
+    targetId: base.source.logicalKey,
+    relation: 'CONSUMES',
+    provenance: { test: true },
+  });
+  await platform.knowledge.createArtifact(
+    base.scope,
+    artifact('other', 'other-stage', 'Out of scope'),
+  );
+  await platform.knowledge.createArtifact(
+    base.scope,
+    artifact('consumer', 'consumer-stage', 'a'.repeat(6500) + 'tail'),
+  );
+  const f = await pending(base);
+  expect(platform.execution.readQuorumWork).toBeUndefined();
+  expect(platform.knowledge.readQuorumWork).toBeUndefined();
+  await expect(work(f, 'PLANNING', { runId: randomUUID() })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await expect(work(f, 'PLANNING', { artifactId: companion.id })).rejects.toMatchObject({
+    code: 'UNSUPPORTED_FIELD',
+  });
+  expect(await work(f, 'APPLYING')).toBeNull();
+  const plan = await work(f, 'PLANNING');
+  expect(plan.artifact).toEqual({
+    id: f.source.logicalKey,
+    artifact_type: 'plan',
+    title: 'source',
+    content: '# Original\n',
+  });
+  expect(plan.downstream).toHaveLength(2);
+  expect(JSON.stringify(plan)).not.toContain('Out of scope');
+  expect(JSON.stringify(plan)).not.toContain('tail');
+  expect(JSON.stringify(plan)).not.toContain(f.input.runId);
+  await f.review();
+  expect(await work(f, 'PLANNING')).toBeNull();
+  await f.decide({ approvedArtifactIds: [f.consumer.logicalKey] });
+  const application = await work(f, 'APPLYING');
+  expect(application.updates).toHaveLength(1);
+  expect(application.updates[0].artifact.content).toMatch(/tail$/);
+  expect(JSON.stringify(application)).not.toContain('Private downstream text');
+  expect(application.updates[0].item).toMatchObject({
+    artifactId: f.consumer.logicalKey,
+    action: 'update',
+  });
+  await apply(f, [candidate(f.source), candidate(f.consumer)]);
+  expect(await work(f, 'APPLYING')).toBeNull();
+});
+
+it('refuses to prepare work on a changed document or on behalf of a revoked requester', async () => {
+  const f = await pending();
+  await platform.knowledge.createArtifact(
+    f.scope,
+    artifact('consumer', 'consumer-stage', 'Replaced'),
+  );
+  await expect(work(f, 'PLANNING')).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await f.close('PLANNING');
+  const spaceId = f.scope.projectId;
+  const change = async (role) =>
+    platform.membership.change({
+      spaceId,
+      userId: f.viewer.userId,
+      actorId: f.actor.userId,
+      action: 'role-changed',
+      role,
+      before: await platform.membership.get(spaceId, f.viewer.userId),
+    });
+  await change('member');
+  await request(f, f.viewer);
+  const [signal] = await signals(f);
+  await change('viewer');
+  await expect(work({ input: signal.payload }, 'PLANNING')).rejects.toMatchObject({
+    code: 'SPACE_FORBIDDEN',
+  });
+});
+
+it('never supplies a truncated document for a whole-document rewrite', async () => {
+  const base = await humanArtifactScope(platform);
+  for (const id of ['source', 'consumer'])
+    await platform.knowledge.createArtifact(
+      base.scope,
+      artifact(id, id + '-stage', 'x'.repeat(48 * 1024) + 'tail'),
+    );
+  const f = await pending(base);
+  const planning = await work(f, 'PLANNING');
+  expect(planning.artifact.content).toHaveLength(24 * 1024);
+  expect(planning.downstream[0].content).toHaveLength(6 * 1024);
+  await f.review();
+  await f.decide();
+  const applying = await work(f, 'APPLYING');
+  expect(applying.artifact.content).toBeNull();
+  expect(applying.updates[0].artifact.content).toBeNull();
+});

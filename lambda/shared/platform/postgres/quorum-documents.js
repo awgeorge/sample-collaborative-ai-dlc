@@ -1,8 +1,57 @@
-import { checkRewriteStructure, REWRITE_DOC_LIMIT } from '../../quorum-edit.js';
+import { PLAN_CONTEXT_DOC_LIMIT, PLAN_TARGET_DOC_LIMIT } from '../../quorum-edit-prompts.js';
+import { bounded, checkRewriteStructure, REWRITE_DOC_LIMIT } from '../../quorum-edit.js';
 import { buildSteeringRow } from '../../v2-process-keys.js';
 import { PlatformError, conditionalFailure, requireFields } from '../contracts.js';
 
 const actor = { userId: 'quorum', displayName: 'Quorum' };
+
+// Only trusted activities read this projection. A plan gets short excerpts.
+// An application gets whole documents or null for an oversized document,
+// never a truncated body that could replace its original.
+export async function readQuorumDocuments(db, scope, edit, { closure, targets }) {
+  const planning = edit.state === 'PLANNING';
+  const approved = new Set(edit.approvedArtifactIds);
+  const items = planning
+    ? closure
+    : edit.plan.items.filter((item) => item.action === 'update' && approved.has(item.artifactId));
+  const ids = [edit.artifactId, ...items.map((item) => (planning ? item.id : item.artifactId))];
+  const { rows } = await db.query(
+    `SELECT artifact_id, left(data->>'content', $4) AS body FROM artifact_heads
+     WHERE project_id=$1 AND intent_id=$2 AND artifact_id=ANY($3::text[])`,
+    [
+      scope.projectId,
+      scope.intentId,
+      ids.map((id) => targets.get(id).artifact_id),
+      planning ? PLAN_TARGET_DOC_LIMIT : REWRITE_DOC_LIMIT + 1,
+    ],
+  );
+  const contents = new Map(rows.map((row) => [row.artifact_id, row.body]));
+  const document = (id, limit) => {
+    const head = targets.get(id);
+    const body = contents.get(head.artifact_id);
+    if (typeof body !== 'string') throw conditionalFailure('Quorum document missing');
+    return {
+      id,
+      artifact_type: head.data.artifactType,
+      title: head.data.title,
+      content: planning ? bounded(body, limit) : body.length > REWRITE_DOC_LIMIT ? null : body,
+    };
+  };
+  const artifact = document(edit.artifactId, PLAN_TARGET_DOC_LIMIT);
+  if (planning)
+    return {
+      artifact,
+      requestedByName: edit.requestedByName,
+      downstream: items.map((item) => ({
+        ...item,
+        content: document(item.id, PLAN_CONTEXT_DOC_LIMIT).content,
+      })),
+    };
+  return {
+    artifact,
+    updates: items.map((item) => ({ item, artifact: document(item.artifactId) })),
+  };
+}
 
 // The controller supplies candidate content only. Which documents may be
 // changed, verified or left stale comes entirely from the persisted decision.
