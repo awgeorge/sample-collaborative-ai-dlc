@@ -210,6 +210,44 @@ describe('atomic execution ownership', () => {
     );
     await platform.outbox.acknowledge(signals[0]);
   });
+  it.each(['run', 'callback', 'question'])(
+    'cannot redirect an older answer to a replacement %s',
+    async (replacement) => {
+      const { id, ownership } = await run();
+      const question = {
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        ownership,
+        kind: 'question',
+      };
+      const { humanTaskId } = await platform.execution.createHumanTask(question);
+      const answer = { executionId: id, humanTaskId, status: 'answered', answer: 'late' };
+      const conditions = { ifOrchestratorRunId: 'run-1', ifStageCallbackId: 'callback-1' };
+      if (replacement === 'run') {
+        conditions.ifOrchestratorRunId = 'run-2';
+        await platform.execution.updateExecution({
+          executionId: id,
+          status: 'RUNNING',
+          orchestratorRunId: 'run-2',
+        });
+      } else if (replacement === 'callback') {
+        conditions.ifStageCallbackId = 'callback-2';
+        await platform.execution.claimStageAttempt({
+          executionId: id,
+          ownership: { ...ownership, stageCallbackId: 'callback-2' },
+        });
+      } else {
+        await platform.execution.createHumanTask(question);
+      }
+      for (const expected of [conditions, {}, { ifOrchestratorRunId: '', ifStageCallbackId: '' }])
+        expect(await platform.execution.answerHumanTask({ ...answer, ...expected })).toBeNull();
+      expect((await platform.execution.getHumanTask(id, humanTaskId)).status).toBe('pending');
+      const signals = await pool.query('SELECT id FROM workflow_outbox WHERE execution_id=$1', [
+        id,
+      ]);
+      expect(signals.rows).toHaveLength(0);
+    },
+  );
   it('keeps parallel gate ownership independent and rejects stale answers after cancel', async () => {
     const { id, ownership } = await run();
     const gate = await platform.execution.createHumanTask({

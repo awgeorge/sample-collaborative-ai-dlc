@@ -3,6 +3,7 @@ import {
   buildExecutionMeta,
   buildStageRow,
   buildHumanTaskRow,
+  isHumanTaskAnswerStatus,
   buildEventRow,
   buildOutputRow,
   buildMetricRow,
@@ -432,21 +433,28 @@ export function createPostgresExecutionRepository(
         'ifStageAttempt',
         'stageInstanceId',
       ]);
-      if (!['answered', 'approved', 'rejected'].includes(input.status))
+      if (!isHumanTaskAnswerStatus(input.status))
         throw new PlatformError('INVALID_ANSWER_STATUS', 'Unsupported human-task answer status');
       return transaction(pool, async (db) => {
         const meta = await lock(db, input.executionId);
         const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
         if (!gate || gate.status !== 'pending') return null;
-        const runId = input.ifOrchestratorRunId ?? gate.orchestratorRunId;
-        if (runId && (meta.orchestratorRunId !== runId || !active(meta))) return null;
-        if (input.stageInstanceId && input.stageInstanceId !== gate.stageInstanceId) return null;
-        const callback = input.ifStageCallbackId ?? gate.stageCallbackId;
+        // Preconditions can narrow the saved owner, never redirect its signal.
+        const { orchestratorRunId: runId, stageCallbackId: callback } = gate;
+        if (
+          (input.ifOrchestratorRunId != null && input.ifOrchestratorRunId !== runId) ||
+          (input.ifStageCallbackId != null && input.ifStageCallbackId !== callback) ||
+          (input.stageInstanceId != null && input.stageInstanceId !== gate.stageInstanceId) ||
+          (runId && (meta.orchestratorRunId !== runId || !active(meta)))
+        )
+          return null;
         if (callback || input.ifStageAttempt !== undefined) {
           const stage = await read(input.executionId, `STAGE#${gate.stageInstanceId}`, db);
           if (
             !stage ||
-            (callback && stage.stageCallbackId !== callback) ||
+            (callback &&
+              (stage.stageCallbackId !== callback ||
+                stage.pendingHumanTaskId !== gate.humanTaskId)) ||
             (input.ifStageAttempt !== undefined && (stage.attempt ?? 0) !== input.ifStageAttempt)
           )
             return null;

@@ -827,6 +827,11 @@ or mark the execution complete. The AWS store retains its existing grant
 contract. No running Azure workers need a transition because hosted dispatch
 remains disabled.
 
+On PostgreSQL, the saved human task determines which run receives an answer.
+Caller preconditions must agree with that task. A worker question must still
+be the pending question for the same stage callback. A stale answer changes
+neither the task nor the workflow outbox.
+
 The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
 once-per-workflow validation gate. After recording the stage approval, the
 trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,
