@@ -7,6 +7,13 @@ import {
 } from '../../v2-process-keys.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
+import { stageOwnerHash } from './stage-lifecycle.js';
+import {
+  offeredValidationChoice,
+  prepareValidation,
+  readValidationEvidence,
+  validationRequestHash,
+} from './validation-evidence.js';
 import {
   PlatformError,
   conditionalFailure,
@@ -25,6 +32,8 @@ const definition = (gate) =>
 const matchesAttempt = (stage, gate) =>
   stage != null &&
   (stage.attempt ?? 0) === gate.stageAttempt &&
+  (!gate.validationOwnerHash ||
+    (stage.state === 'SUCCEEDED' && stageOwnerHash(stage) === gate.validationOwnerHash)) &&
   (!stage.orchestratorRunId || stage.orchestratorRunId === gate.orchestratorRunId) &&
   (stage.unitSlug ?? null) === gate.unitSlug &&
   humanTaskMatchesOwner({
@@ -64,6 +73,7 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
         ...scopeFields,
         'attempt',
         'kind',
+        'validation',
         'prompt',
         'options',
         'questions',
@@ -82,6 +92,11 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
       if (
         !HUMAN_TASK_KINDS.includes(input.kind) ||
+        (input.validation !== undefined &&
+          (input.kind !== 'validation' ||
+            input.unitSlug != null ||
+            input.laneGate ||
+            input.options != null)) ||
         (input.laneGate != null && typeof input.laneGate !== 'boolean') ||
         (input.kind === 'validation' && !stageInstanceId) ||
         (stageInstanceId == null ? attempt != null : !Number.isSafeInteger(attempt) || attempt < 0)
@@ -92,12 +107,17 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
       return transaction(pool, async (db) => {
         const meta = await lockController(db, input);
         const item = { ...buildHumanTaskRow({ ...input, now: clock() }), orchestratorRunId };
+        let stage;
         if (stageInstanceId) {
           item.stageAttempt = attempt;
-          const stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
+          stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
           if (!matchesAttempt(stage, item)) throw conditionalFailure('Gate stage attempt changed');
         }
         const saved = await read(executionId, item.sk, db);
+        if (input.validation !== undefined) {
+          item.validationRequestHash = validationRequestHash(definition(item), input.validation);
+          if (!saved) Object.assign(item, await prepareValidation(db, input, stage));
+        }
         if (!saved) await insertGate(db, meta, item, !item.laneGate);
         else if (
           saved.orchestratorRunId !== orchestratorRunId ||
@@ -107,7 +127,9 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
           (!saved.laneGate &&
             !saved.callbackConsumedAt &&
             meta.pendingHumanTaskId !== humanTaskId) ||
-          definition(saved) !== definition(item)
+          saved.validationRequestHash !== item.validationRequestHash ||
+          (saved.validationOwnerHash && !matchesAttempt(stage, saved)) ||
+          (!saved.validationRequestHash && definition(saved) !== definition(item))
         )
           throw conditionalFailure('Gate identity already belongs to a different request');
         return { humanTaskId };
@@ -188,6 +210,24 @@ export function createHumanTaskRepository({ pool, clock, ids, read, put, lock, a
             (input.ifStageAttempt !== undefined && (stage.attempt ?? 0) !== input.ifStageAttempt)
           )
             return null;
+          if (gate.validationEvidenceHash) {
+            const choice = offeredValidationChoice(gate, input);
+            if (!choice) return null;
+            if (choice === 'approve' || choice === 'override-and-approve') {
+              const evidence = await readValidationEvidence(
+                db,
+                {
+                  projectId: meta.projectId,
+                  intentId: meta.intentId,
+                  executionId: input.executionId,
+                  stageInstanceId: gate.stageInstanceId,
+                  attempt: gate.stageAttempt,
+                },
+                stage,
+              );
+              if (gate.validationEvidenceHash !== evidence.hash) return null;
+            }
+          }
         }
         const updated = {
           ...gate,

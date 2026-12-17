@@ -852,6 +852,20 @@ lane gate leaves the execution running for its siblings. Concurrent calls
 and retries with the same definition return the same ID, including after
 an answer. A changed definition or attempt cannot reuse that ID.
 
+For a sequential release validation the trusted host passes `validation`
+with the dispatched `stageCallbackId`, pinned `policy`, `outputArtifacts`
+and `sensors`. It can also supply the validation round, reviewer verdict,
+ensemble evidence and changed inputs captured by the runner. The controller
+derives the options from the shared preconditions, the stage findings and
+the stored evidence. It refuses a caller-supplied option list for these gates.
+
+An absent check, a different dispatch or a held write sensor prevents this
+gate from opening. An ordinary blocking gate verdict requires a reasoned
+override or revision. A release-integrity failure cannot be overridden.
+The controller checks the evidence again before accepting an approval.
+If evidence changed, the reviewer can still request changes. Earlier gates
+without the validation inputs retain their existing answer and resume behavior.
+
 On PostgreSQL, the saved human task determines which run receives an answer.
 Caller preconditions must agree with that task. A worker question must still
 be the pending question for the same stage callback. A stale answer changes
