@@ -77,6 +77,17 @@ async function batchEvidence(db, meta, sectionIndex, batchIndex, skeleton) {
   };
 }
 
+export function sectionSkeletonEnabled(sectionIndex, sectionStages) {
+  if (
+    !index(sectionIndex) ||
+    !Array.isArray(sectionStages) ||
+    !sectionStages.length ||
+    sectionStages.some((stage) => stage?.parallelSection !== sectionIndex)
+  )
+    throw conditionalFailure('Expected pinned stages from this parallel section');
+  return !skeletonCeremonyDisabled(sectionStages);
+}
+
 export async function prepareBatch(db, meta, input) {
   // The walking skeleton is a solo review that parks the whole execution.
   // Pending siblings in its topological wave are deliberately outside this gate.
@@ -87,11 +98,7 @@ export async function prepareBatch(db, meta, input) {
   if (
     input.kind !== 'approval' ||
     (solo
-      ? !input.unitSlug ||
-        !Array.isArray(sectionStages) ||
-        !sectionStages.length ||
-        sectionStages.some((stage) => stage?.parallelSection !== input.sectionIndex) ||
-        skeletonCeremonyDisabled(sectionStages)
+      ? !input.unitSlug || !sectionSkeletonEnabled(input.sectionIndex, sectionStages)
       : input.unitSlug != null || !index(batchIndex)) ||
     input.laneGate ||
     input.stageInstanceId != null ||

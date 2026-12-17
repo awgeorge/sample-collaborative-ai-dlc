@@ -13,6 +13,7 @@ import { forbidden, lockReviewer, requireStageDecision } from './stage-decisions
 import { checkEditWindow } from './quorum-state.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
+import { offeredMode, prepareLadder, recordSectionMode, reviewedPlan } from './section-mode.js';
 import { recordStageApproval } from './stage-approval-activity.js';
 import {
   prepareValidation,
@@ -97,6 +98,7 @@ export function createHumanTaskRepository({
         'validation',
         'batch',
         'skeleton',
+        'ladder',
         'prompt',
         'options',
         'questions',
@@ -115,8 +117,9 @@ export function createHumanTaskRepository({
       const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
       if (
         !HUMAN_TASK_KINDS.includes(input.kind) ||
-        [input.batch, input.skeleton, input.validation].filter((value) => value !== undefined)
-          .length > 1 ||
+        [input.batch, input.skeleton, input.ladder, input.validation].filter(
+          (value) => value !== undefined,
+        ).length > 1 ||
         (input.validation !== undefined &&
           (input.kind !== 'validation' ||
             Boolean(input.laneGate) !== (input.unitSlug != null) ||
@@ -156,6 +159,10 @@ export function createHumanTaskRepository({
             input.skeleton === undefined ? input.batch : { skeleton: input.skeleton },
           );
           if (!saved) Object.assign(item, await prepareBatch(db, meta, input));
+        }
+        if (input.ladder !== undefined) {
+          item.batchRequestHash = validationRequestHash(definition(item), { ladder: input.ladder });
+          if (!saved) Object.assign(item, await prepareLadder(db, meta, input, read));
         }
         if (!saved) await insertGate(db, meta, item, !item.laneGate);
         else if (
@@ -233,16 +240,19 @@ export function createHumanTaskRepository({
         const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
         if (!gate || gate.status !== 'pending') return null;
         await checkEditWindow(db, meta);
+        const sectionReview = gate.batchEvidenceHash || gate.ladderPlanHash;
         if (reviewer) {
           if (meta.projectId !== review.projectId || meta.intentId !== input.executionId)
             throw forbidden();
-          if (!gate.validationEvidenceHash && !gate.batchEvidenceHash)
+          if (!gate.validationEvidenceHash && !sectionReview)
             throw new PlatformError(
               'UNSUPPORTED_GATE',
               'This gate requires another answer handler',
               501,
             );
-          const choice = offeredValidationChoice(gate, input);
+          const choice = gate.ladderPlanHash
+            ? offeredMode(gate, input)
+            : offeredValidationChoice(gate, input);
           if (!choice)
             throw new PlatformError(
               'INVALID_GATE_ANSWER',
@@ -256,7 +266,7 @@ export function createHumanTaskRepository({
               { library, roles },
               { ...reviewer, meta },
               [gate.stageInstanceId],
-              gate.batchEvidenceHash ? gate : null,
+              sectionReview ? gate : null,
             );
         }
         // Preconditions can narrow the saved owner, never redirect its signal.
@@ -265,7 +275,7 @@ export function createHumanTaskRepository({
           (input.ifOrchestratorRunId != null && input.ifOrchestratorRunId !== runId) ||
           (input.ifStageCallbackId != null && input.ifStageCallbackId !== callback) ||
           (input.stageInstanceId != null && input.stageInstanceId !== gate.stageInstanceId) ||
-          ((gate.batchEvidenceHash || gate.stageAttempt != null) &&
+          ((sectionReview || gate.stageAttempt != null) &&
             !gate.laneGate &&
             meta.pendingHumanTaskId !== gate.humanTaskId) ||
           (runId && (meta.orchestratorRunId !== runId || !active(meta)))
@@ -300,6 +310,11 @@ export function createHumanTaskRepository({
           }
         }
         if (gate.batchEvidenceHash && !(await batchDecision(db, meta, gate, input))) return null;
+        if (
+          gate.ladderPlanHash &&
+          (!offeredMode(gate, input) || !(await reviewedPlan(db, meta, gate, read)))
+        )
+          return null;
         const updated = {
           ...gate,
           status: input.status,
@@ -398,7 +413,7 @@ export function createHumanTaskRepository({
           gate?.orchestratorRunId !== orchestratorRunId ||
           gate.humanTaskId !== humanTaskId ||
           (gate.laneGate && !gate.unitSlug) ||
-          (gate.batchEvidenceHash && !sameLane(gate, input)) ||
+          ((gate.batchEvidenceHash || gate.ladderPlanHash) && !sameLane(gate, input)) ||
           (gate.validationOwnerHash && gate.laneGate && !sameLane(gate, input)) ||
           (gate.stageCallbackId ?? null) !== (input.stageCallbackId ?? null) ||
           !humanTaskMatchesOwner({ ...input, task: gate })
@@ -429,6 +444,13 @@ export function createHumanTaskRepository({
           if (!decision) throw conditionalFailure('Reviewed batch evidence changed');
           await put(db, batchEvent(gate, decision, ids(), clock()), true);
         }
+        if (gate.ladderPlanHash)
+          meta.constructionAutonomyMode = await recordSectionMode(db, meta, gate, {
+            read,
+            put,
+            clock,
+            ids,
+          });
         if (!lane)
           await saveMeta(db, {
             ...meta,

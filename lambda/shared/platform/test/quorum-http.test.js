@@ -324,3 +324,133 @@ it('does not open an edit in the gap between a saved gate answer and its delayed
   expect(await platform.execution.listQuorumEdits(executionId)).toEqual([]);
   expect((await platform.controllerActivities.resumeHumanTask(task)).gate.answer).toBe('approve');
 });
+
+async function parallelReview({ off = false } = {}) {
+  const f = await client(async () => ({ accepted: true }));
+  const executionId = f.scope.intentId;
+  const scope = { ...f.scope, executionId, orchestratorRunId: 'section-run', sectionIndex: 0 };
+  await platform.execution.updateExecution({
+    executionId,
+    status: 'RUNNING',
+    orchestratorRunId: scope.orchestratorRunId,
+  });
+  const units = [{ slug: 'api' }, { slug: 'web' }];
+  const batches = [['api', 'web']];
+  const plan = { executionId, units, batches, walkingSkeleton: 'web' };
+  const unitPlan = await platform.execution.putUnitPlan(plan);
+  await platform.execution.syncUnitRows({ executionId, units, batches, sectionIndexes: [0] });
+  const sectionStages = [{ parallelSection: 0, policy: { skeleton: off ? 'off' : 'on' } }];
+  const captured = { unitPlan, sectionStages };
+  const solo = { ...scope, humanTaskId: 'first', unitSlug: 'web' };
+  const ladder = { ...scope, humanTaskId: 'mode' };
+  const openSolo = async () => {
+    await platform.execution.updateUnitState({
+      executionId,
+      sectionIndex: 0,
+      slug: 'web',
+      state: 'MERGED',
+    });
+    await platform.controllerActivities.openEngineGate({
+      ...solo,
+      kind: 'approval',
+      skeleton: captured,
+    });
+  };
+  const openLadder = (fields = {}) =>
+    platform.controllerActivities.openEngineGate({
+      ...ladder,
+      kind: 'approval',
+      ladder: { ...captured, ...(!off ? { skeletonTaskId: 'first' } : {}), ...fields },
+    });
+  const answer = (task, choice, token, status = 'answered') =>
+    f.post('gates/' + task.humanTaskId + '/answer', { answer: choice, status }, token);
+  const resume = (task) => platform.controllerActivities.resumeHumanTask(task);
+  return { ...f, executionId, plan, unitPlan, solo, ladder, openSolo, openLadder, answer, resume };
+}
+
+it('requires a consumed walking skeleton approval before choosing how to run remaining lanes', async () => {
+  const f = await parallelReview();
+  await expect(f.openLadder()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await f.openSolo();
+  expect((await f.answer(f.solo, 'approve', 'viewer')).status).toBe(403);
+  expect((await f.answer(f.solo, 'approve')).status).toBe(200);
+  await f.resume(f.solo);
+  await expect(f.openLadder({ skeletonTaskId: null })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await f.openLadder();
+  expect((await f.answer(f.ladder, 'autonomous', 'viewer')).status).toBe(403);
+  expect((await f.answer(f.ladder, 'autonomous', 'editor', 'rejected')).status).toBe(400);
+  expect((await f.answer(f.ladder, 'approve')).status).toBe(400);
+  expect((await f.answer(f.ladder, { mode: 'autonomous' })).status).toBe(200);
+  expect((await platform.execution.getUnitPlan(f.executionId)).autonomyMode).toBeNull();
+  await Promise.all([f.resume(f.ladder), f.resume(f.ladder)]);
+  expect(await platform.execution.getUnitPlan(f.executionId)).toMatchObject({
+    ...f.plan,
+    autonomyMode: 'autonomous',
+  });
+  expect(await platform.execution.getExecution(f.executionId)).toMatchObject({
+    status: 'RUNNING',
+    constructionAutonomyMode: 'autonomous',
+    pendingHumanTaskId: null,
+  });
+  const events = await platform.execution.listEvents(f.executionId);
+  expect(events.filter((event) => event.eventType === 'v2.units.autonomy_set')).toMatchObject([
+    {
+      sectionIndex: 0,
+      detail: { choice: 'autonomous', decidedBy: f.actor.userId, skeletonTaskId: 'first' },
+    },
+  ]);
+  expect(await f.openLadder()).toEqual({ humanTaskId: 'mode' });
+});
+
+it('a revision request cannot authorize the remaining lanes', async () => {
+  const f = await parallelReview();
+  await f.openSolo();
+  expect((await f.answer(f.solo, 'request-changes')).status).toBe(200);
+  await f.resume(f.solo);
+  await expect(f.openLadder()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+});
+
+it('honors a pinned skeleton-off policy and records gated mode without a solo gate', async () => {
+  const f = await parallelReview({ off: true });
+  await f.openLadder();
+  expect((await f.answer(f.ladder, 'gated')).status).toBe(200);
+  await f.resume(f.ladder);
+  expect((await platform.execution.getUnitPlan(f.executionId)).autonomyMode).toBe('gated');
+  expect(
+    (await platform.execution.listUnits(f.executionId)).every((row) => row.state === 'PENDING'),
+  ).toBe(true);
+});
+
+it.each([true, false])(
+  'protects a replacement plan when the mode answer has committed: %s',
+  async (answered) => {
+    const f = await parallelReview({ off: true });
+    await f.openLadder();
+    if (answered) expect((await f.answer(f.ladder, 'autonomous')).status).toBe(200);
+    const current = await platform.execution.putUnitPlan({ ...f.plan, walkingSkeleton: 'api' });
+    if (answered)
+      await expect(f.resume(f.ladder)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    else expect((await f.answer(f.ladder, 'autonomous')).status).toBe(409);
+    expect(await platform.execution.getUnitPlan(f.executionId)).toEqual(current);
+    expect((await platform.execution.getExecution(f.executionId)).status).toBe('WAITING');
+    expect(await platform.execution.listEvents(f.executionId)).toEqual([]);
+  },
+);
+
+it('refuses a mode change when the solo integration is no longer valid', async () => {
+  const f = await parallelReview();
+  await f.openSolo();
+  await f.answer(f.solo, 'approve');
+  await f.resume(f.solo);
+  await f.openLadder();
+  await platform.execution.updateUnitState({
+    executionId: f.executionId,
+    sectionIndex: 0,
+    slug: 'web',
+    state: 'FAILED',
+  });
+  expect((await f.answer(f.ladder, 'autonomous')).status).toBe(409);
+  expect(await platform.execution.getUnitPlan(f.executionId)).toEqual(f.unitPlan);
+});
