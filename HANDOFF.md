@@ -89,6 +89,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   The controller handles callbacks, questions, revisions and approvals.
   Local tests exercise signed single-use workers, cancellation, grant
   retirement and workspace recovery from immutable Blob checkpoints.
+- Opt-in governed Copilot stages with a separate private Functions broker,
+  single-use redemption, scoped question/output/artifact tools and recovery
+  into a fresh CLI home. Hosted execution stays disabled.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -145,10 +148,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Hosted intent startup, isolated pool and worker image bootstrap, scoped
-  credential redemption and end-to-end agent execution. The current portable
-  conversation format handles Codex. Governed Copilot stages still need a
-  production driver and validated conversation store.
+- Hosted intent startup, dedicated pool and worker image bootstrap, private
+  engine and tool endpoint hosting, Codex gateway token integration and
+  end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, new-intent pin capture, parallel
@@ -191,6 +193,11 @@ Keep the same route and run across retries. The
 covers the job lease, signed pool protocol and recovery after worker loss.
 Keep the original profile available until every running and parked intent
 has finished and session cleanup has succeeded.
+
+The [governed Copilot guide](docs/development/azure-platform.md#governed-copilot-intent-stages)
+covers the starter's pinned account, the separate redemption ZIP and the
+private tool handler. Keep the broker off public routes and out of the
+Quorum release. Do not reset a sent job or retry an ambiguous redemption.
 
 The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
 describes the gate lifecycle and recovery checks. For sequential human validation,
@@ -282,6 +289,16 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Governed Copilot integration through `9f77ef53` passed 352 focused platform
+tests, 229 agent tests, 84 gateway tests, eight Azure packaging tests and
+one native CLI contract test on 2026-12-17. Local fixtures used disposable
+PostgreSQL and Azurite. Docker was unavailable, so the two AWS ownership
+tests used a loopback Moto DynamoDB emulator. One exercise ran a substitute
+CLI through the actual stage runner, stdio proxy and private HTTPS tools.
+Another ran the pinned native CLI against fixed loopback provider replies,
+called a synthetic tool and resumed from a fresh home. No real credentials,
+cloud resources or live model calls were used.
 
 Sequential Durable Functions orchestration through `85aa31b6` passed 275
 focused platform tests and eight Functions packaging and deployment tests

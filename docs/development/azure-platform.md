@@ -34,7 +34,7 @@ The existing AWS durable host and its step names/order remain in place.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | Composition and binding | Lazy provider loading, capability checks, immutable creation-time bindings, legacy AWS interpretation                                                                                       | Capabilities describe implemented contracts, not full feature parity                                                  |
 | Execution persistence   | PostgreSQL execution/stage rows, ownership fences, human answers with outbox signals, outputs, metrics, receipts, conversation-state resume and unit scheduling records                     | Not every existing process-store operation has been ported                                                            |
-| Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool and credential integration. Hosted execution remains disabled                          |
+| Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool and private hosts. Hosted execution remains disabled                                   |
 | Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces, worker bootstrap and deployment routing remain to be integrated |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
@@ -44,7 +44,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration, hosted publication and new-intent auto-pinning remain unimplemented                    |
 | Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion uploads/downloads, message claims and abandoned-file cleanup                                            | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
-| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | General agent execution, live OAuth and entitlement validation remain unfinished                                      |
+| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed sequential Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
 | Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only. Hosted dispatch remains disabled                                              |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
@@ -330,8 +330,8 @@ references, not in PostgreSQL or browser responses. A connection revision
 captured by a run cannot silently change accounts. Revoked, missing, expired
 or mismatched bindings require reconnecting that user's account.
 
-The hosted Quorum configuration sets `AZURE_COPILOT_TOKEN_VAULT_URL`
-on both consent and model services. The broker writes user tokens there
+The hosted Quorum and governed intent profiles set `AZURE_COPILOT_TOKEN_VAULT_URL`
+on consent and the respective private redemption services. The broker writes user tokens there
 and keeps the OAuth application secret and PKCE verifiers in its original
 `AZURE_KEY_VAULT_URL`. The model identity can read only the user-token
 vault. A failed read never falls back to the consent vault. Existing
@@ -354,9 +354,9 @@ This is credential isolation, **not proof of a hosted sandbox**.
 Rotating OAuth refresh is not implemented. Expiry or an ambiguous exchange
 requires fresh consent. Removing an application binding prevents future
 redemption; it is not a claim that the upstream GitHub authorization was
-deleted or that an already issued token was instantly revoked. Hosted
-cancellation, callback authorization and token lifetime behavior still
-require integration and acceptance.
+deleted or that an already issued token was instantly revoked. The [private intent broker](#governed-copilot-intent-stages) checks callback
+authority and lease expiry locally. Hosted cancellation and token lifetime
+behavior still require acceptance testing.
 
 The separate `lambda/azure-broker` entrypoint serves self-scoped status,
 authorize, callback and disconnect operations under `/api/agent-auth/copilot`.
@@ -1022,7 +1022,8 @@ There is no conversion from an existing callback to a managed job.
 For a dedicated intent host, pass `intentWorker` to `registerPlatformApi`.
 Supply a dedicated HTTPS `poolOrigin`, an explicit controller `credential`,
 a versioned Key Vault P-256 `keyId`, the fixed HTTPS `engineEndpoint`,
-`modelEndpoint` and `mcpEndpoint`, and an immutable `runtimeVersion`.
+`mcpEndpoint`, one of `modelEndpoint` (Codex) or `copilotEndpoint` (Copilot),
+and an immutable `runtimeVersion`.
 The controller pins these routes, key version, runtime, task hub and
 platform binding at first acceptance. A different profile cannot claim its
 work. Keep the original profile through parked gates and cleanup. Never
@@ -1041,7 +1042,8 @@ advancement. The timer must remain active until cleanup finishes.
 
 **Worker contract.** `createIntentWorker` in `lambda/agentcore/intent-worker.js`
 accepts the matching endpoints and runtime version, a pinned P-256 public
-`verificationKey` and a trusted `prepareRuntime` callback. The callback
+`verificationKey` and provider-specific configuration. For Codex, supply
+a trusted `prepareRuntime` callback. The callback
 receives the scoped stage grant, payload, private paths and abort signal.
 It must redeem a fresh user-bound model gateway `token` for the pinned
 binding, with `expiresAt` in epoch milliseconds within the grant lifetime.
@@ -1051,9 +1053,9 @@ remote store, catalog, graph and stage command. Configure
 `RUNTIME_MCP_CREDENTIALS=gateway_only` in the worker. The pool must strip
 management credentials and deny worker identity and unrestricted egress.
 
-**Restore and verify.** The current adapter accepts explicit Codex stages
-and full checkouts. It requires the matching validated Codex rollout for a
-resume. A different stage receives only the workspace. The versioned JSON
+**Restore and verify.** Use full checkouts. A Codex resume requires the
+matching validated rollout. Copilot uses the conversation store described
+below. A different stage receives only the workspace. The versioned JSON
 manifest is limited to 16 MiB including base64 encoding and 10,000 entries.
 Regular files, executable bits, directories and a restricted set of Git
 metadata are supported. Git remotes are rebuilt from pinned repositories.
@@ -1070,11 +1072,86 @@ A plain completion cannot bypass a managed checkpoint. Loss of the worker
 before upload can leave no recoverable result. Never manually reset a sent
 job to queued.
 
-The local tests use PostgreSQL, Azurite, a loopback worker, a simulated
-pool and a deterministic substitute for CLI execution. The shipped API
-does not enable this host. Hosted credential redemption, worker image and
-pool bootstrap, governed Copilot driver and conversation recovery, network
-isolation and real inference remain separate integration work.
+The local tests use PostgreSQL, Azurite, a loopback worker and a simulated
+pool. The shipped API keeps this host disabled. The worker image, pool and
+private endpoint routing still require dedicated hosted integration.
+
+### Governed Copilot intent stages
+
+**Pin the starter and provider.** On a new sequential execution, set
+`agentCli` to `copilot`, `cliModels.copilot` to one explicit model and
+`startedBy` to the application user who owns the consent. Trusted creation
+code supplies the corresponding public `credentialBinding` from
+`connectedCopilotBinding`. Scheduling checks current write access and
+captures the membership generation, binding and model. An answer from
+another reviewer never changes the account. Reauthorization can rotate
+the same account's token. Removal and rejoining, disconnecting or changing
+the account or OAuth client invalidate the captured authority.
+
+**Separate the hosts.** Supply the same fixed HTTPS `copilotEndpoint`
+ending in `/api/intent/copilot` to the dispatcher and worker. Omit
+`modelEndpoint` and `prepareRuntime` for this profile. Supply an absolute
+`copilotCommand` for the reviewed native CLI in the isolated worker.
+Keep `engineEndpoint` and `mcpEndpoint` private. Use a dedicated worker
+profile and retain each previous profile until its runs and cleanup finish.
+
+- Build the private Functions package locally with
+  `node scripts/package-azure-functions.mjs --intent-broker`. The
+  `azure-intent-broker` ZIP is separate from the three Quorum packages.
+  Registration defaults off. The only route is `POST /api/intent/copilot`.
+  Exclude it from browser routing, public ingress and request/response logging.
+- The opt-in host reads `AZURE_INTENT_BROKER_ENABLED=true`,
+  `AZURE_INTENT_BROKER_CLIENT_ID`, `AZURE_CONTROL_CLIENT_ID`,
+  `AZURE_BROKER_CLIENT_ID`, `INTENT_SESSION_SIGNING_KEY_ID`,
+  `COPILOT_OAUTH_CLIENT_ID`, `AZURE_COPILOT_TOKEN_VAULT_URL` and
+  `AZURE_KEY_VAULT_URL`. Set `PLATFORM_PROVIDER=azure`, `AZURE_POSTGRES_URL`,
+  `AZURE_WORKFLOW_VERSION` and `AZURE_RUNTIME_PROFILE` to match the execution
+  binding. Give the distinct broker identity access to verify the pinned
+  public key, read the user-token vault and check and consume SQL jobs.
+  Keep the signing key vault and consent vault separate from user tokens.
+  The consent service must use the same user-token vault.
+- Serve `createIntentMcpHttp` from `lambda/shared/platform/intent-mcp-http.js`
+  at the private `mcpEndpoint`. Inject the PostgreSQL pool, platform binding,
+  execution and knowledge repositories, OAuth client ID and pinned
+  `publicKeyFor`. This handler needs no Key Vault secrets. The trusted
+  proxy serves stdio locally and forwards individual tool calls over HTTPS.
+  The separate engine-data handler serves the existing stage, catalog and
+  graph operations. The public API registers neither private handler.
+
+**Redeem once.** The controller signs an independent random claim into
+the start body and stores its SHA-256 digest in the job. The worker posts
+only the stage grant and claim. The broker checks the active callback,
+job, policy, account, access generation and retirement records before
+and after reading the versioned token. The second check consumes the
+claim under lock. The job retains a redemption timestamp and lease
+deadline. A lost response fails that worker without retrying redemption.
+The CLI receives the GitHub user token only in its private process environment.
+The nonrenewing lease lasts at most five minutes and cannot extend the stage
+or connection deadline. This bounds local use. Upstream token validity is
+controlled by GitHub.
+
+**Tool and recovery limits.** The gateway intersects the stage role and
+policy with `ask_question`, `send_output` and `create_artifact`. Each call
+requires a live redeemed job and matching session, model and grant. A
+question parks immediately. Artifact writes use canonical Markdown with
+stage ownership and provenance. Extra properties, explicit links, direct
+MCP servers, shell, file and URL tools are outside this profile. Use stages
+that can finish with those three tools. Required gates and sensors still
+apply.
+
+A resume restores only the matching session's event stream and usage
+baseline in a fresh CLI home. The portable conversation is limited to
+10 MiB inside the existing 16 MiB checkpoint. It may contain sensitive
+prompts and outputs. Protect the checkpoint store accordingly. CLI logs,
+credential files and workspace metadata from the old home are excluded.
+Each new callback requires a fresh claim and lease.
+
+Run `node --test scripts/test/intent-copilot-offline.mjs` with the pinned
+native CLI installed to verify tool selection and cold resume against a
+loopback provider. The platform dispatch test uses OpenSSL for a disposable
+loopback certificate and exercises the real worker and proxy with a
+deterministic substitute executable. These tests do not exercise Azure
+routing, managed identity permissions, GitHub entitlement or live inference.
 
 ### Parallel review
 
