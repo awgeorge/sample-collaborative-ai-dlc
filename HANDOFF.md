@@ -84,6 +84,10 @@ revision. The published checkout contains migrations through
 - Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
   enforcing pinned sensors on sequential and lane validations, issuing approval
   and override receipts, checking batch integration and recording approved learnings.
+- Opt-in Durable Functions orchestration for pinned sequential plans. A
+  trusted dispatcher is injected in local tests. The controller handles
+  stage callbacks, human questions, revisions, approvals and cancellation
+  with a PostgreSQL cursor and scoped workflow signals.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -140,12 +144,12 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Durable intent workflow host, production isolated-worker bootstrap/dispatch,
-  workspace checkpoint/recovery and end-to-end hosted agent execution.
+- Production isolated-worker bootstrap and dispatch, workspace checkpoint
+  and recovery, hosted intent startup and end-to-end agent execution.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, hosted workflow scheduling and pinned input
-  capture, autonomous stage approvals and durable gate answer delivery.
+- Remaining gate kinds and drafts, new-intent pin capture, parallel
+  scheduling, rewind and autonomous stage approvals.
 - Execution-integrated release selection, upstream import/build orchestration
   and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -175,6 +179,13 @@ Signed grant formats and AWS behavior are unchanged. The PostgreSQL store
 restricts execution grants to reads. A worker can establish or repeat its own
 stage claim. The controller must claim a replacement callback before
 dispatching a new worker for a parked stage.
+
+The [sequential intent host](docs/development/azure-platform.md#durable-functions-intent-orchestration)
+uses a separate task hub from Quorum. Its entry point is trusted controller
+code with an injected dispatcher. The packaged API keeps it disabled.
+Keep the same route and run across retries. The next runtime work is to
+connect an isolated dispatcher and recover a saved workspace and conversation
+after a worker is destroyed.
 
 The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
 describes the gate lifecycle and recovery checks. For sequential human validation,
@@ -266,6 +277,15 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Sequential Durable Functions orchestration through `85aa31b6` passed 275
+focused platform tests and eight Functions packaging and deployment tests
+on 2026-12-17. With Docker unavailable, the focused suites used disposable
+loopback PostgreSQL 17 and Azurite, SDK replay histories and an injected
+dispatcher. A rerun needed a fresh database because the earlier API fixture
+had removed its Blob container. Lint and dependency checks reported 93 and
+37 warnings with zero errors. Hosted dispatch, live replay and worker
+termination and recovery remain unqualified.
 
 Quorum journal retention and integrity checks through `8603ea81` passed
 210 focused release, workflow and packaging tests and 21 Terraform mock
