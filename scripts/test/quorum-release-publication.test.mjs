@@ -1256,15 +1256,36 @@ test('denied, ambiguous, deleted or incomplete history never permits a repair', 
     () => ({ denied: true }),
     (items) => ({ items: items.slice(0, -1) }),
     (items) => ({ items: [...items, items.at(-1)] }),
+    (items) => ({ items: [...items, { ...items[0], name: 'unrelated' }] }),
     (items) => ({ items: [...items, { ...items[0], id: 'bad' }] }),
     (items) => ({ items: items.map((item) => ({ ...item, current: true })) }),
     (items) => ({ items: items.map((item) => ({ ...item, deleted: !item.current })) }),
     (items) => ({ items: [items.at(-1)], next: 'same' }),
+    (items) => ({ items, next: 'x'.repeat(4097) }),
   ]) {
     journal.listPage = listPage;
     await assert.rejects(publishQuorumRelease(options), /AuthorizationFailure|Quorum journal/);
   }
   assert.equal(journal.version, version);
+  assert.deepEqual(state.probes, []);
+  assert.deepEqual(state.uploads, []);
+});
+
+test('history bounds both listing and version reads without falling back to partial evidence', async (t) => {
+  const { journal, options, state } = await legacyRollback(t);
+  const history = { ...options, stage: 'history' };
+  assert.deepEqual(journal.lists, []);
+  journal.listPage = (items) => ({
+    items: [{ ...items[0], name: 'applications.json.other' }],
+    next: String(journal.lists.length),
+  });
+  await assert.rejects(publishQuorumRelease(history), /incomplete Quorum journal listing/);
+  assert.equal(journal.lists.length, 64);
+  assert.deepEqual(journal.versionReads, []);
+  journal.listPage = undefined;
+  for (let i = 0; i < 70; i++) journal.retain(journal.state);
+  await assert.rejects(publishQuorumRelease(history), /excessive Quorum journal history/);
+  assert.equal(journal.versionReads.length, 63);
   assert.deepEqual(state.probes, []);
   assert.deepEqual(state.uploads, []);
 });

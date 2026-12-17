@@ -185,20 +185,24 @@ async function listJournalVersions(container, head) {
   const versions = new Map();
   const markers = new Set();
   const maxPageSize = 256;
+  const maxPages = 64;
+  const endpoint = new URL('/', container.url).href;
   let marker;
   for await (const page of listing.byPage({ maxPageSize })) {
     const items = page.segment.blobItems;
     const next = page.continuationToken;
     if (
-      page.serviceEndpoint !== new URL('/', container.url).href ||
+      page.serviceEndpoint !== endpoint ||
       page.containerName !== container.containerName ||
       page.prefix !== journalName ||
       (page.marker || undefined) !== marker ||
       items.length > maxPageSize ||
-      (next && (markers.has(next) || markers.size >= 63 || next.length > 4096))
+      (next && (markers.has(next) || markers.size + 1 >= maxPages || next.length > 4096))
     )
       throw new Error('Invalid or incomplete Quorum journal listing');
     for (const item of items) {
+      if (!item.name?.startsWith(journalName))
+        throw new Error('Unexpected Quorum journal listing scope');
       if (item.name !== journalName) continue;
       const id = item.versionId;
       if (
