@@ -39,6 +39,7 @@ function releaseStorage() {
         );
       if (this.error) return reject(...this.error);
       const etag = '"' + this.version + '"';
+      if (request.method === 'HEAD') return response(200, { etag });
       if (request.method === 'GET') {
         if (!this.state) return reject(404, 'BlobNotFound');
         const bytes = Buffer.from(JSON.stringify(this.state));
@@ -503,4 +504,32 @@ test('missing, inaccessible or corrupt history cannot silently reset the release
   }
   assert.deepEqual(sent, targets);
   assert.equal(journal.writes.length, 7);
+});
+
+test('a late activation prevents committing a receipt even after all three operations succeeded', async (t) => {
+  const { journal, apps, sent } = await candidate(t, {
+    changeSite(site, uploads) {
+      if (uploads.length === 3 && site.id.endsWith('-quorum')) site.properties.state = 'Running';
+    },
+  });
+  await assert.rejects(publishQuorumRelease(apps), /stopped private Flex/);
+  assert.deepEqual(sent, targets);
+  assert.equal(journal.state.current, null);
+  assert.equal(journal.state.pending.operations.length, 3);
+  await assert.rejects(publishQuorumRelease({ ...apps, stage: 'recover' }), /stopped private Flex/);
+  assert.deepEqual(sent, targets);
+});
+
+test('read-only receipt replay cannot report a release superseded during its checks', async (t) => {
+  let changed = false;
+  const { journal, apps, sent } = await candidate(t, {
+    status(target) {
+      if (changed && target === 'azure-api') journal.version++;
+    },
+  });
+  await publishQuorumRelease(apps);
+  changed = true;
+  await assert.rejects(publishQuorumRelease(apps), /changed during verification/);
+  assert.equal(journal.writes.length, 7);
+  assert.deepEqual(sent, targets);
 });

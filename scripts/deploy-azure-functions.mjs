@@ -185,6 +185,8 @@ export async function deployAzureFunctions({
     await check(site);
     log('Verified ' + target);
   }
+  // A site checked early on can change while the other ZIPs are deployed.
+  for (const site of sites) await check(site);
   return operations;
 }
 

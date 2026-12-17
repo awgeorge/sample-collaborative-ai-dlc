@@ -106,7 +106,11 @@ async function openJournal(binding, credential, httpClient) {
     if (!result.etag || result.etag === '*') throw new Error('Missing Quorum journal version');
     etag = result.etag;
   }
-  return { state, save };
+  async function verifyVersion() {
+    const live = await blob.getProperties({ abortSignal: AbortSignal.timeout(30000) });
+    if (live.etag !== etag) throw new Error('Quorum release changed during verification');
+  }
+  return { state, save, verifyVersion };
 }
 
 export async function planApplicationRelease({
@@ -117,7 +121,7 @@ export async function planApplicationRelease({
   target,
   from,
 }) {
-  const { state, save } = await openJournal(binding, credential, journalTransport);
+  const { state, save, verifyVersion } = await openJournal(binding, credential, journalTransport);
   const { current, previous, pending } = state;
   const replay =
     !pending &&
@@ -131,7 +135,10 @@ export async function planApplicationRelease({
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
       },
-      complete: async () => current,
+      async complete() {
+        await verifyVersion();
+        return current;
+      },
     };
   }
 
