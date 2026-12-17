@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { quorumTaskHub } from '../../../azure-api/config.js';
 import { registerPlatformApi } from '../../../azure-api/functions.js';
 import { createDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -17,7 +18,7 @@ afterEach(() => vi.restoreAllMocks());
 afterAll(async () => pool?.end());
 
 const hour = 3600_000;
-async function host(oneShot) {
+async function host(oneShot, taskHub) {
   let now = Date.parse('2026-01-01T00:00:00Z');
   const platform = await createPostgresPlatform({
     pool,
@@ -47,7 +48,7 @@ async function host(oneShot) {
   };
   const getClient = vi.fn(() => client);
   const identity = { validateAccessToken: async () => f.actor };
-  registerPlatformApi({ platform: { ...platform, identity }, origin, oneShot, getClient });
+  registerPlatformApi({ platform: { ...platform, identity }, origin, oneShot, taskHub, getClient });
 
   const post = async (path, body) => {
     const request = new Request(
@@ -204,4 +205,42 @@ it('ignores stale run IDs and serializes the review timer against a simultaneous
   expect((await f.decide(input.editId, 'approve')).status).toBe(409);
   const events = await f.platform.execution.listEvents(f.scope.intentId);
   expect(events.filter((e) => e.eventType === 'v2.quorum_edit.cancelled')).toHaveLength(1);
+});
+
+const settings = 'AzureFunctionsJobHost__extensions__durableTask__';
+const hubEnv = {
+  [settings + 'hubName']: 'EditHubV1',
+  [settings + 'storageProvider__connectionName']: 'QuorumStorage',
+  AZURE_CONTROL_CLIENT_ID: 'control',
+  QuorumStorage__clientId: 'control',
+  QuorumStorage__credential: 'managedidentity',
+  QuorumStorage__blobServiceUri: 'https://jobs1.blob.core.windows.net',
+  QuorumStorage__queueServiceUri: 'https://jobs1.queue.core.windows.net',
+  QuorumStorage__tableServiceUri: 'https://jobs1.table.core.windows.net/',
+};
+it.each([
+  { [settings + 'hubName']: 'bad-name' },
+  { [settings + 'storageProvider__connectionName']: 'AzureWebJobsStorage' },
+  { [settings + 'storageProvider__type']: 'alternate' },
+  { QuorumStorage: 'ambiguous' },
+  { QuorumStorage__clientId: 'other' },
+  { QuorumStorage__credential: undefined },
+  { QuorumStorage__blobServiceUri: 'http://jobs1.blob.core.windows.net' },
+  { QuorumStorage__tableServiceUri: 'https://jobs2.table.core.windows.net' },
+  { QuorumStorage__queueServiceUri: undefined },
+])('rejects an ambiguous or incomplete task hub %j', (change) => {
+  expect(() => quorumTaskHub({ ...hubEnv, ...change })).toThrow(/dedicated Quorum/);
+});
+
+it('checks the actual Durable input before admitting an edit or leasing signals', async () => {
+  const hub = quorumTaskHub(hubEnv);
+  expect(hub).toEqual({ name: 'EditHubV1', account: 'jobs1' });
+  const f = await host(vi.fn(), hub);
+  f.client.taskHubName = 'OtherHub';
+  expect((await f.start()).status).toBe(501);
+  expect(await f.platform.execution.listQuorumEdits(f.scope.intentId)).toEqual([]);
+  await expect(f.relay()).rejects.toMatchObject({ code: 'WORKFLOW_UNAVAILABLE' });
+  f.client.taskHubName = hub.name;
+  expect((await f.start()).status).toBe(202);
+  expect(f.client.startNew).toHaveBeenCalledOnce();
 });

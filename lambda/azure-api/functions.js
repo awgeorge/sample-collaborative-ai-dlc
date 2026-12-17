@@ -7,7 +7,13 @@ import { registerQuorumOrchestration } from './quorum-orchestrator.js';
 
 // Only a trusted composition root can supply the idempotent dispatcher.
 // Without it the API needs no task hub or client binding and admits no edits.
-export function registerPlatformApi({ platform, origin, oneShot, getClient = durable.getClient }) {
+export function registerPlatformApi({
+  platform,
+  origin,
+  oneShot,
+  taskHub,
+  getClient = durable.getClient,
+}) {
   const http = {
     route: '{*path}',
     authLevel: 'anonymous',
@@ -18,9 +24,15 @@ export function registerPlatformApi({ platform, origin, oneShot, getClient = dur
     return;
   }
 
+  if (platform.provider === 'azure' && !taskHub?.name)
+    throw new TypeError('A Quorum task hub is required');
   const activities = platform.controllerActivities;
   registerQuorumOrchestration({ activities, oneShot });
-  const workflow = (context) => createQuorumWorkflow({ activities, client: getClient(context) });
+  const workflow = (context) => {
+    const client = getClient(context);
+    if (taskHub && client.taskHubName !== taskHub.name) return undefined;
+    return createQuorumWorkflow({ activities, client });
+  };
   app.http('platform-api', {
     ...http,
     extraInputs: [durable.input.durableClient()],
