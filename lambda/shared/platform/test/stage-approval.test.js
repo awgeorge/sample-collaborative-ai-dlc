@@ -26,9 +26,9 @@ beforeAll(async () => {
 afterAll(async () => pool?.end());
 
 const check = { sensorId: 'lint', severity: 'blocking', fireOn: 'gate' };
-async function fixture() {
+async function fixture({ executionId: suppliedId } = {}) {
   const scope = { projectId: randomUUID(), intentId: randomUUID() };
-  const executionId = scope.intentId;
+  const executionId = suppliedId ?? scope.intentId;
   const ownership = {
     orchestratorRunId: 'run-1',
     stageInstanceId: 'design-1',
@@ -186,6 +186,13 @@ it('rejects stale approvals after a late sensor result, but still allows a revis
   expect(await f.answer('approve')).toBeNull();
   expect(await platform.outbox.claim({ executionId: f.input.executionId })).toEqual([]);
   expect(await f.answer('request-changes')).toMatchObject({ status: 'answered' });
+});
+
+it('refuses to bind artifact heads outside the locked execution', async () => {
+  const f = await fixture({ executionId: randomUUID() });
+  await f.sensor({ result: 'PASS' });
+  await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await f.gate()).toBeNull();
 });
 
 it('refuses a passing verdict marked as held', async () => {

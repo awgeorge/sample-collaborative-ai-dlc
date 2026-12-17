@@ -18,6 +18,10 @@ const digest = (value) => createHash('sha256').update(canonicalJson(value)).dige
 // These rows are immutable. Their keys plus the current artifact fingerprints
 // bind the offer to exactly the evidence that was available at review time.
 export async function readValidationEvidence(db, scope, stage) {
+  // Artifact writers lock the execution keyed by intentId. The controller
+  // must hold that same lock throughout the evidence check and receipt write.
+  if (scope.executionId !== scope.intentId)
+    throw conditionalFailure('Artifact scope differs from the locked execution');
   const ownerHash = stageOwnerHash(stage);
   const { rows } = await db.query(
     `SELECT data FROM process_records

@@ -860,6 +860,8 @@ derives the options from the shared preconditions, the stage findings and
 the stored evidence. It refuses a caller-supplied option list for these gates.
 The pinned policy enables the learning ritual only when `learnings` is `on`.
 The controller rejects a contradictory gate flag.
+As with stage-owned graph writes, the execution ID must equal the intent ID
+so artifact edits and approval checks acquire the same execution lock.
 
 An absent check, a different dispatch or a held write sensor prevents this
 gate from opening. An ordinary blocking gate verdict requires a reasoned
