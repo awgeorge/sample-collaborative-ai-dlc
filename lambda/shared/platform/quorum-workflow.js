@@ -43,10 +43,11 @@ async function generateCandidates({ artifact, changeDescription, updates }, gene
 // A host invokes this handler for Quorum messages only. No model or workflow
 // service is selected by default. Thrown transport failures remain retryable.
 // The injected dispatcher must deduplicate each key across process restarts.
-export function createQuorumSignalHandler({ activities, oneShot }) {
+export function createQuorumSignalHandler({ activities, oneShot, dispatchBudgetMs = Infinity }) {
   if (typeof oneShot !== 'function') throw new TypeError('A Quorum dispatcher is required');
   const inFlight = new Map();
   const run = async (scope, phase) => {
+    const stopAt = performance.now() + dispatchBudgetMs;
     const current = async () => (await activities.checkQuorumDeadline(scope)).state === phase;
     if (!(await current())) return { accepted: true };
     const work = await activities.readQuorumWork({ ...scope, phase });
@@ -55,14 +56,17 @@ export function createQuorumSignalHandler({ activities, oneShot }) {
     let active = true;
     const generate = async (prompt, artifactId, attempt) => {
       if (!active) return null;
+      const timeoutMs = Math.min(300_000, Math.floor(stopAt - performance.now()));
+      if (timeoutMs < 1) throw new Error('Quorum dispatch budget exhausted');
       const result = await oneShot({
+        scope: { ...scope },
         idempotencyKey: createHash('sha256')
           .update(JSON.stringify([scope.runId, scope.editId, phase, artifactId, attempt]))
           .digest('hex'),
         prompt,
         requestedCli: work.requestedCli,
         cliModels: quorumCliModels(work),
-        timeoutMs: 300_000,
+        timeoutMs,
       });
       // A timeout or another host may have resolved this phase during the call.
       active = await current();
