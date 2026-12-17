@@ -1,18 +1,11 @@
 import { app } from '@azure/functions';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
 import { azureApiConfiguration } from './config.js';
-import { createAzureApi } from './http.js';
+import { registerPlatformApi } from './functions.js';
 import { publishApplicationEvents } from '../shared/platform/application-events.js';
 
 const platform = await createAzurePlatform(azureApiConfiguration());
-const handle = createAzureApi({ platform, origin: process.env.APPLICATION_ORIGIN });
-
-app.http('platform-api', {
-  route: '{*path}',
-  authLevel: 'anonymous',
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  handler: handle,
-});
+registerPlatformApi({ platform, origin: process.env.APPLICATION_ORIGIN });
 if (platform.realtime)
   app.timer('application-events', {
     schedule: '*/5 * * * * *',

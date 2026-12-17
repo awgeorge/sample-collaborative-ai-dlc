@@ -1,0 +1,207 @@
+import { randomUUID } from 'node:crypto';
+import { app } from '@azure/functions';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { registerPlatformApi } from '../../../azure-api/functions.js';
+import { createDatabase } from '../postgres/database.js';
+import { createPostgresPlatform } from '../postgres/index.js';
+import { humanArtifactScope } from './artifact-fixture.js';
+
+let pool;
+beforeAll(() => {
+  pool = createDatabase({
+    provider: 'local',
+    connectionString: process.env.PLATFORM_TEST_DATABASE,
+  });
+});
+afterEach(() => vi.restoreAllMocks());
+afterAll(async () => pool?.end());
+
+const hour = 3600_000;
+async function host(oneShot) {
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const platform = await createPostgresPlatform({
+    pool,
+    provider: 'local',
+    clock: () => new Date(now).toISOString(),
+    binding: {
+      provider: 'local',
+      adapterVersion: 1,
+      schemaVersion: 1,
+      workflowHost: 'contract-test',
+      workflowVersion: randomUUID(),
+      runtimeProfile: 'no-inference',
+    },
+  });
+  const f = await humanArtifactScope(platform);
+  const { projectId, intentId } = f.scope;
+  const origin = 'https://test.example.invalid';
+  const functions = {};
+  for (const kind of ['generic', 'http', 'timer'])
+    vi.spyOn(app, kind).mockImplementation((name, options) => {
+      functions[name] = options;
+    });
+  const client = {
+    getStatus: vi.fn().mockResolvedValue(null),
+    startNew: vi.fn(async (_name, { instanceId }) => instanceId),
+    raiseEvent: vi.fn(),
+  };
+  const getClient = vi.fn(() => client);
+  const identity = { validateAccessToken: async () => f.actor };
+  registerPlatformApi({ platform: { ...platform, identity }, origin, oneShot, getClient });
+
+  const post = async (path, body) => {
+    const request = new Request(
+      origin + '/api/projects/' + projectId + '/intents/' + intentId + '/' + path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', authorization: 'Bearer local' },
+        body: JSON.stringify(body),
+      },
+    );
+    const res = await functions['platform-api'].handler(request, { invocationId: 'http' });
+    return { status: res.status, body: JSON.parse(res.body) };
+  };
+  return {
+    ...f,
+    platform,
+    functions,
+    client,
+    getClient,
+    start: () =>
+      post('artifacts/' + encodeURIComponent(f.source.logicalKey) + '/quorum-edit', {
+        changeDescription: 'Private change',
+      }),
+    decide: (id, decision) => post('quorum-edits/' + id + '/decision', { decision }),
+    relay: () => functions['quorum-signals'].handler({}, { invocationId: 'relay' }),
+    sweep: () => functions['quorum-deadlines'].handler({ isPastDue: true }),
+    check: (input) => functions['quorum-check-v1'].handler(input),
+    work: (scope, phase) => functions['quorum-work-v1'].handler({ scope, phase }),
+    advance: (ms) => {
+      now += ms;
+    },
+    release: () =>
+      pool.query(
+        "UPDATE workflow_outbox SET lease_until=now()-interval '1 second' WHERE execution_id=$1 AND delivered_at IS NULL",
+        [intentId],
+      ),
+  };
+}
+
+it('leaves the default API free of Durable bindings, timers and blocked edits', async () => {
+  const f = await host();
+  expect(Object.keys(f.functions)).toEqual(['platform-api']);
+  expect(f.functions['platform-api'].extraInputs).toBeUndefined();
+  expect((await f.start()).status).toBe(501);
+  expect(f.getClient).not.toHaveBeenCalled();
+  expect(await f.platform.execution.listQuorumEdits(f.scope.intentId)).toEqual([]);
+});
+
+it('recovers lost start and decision receipts and applies the approved document once', async () => {
+  const oneShot = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: true, text: '{"items":[]}' })
+    .mockResolvedValueOnce({ ok: true, text: '# Revised' });
+  const f = await host(oneShot);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  for (const name of ['platform-api', 'quorum-signals'])
+    expect(f.functions[name].extraInputs).toMatchObject([{ type: 'durableClient' }]);
+  expect(f.functions['quorum-signals']).toMatchObject({
+    schedule: '*/15 * * * * *',
+    useMonitor: true,
+    runOnStartup: false,
+  });
+  expect(f.functions['quorum-deadlines']).toMatchObject({
+    schedule: '0 * * * * *',
+    useMonitor: true,
+    runOnStartup: false,
+  });
+  f.client.startNew.mockRejectedValueOnce(new Error('private transport error'));
+  const { status, body } = await f.start();
+  expect(status).toBe(202);
+  const [name, { instanceId, input }] = f.client.startNew.mock.calls[0];
+  expect(name).toBe('quorum-edit-v1');
+  expect(input).toEqual({ ...f.scope, editId: body.editId, runId: expect.any(String) });
+  expect(await f.relay()).toEqual({ delivered: 0 });
+  await f.release();
+  f.client.getStatus.mockResolvedValue({ instanceId, input, name, runtimeStatus: 'Running' });
+  expect(await f.relay()).toEqual({ delivered: 1 });
+  expect(f.client.startNew).toHaveBeenCalledOnce();
+  expect(f.getClient).toHaveBeenCalledWith({ invocationId: 'relay' });
+  expect(oneShot).not.toHaveBeenCalled();
+
+  f.advance(hour / 2);
+  expect(await f.check(input)).toEqual({
+    state: 'PLANNING',
+    deadlineAt: '2026-01-01T01:00:00.000Z',
+  });
+  await f.work(input, 'PLANNING');
+  expect(await f.check(input)).toEqual({
+    state: 'AWAITING_APPROVAL',
+    deadlineAt: '2026-01-04T00:30:00.000Z',
+  });
+  f.advance(hour);
+  expect(await f.sweep()).toEqual({ checked: 0, expired: 0 });
+  f.client.raiseEvent.mockRejectedValueOnce(new Error('private transport error'));
+  expect((await f.decide(body.editId, 'approve')).status).toBe(200);
+  await f.release();
+  expect(await f.relay()).toEqual({ delivered: 1 });
+  expect(f.client.raiseEvent.mock.calls[0]).toEqual([
+    instanceId,
+    'quorum-edit-decided',
+    { id: 'quorum:' + body.editId + ':decided' },
+  ]);
+  expect(f.client.raiseEvent.mock.calls[1]).toEqual(f.client.raiseEvent.mock.calls[0]);
+  expect(await f.check(input)).toEqual({
+    state: 'APPLYING',
+    deadlineAt: '2026-01-01T05:30:00.000Z',
+  });
+  await f.work(input, 'APPLYING');
+  await f.work(input, 'APPLYING');
+  expect(oneShot).toHaveBeenCalledTimes(2);
+  expect(await f.check(input)).toEqual({ state: 'SUCCEEDED', deadlineAt: null });
+  expect(
+    await f.platform.knowledge.getArtifactContent(f.scope, { artifactId: f.source.logicalKey }),
+  ).toMatchObject({ revision: 2, content: '# Revised' });
+  expect(warn.mock.calls).toEqual([
+    ['Workflow signal delivery pending'],
+    ['Workflow signal delivery pending'],
+  ]);
+});
+
+it('expires a missed start independently of a failing relay and rejects late model work', async () => {
+  const oneShot = vi.fn();
+  const f = await host(oneShot);
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  f.client.startNew.mockRejectedValue(new Error('Unavailable'));
+  await f.start();
+  const { input } = f.client.startNew.mock.calls[0][1];
+  await f.release();
+  await expect(f.relay()).rejects.toMatchObject({ code: 'WORKFLOW_SIGNALS_PENDING' });
+  f.advance(hour);
+  expect(await f.sweep()).toEqual({ checked: 1, expired: 1 });
+  expect(await f.sweep()).toEqual({ checked: 0, expired: 0 });
+  await f.release();
+  expect(await f.relay()).toEqual({ delivered: 1 });
+  expect(f.client.startNew).toHaveBeenCalledTimes(2);
+  await f.work(input, 'PLANNING');
+  expect(oneShot).not.toHaveBeenCalled();
+  expect(await f.check(input)).toEqual({ state: 'FAILED', deadlineAt: null });
+});
+
+it('ignores stale run IDs and serializes the review timer against a simultaneous sweep', async () => {
+  const oneShot = vi.fn().mockResolvedValue({ ok: true, text: '{"items":[]}' });
+  const f = await host(oneShot);
+  await f.start();
+  const { input } = f.client.startNew.mock.calls[0][1];
+  await expect(f.work({ ...input, runId: 'different' }, 'PLANNING')).rejects.toThrow(
+    'Quorum work failed',
+  );
+  expect(oneShot).not.toHaveBeenCalled();
+  await f.work(input, 'PLANNING');
+  f.advance(72 * hour);
+  const [deadline] = await Promise.all([f.check(input), f.sweep()]);
+  expect(deadline).toEqual({ state: 'CANCELLED', deadlineAt: null });
+  expect((await f.decide(input.editId, 'approve')).status).toBe(409);
+  const events = await f.platform.execution.listEvents(f.scope.intentId);
+  expect(events.filter((e) => e.eventType === 'v2.quorum_edit.cancelled')).toHaveLength(1);
+});
