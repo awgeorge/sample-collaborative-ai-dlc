@@ -12,9 +12,13 @@ import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-au
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
 import { deploymentSites } from './deploy-azure-functions.mjs';
+import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 
 function verifyQuorumPlan(plan) {
-  const sites = deploymentSites(plan.output_changes.quorum_deployment.after);
+  const binding = plan.output_changes.quorum_deployment.after;
+  const publisher = plan.output_changes.quorum_worker_publication.after;
+  assert.deepEqual(registryTarget(publisher), registryTarget(binding));
+  const sites = deploymentSites(binding);
   for (const { id, identity } of sites) {
     const site = plan.resource_changes.find(
       (resource) =>
@@ -27,7 +31,15 @@ function verifyQuorumPlan(plan) {
     (resource) =>
       resource.type === 'azurerm_resource_group_template_deployment' && resource.name === 'quorum',
   ).change.after;
-  const { publicKey } = JSON.parse(deployment.parameters_content);
+  const { publicKey, registry } = JSON.parse(deployment.parameters_content);
+  const pool = JSON.parse(deployment.template_content).resources[0];
+  assert.equal(registry.value, publisher.login_server);
+  assert.equal(poolTarget(binding, binding.worker_digest).split('/').at(-1), pool.name);
+  assert.ok(
+    pool.properties.customContainerTemplate.containers[0].image.includes(
+      '/quorum-worker@' + binding.worker_digest,
+    ),
+  );
   const key = createPublicKey({
     key: Buffer.from(publicKey.value, 'base64'),
     type: 'spki',
@@ -122,6 +134,7 @@ try {
     'quorum-egress.tf',
     'quorum-host.tf',
     'quorum-applications.tf',
+    'quorum-publication.tf',
     'variables.tf',
     'outputs.tf',
     'versions.tf',

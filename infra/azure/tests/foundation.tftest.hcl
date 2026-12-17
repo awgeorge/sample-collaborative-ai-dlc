@@ -72,6 +72,9 @@ run "quorum_is_absent_by_default" {
       length(azurerm_resource_group_template_deployment.quorum) == 0 &&
       length(azurerm_user_assigned_identity.quorum) == 0 &&
       length(azurerm_user_assigned_identity.quorum_pull) == 0 &&
+      length(azurerm_role_assignment.quorum_publisher) == 0 &&
+      length(azurerm_role_assignment.quorum_release_reader) == 0 &&
+      output.quorum_worker_publication == null &&
       length(azurerm_container_app_environment.quorum) == 0 &&
       length(azurerm_key_vault_key.quorum) == 0 &&
       length(azurerm_function_app_flex_consumption.quorum) == 0 &&
@@ -198,6 +201,10 @@ run "quorum_applications_require_host" {
 run "quorum_private_host" {
   command = plan
   variables {
+    quorum_worker_publisher = {
+      client_id = "88888888-0000-0000-0000-000000000001"
+      object_id = "88888888-0000-0000-0000-000000000002"
+    }
     quorum = { worker_digest = "sha256:${sha256("worker-fixture")}", max_sessions = 3 }
     quorum_host = {
       hub_name         = "QuorumEditV1"
@@ -255,6 +262,7 @@ run "quorum_private_host" {
     override_during = plan
     values = {
       id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-quorum-pull"
+      client_id    = "00000000-0000-0000-0000-000000000004"
       principal_id = "99999999-0000-0000-0000-000000000004"
     }
   }
@@ -329,6 +337,18 @@ run "quorum_private_host" {
     target          = azurerm_function_app_flex_consumption.quorum["private"]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-quorum", default_hostname = "aidlctest-quorum.region.azurewebsites.net" }
+  }
+  assert {
+    condition = (
+      output.quorum_deployment.worker_digest == var.quorum.worker_digest &&
+      output.quorum_deployment.pool_origin == output.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN &&
+      output.quorum_deployment.client_id != output.quorum_worker_publication.client_id &&
+      output.quorum_worker_publication.registry_id == output.quorum_deployment.registry_id &&
+      azurerm_role_assignment.quorum_release_reader[0].role_definition_name == "AcrPull" &&
+      azurerm_role_assignment.quorum_release_reader[0].principal_id == var.deployer_object_id &&
+      azurerm_role_assignment.quorum_publisher["AcrPush"].scope == azurerm_container_registry.runtime.id
+    )
+    error_message = "Use the pinned pool and registry while keeping application deployment separate from image publication."
   }
   assert {
     condition = (
@@ -558,4 +578,55 @@ run "quorum_enterprise_host_egress" {
     )
     error_message = "Route each host independently. Only the broker may exchange OAuth codes and only sessions may call Copilot."
   }
+}
+
+run "quorum_publisher_before_pool" {
+  command = plan
+  variables {
+    quorum_worker_publisher = {
+      client_id = "88888888-0000-0000-0000-000000000001"
+      object_id = "88888888-0000-0000-0000-000000000002"
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_resource_group_template_deployment.quorum) == 0 &&
+      length(azurerm_role_assignment.quorum_release_reader) == 0 &&
+      output.quorum_worker_publication.client_id == var.quorum_worker_publisher.client_id &&
+      toset([for role in azurerm_role_assignment.quorum_publisher : role.role_definition_name]) == toset(["AcrPush", "Reader"]) &&
+      alltrue([for role in azurerm_role_assignment.quorum_publisher : role.principal_id == var.quorum_worker_publisher.object_id])
+    )
+    error_message = "A dedicated principal can publish the initial image before any session exists."
+  }
+}
+
+run "quorum_publisher_rejects_deployer" {
+  command = plan
+  variables {
+    quorum_worker_publisher = {
+      client_id = "33333333-3333-3333-3333-333333333333"
+      object_id = "55555555-5555-5555-5555-555555555555"
+    }
+  }
+  expect_failures = [var.quorum_worker_publisher]
+}
+
+run "quorum_publisher_rejects_runtime" {
+  command = plan
+  variables {
+    quorum_worker_publisher = {
+      client_id = "88888888-0000-0000-0000-000000000001"
+      object_id = "88888888-0000-0000-0000-000000000002"
+    }
+  }
+  override_resource {
+    target          = azurerm_user_assigned_identity.broker
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-broker"
+      client_id    = "88888888-0000-0000-0000-000000000001"
+      principal_id = "88888888-0000-0000-0000-000000000002"
+    }
+  }
+  expect_failures = [azurerm_role_assignment.quorum_publisher]
 }

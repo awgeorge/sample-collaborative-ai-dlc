@@ -96,12 +96,11 @@ resource "azurerm_function_app_flex_consumption" "applications" {
 
 output "quorum_deployment" {
   description = "Non-secret identifiers for a separate federated OneDeploy release. No package is published by Terraform."
-  value = length(local.quorum_apps) == 0 ? null : {
-    subscription_id = var.subscription_id
-    tenant_id       = var.tenant_id
-    client_id       = var.deployer_client_id
-    prefix          = var.name
-    sites           = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }
-  }
-  depends_on = [azurerm_private_endpoint.quorum_model]
+  value = length(local.quorum_apps) == 0 ? null : merge(local.quorum_registry, {
+    client_id     = var.deployer_client_id
+    worker_digest = var.quorum.worker_digest
+    pool_origin   = local.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN
+    sites         = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }
+  })
+  depends_on = [azurerm_private_endpoint.quorum_model, azurerm_role_assignment.quorum_release_reader]
 }
