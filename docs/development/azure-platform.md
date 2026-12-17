@@ -813,6 +813,30 @@ entries and every revision, checks checksums and history closure, and keeps
 imported executions non-resumable. This requires schema migration 13; no running
 user store is migrated automatically.
 
+### Trusted controller activities
+
+The workflow controller owns execution-wide writes. It must pass the run ID
+captured when scheduling an activity. The worker HTTP gateway never resolves a
+missing run ID from the current execution. Existing AWS grants and durable
+step names stay unchanged.
+
+The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
+once-per-workflow validation gate. After recording the stage approval, the
+trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,
+`stageInstanceId`, `attempt` and `humanTaskId`. The activity takes the lesson
+and reviewer from the saved human answer and checks the matching approval
+receipt under the execution lock. Empty answers produce no rule.
+
+The project rule, immutable revision, timeline event and `knowledge.changed`
+refresh hint commit together. Retries use the gate's timeline event to avoid
+reapplying the original text over a later edit. Cancellation, rewind and
+attempt changes invalidate stale calls. A failed write leaves the approval
+intact. The eventual workflow host must handle recording failures separately
+from the approval decision.
+
+Local tests invoke the handler directly. There is no worker or browser route
+for this activity. Hosted dispatch and human gate submission remain disabled.
+
 ### Offline index backfill
 
 After explicitly migrating the local PostgreSQL schema, an operator can fill

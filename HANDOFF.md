@@ -1,6 +1,7 @@
 # Azure adapter migration handoff
 
-**Paused at the user's request on 2026-12-17 to conserve credits. Do not auto-resume.**
+**2026-12-17 update.** The owner resumed code-only work on trusted controller
+activities with focused local tests. Hosted execution and deployment stay disabled.
 
 **Published code checkpoint:** [awgeorge/sample-collaborative-ai-dlc, branch georwi01-risk-local-collaborative-ai-dlc](https://github.com/awgeorge/sample-collaborative-ai-dlc/tree/georwi01-risk-local-collaborative-ai-dlc), commit [`ce430b916c5b5aa0570095dfc8e2f329cf460974`](https://github.com/awgeorge/sample-collaborative-ai-dlc/commit/ce430b916c5b5aa0570095dfc8e2f329cf460974).
 
@@ -130,24 +131,16 @@ The runtime isolation proof is particularly important: pool-wide management
 credentials must not reach agent workers, worker identity/egress must meet the
 intended boundary, and checkpoint/resume must survive worker destruction.
 
-## First unresolved architecture decision
+## Controller write authority
 
-**The user has not selected an option. No permission expansion is approved.**
+The owner chose trusted workflow activities on 2026-12-17. Keep execution-mode
+worker grants unchanged. A controller passes the run ID it captured when it
+scheduled an activity. Looking up the current run ID and using it as authority
+would let a stale activity act for a replacement run.
 
-Current `lambda/shared/gateway-grant.js::normalizeGatewayScope` forbids
-`orchestratorRunId` on execution-mode grants. PostgreSQL controller mutations
-need authority bound to the captured run. Reading whichever run is current and
-substituting that ID would let a stale worker act with newer authority.
-
-The implementation agent proposed:
-
-- A new, explicitly versioned run-scoped execution grant with limited
-  operations, atomic run checks and legacy AWS compatibility; or
-- Keeping controller-only mutations in trusted workflow activities rather
-  than exposing them to the worker endpoint.
-
-Resolve this with the owner before extending those writes. Keep unsupported
-mutations fail-closed in the meantime. Do not weaken existing AWS grant rules.
+The first local activity records a reviewer's learning from an approved stage.
+See [the activity contract](docs/development/azure-platform.md#trusted-controller-activities).
+Other controller writes and the Durable Functions host remain unfinished.
 
 ## Confirmed decisions and constraints
 
@@ -170,14 +163,21 @@ mutations fail-closed in the meantime. Do not weaken existing AWS grant rules.
 
 ## Validation evidence and economical restart
 
+The controller activity passed 249 focused tests across 12 files on 2026-12-17.
+The same tests passed again against the same disposable PostgreSQL 17.7
+database. The run used Node 24 and a temporary Vitest configuration because
+Docker was unavailable. It covered the PostgreSQL activity, signed worker
+requests, grants, approval handling and the AWS learning command. It did
+not exercise a hosted workflow, DynamoDB Local, Gremlin or Azurite.
+
 Latest reports before the stop:
 
-| Scope | Last reported result |
-|---|---|
-| Platform contract suite | 188 passed |
-| Focused AWS/runtime/question regression suite | 264 passed |
-| Earlier complete backend run | 12,187 passed; 5 skipped; 2 todo |
-| Release/tooling run | 418 passed |
+| Scope                                                | Last reported result                   |
+| ---------------------------------------------------- | -------------------------------------- |
+| Platform contract suite                              | 188 passed                             |
+| Focused AWS/runtime/question regression suite        | 264 passed                             |
+| Earlier complete backend run                         | 12,187 passed; 5 skipped; 2 todo       |
+| Release/tooling run                                  | 418 passed                             |
 | Azure API/Yjs/worker packages and static/docs checks | Passed in the latest checkpoint report |
 
 These are previously observed/reported checkpoints, not freshly rerun while
@@ -198,7 +198,7 @@ use a complete system Git installation for validation. A prior logging failure
 was fixed in the local test configuration, and tooling was run serially after a
 load-sensitive subprocess timing failure. Known dependency advisories remain.
 
-When the next owner authorizes work, first inspect the published checkpoint and
+Before a further milestone, inspect the published checkpoint and
 any subsequent changes, then choose one bounded milestone with a spending limit
 and stop condition. Do not immediately rerun every suite or start an open-ended
 agent continuation.
@@ -229,6 +229,5 @@ local-UI report said port 5197 was offline; it was not restarted for the handoff
 and this is not a fresh service-status check. Cloning the repository does not
 restore that UI's authentication or historical data.
 
-Implementation has been explicitly stopped. A successor must obtain a fresh
-instruction before resuming; handoff does not authorize spending another
-person's credits or automatically switching accounts.
+The current authorization covers local code and focused tests only. A handoff
+does not authorize spending another person's credits or switching accounts.

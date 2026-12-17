@@ -21,30 +21,8 @@
 //   { ok: false, reason: 'missing_input' }            — no identity / empty text
 //   { ok: false, reason: 'record_failed', detail }    — infra error
 
-import { createHash } from 'node:crypto';
+import { buildGateLearning, learningId, learningTitle } from '../../shared/gate-learning.js';
 import { closeEngineGraph, engineGraphOpener } from '../engine-graph.js';
-
-const LEARNING_LAYER = 'project-learnings';
-const MAX_TITLE = 80;
-const MAX_CONTENT = 4000;
-
-const learningId = ({ stageId, stageInstanceId, content }) =>
-  `gate-learning-${String(stageId ?? stageInstanceId ?? 'stage')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '')}-${createHash('sha256')
-    .update(`${stageInstanceId ?? ''}\u0000${content}`)
-    .digest('hex')
-    .slice(0, 12)}`;
-
-// The first sentence (or the first line), clipped — a title is a handle, and the
-// full text is already the content.
-const learningTitle = (content) => {
-  const firstLine = content.split(/\r?\n/).find((line) => line.trim()) ?? content;
-  const sentence = firstLine.split(/(?<=[.!?])\s/)[0] ?? firstLine;
-  const trimmed = sentence.trim();
-  return trimmed.length > MAX_TITLE ? `${trimmed.slice(0, MAX_TITLE - 1)}…` : trimmed;
-};
 
 export const recordLearning = async (payload, deps) => {
   const {
@@ -62,29 +40,22 @@ export const recordLearning = async (payload, deps) => {
   const { store, broadcast = async () => {} } = deps ?? {};
   const openEngineGraph = engineGraphOpener(deps);
 
-  const content = String(learnings ?? '')
-    .trim()
-    .slice(0, MAX_CONTENT);
-  if (!projectId || !intentId || !executionId || !content) {
+  const rule = buildGateLearning({
+    stageId,
+    stageInstanceId,
+    learnings,
+    recordedBy,
+    recordedByName,
+  });
+  if (!projectId || !intentId || !executionId || !rule) {
     return { ok: false, reason: 'missing_input' };
   }
 
-  const id = learningId({ stageId, stageInstanceId, content });
+  const { id, title, layer } = rule;
   let graph;
   try {
     graph = await openEngineGraph({ projectId, intentId, executionId, stageInstanceId });
-    const written = await graph.recordLearningRule({
-      id,
-      title: learningTitle(content),
-      content,
-      layer: LEARNING_LAYER,
-      props: {
-        ...(recordedBy ? { recorded_by: recordedBy } : {}),
-        ...(recordedByName ? { recorded_by_name: recordedByName } : {}),
-        ...(stageId ? { recorded_at_stage: stageId } : {}),
-        source: 'gate-learnings-ritual',
-      },
-    });
+    const written = await graph.recordLearningRule(rule);
     await store
       ?.appendEvent?.({
         executionId,
@@ -93,8 +64,8 @@ export const recordLearning = async (payload, deps) => {
         unitSlug,
         sectionIndex,
         actor: recordedByName ?? recordedBy ?? 'human',
-        summary: `${recordedByName || 'Someone'} recorded a learning at the ${stageId ?? 'stage'} gate: ${learningTitle(content)}`,
-        detail: { id, layer: written?.layer ?? LEARNING_LAYER },
+        summary: `${recordedByName || 'Someone'} recorded a learning at the ${stageId ?? 'stage'} gate: ${title}`,
+        detail: { id, layer: written?.layer ?? layer },
       })
       .catch(() => {});
     await broadcast({
@@ -106,9 +77,9 @@ export const recordLearning = async (payload, deps) => {
       unitSlug,
       sectionIndex,
       kind: 'learning',
-      note: `learning recorded: ${learningTitle(content)}`,
+      note: `learning recorded: ${title}`,
     }).catch(() => {});
-    return { ok: true, id, layer: written?.layer ?? LEARNING_LAYER };
+    return { ok: true, id, layer: written?.layer ?? layer };
   } catch (e) {
     // The ritual must NEVER fail the run: the stage is already approved and the
     // human's decision stands. The failure becomes a loud timeline event so the

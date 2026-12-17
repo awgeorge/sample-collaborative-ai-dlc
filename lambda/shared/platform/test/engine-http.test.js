@@ -1167,6 +1167,24 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
       actor: 'engine',
     }),
   ).rejects.toMatchObject({ code: 'stage_ownership_required' });
+  const rule = { id: 'forged', content: 'Worker rule', layer: 'project-learnings' };
+  await expect(graph.recordLearningRule(rule)).rejects.toMatchObject({
+    code: 'operation_unavailable',
+  });
+  await expect(f.graph.recordLearningRule(rule)).rejects.toMatchObject({ code: 'op_not_allowed' });
+  for (const op of ['graph.recordGateLearning', 'store.recordGateLearning']) {
+    const response = await invokeGraph({ op, args: [{}], grant: token });
+    expect(response.error).toMatchObject({ code: 'op_not_allowed' });
+  }
+  await expect(
+    issue({
+      ...f.scope,
+      executionId: f.scope.intentId,
+      mode: 'execution',
+      orchestratorRunId: 'run-a',
+    }),
+  ).rejects.toMatchObject({ code: 'GATEWAY_GRANT_INVALID' });
+  expect(await platform.knowledge.getLearningRules(f.scope)).toEqual([]);
   await expect(graph.ensureIntent({ title: 'Must not replace the title' })).rejects.toMatchObject({
     code: 'operation_unavailable',
   });

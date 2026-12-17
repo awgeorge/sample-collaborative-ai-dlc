@@ -15,6 +15,24 @@ export const GATE_ANSWER_MAX_BYTES = 64 * 1024;
 export const gateAnswerBytes = (answer) =>
   Buffer.byteLength(JSON.stringify(answer ?? null), 'utf8');
 
+// The reason a human gave for `override-and-approve`, bounded like every other
+// free text the engine persists from a gate answer. `null` when absent.
+export const gateOverrideReason = (answer) => {
+  const raw = typeof answer === 'string' ? null : (answer?.reason ?? null);
+  const text = String(raw ?? '')
+    .trim()
+    .slice(0, OVERRIDE_REASON_MAX);
+  return text || null;
+};
+
+// The learnings ritual's payload on an approve answer. Tolerant of
+// the shapes the answer endpoint writes, and deliberately strict about emptiness:
+// whitespace is "nothing to add", which is a recorded decision, not a learning.
+export const gateLearnings = (answer) => {
+  const raw = typeof answer === 'string' ? null : (answer?.learnings ?? answer?.learning ?? null);
+  return String(raw ?? '').trim();
+};
+
 // The build-and-test loop-back gate option. The frontend keys its button off the
 // same string, so it is spelled once.
 export const LOOP_BACK_OPTION = 'loop-back';

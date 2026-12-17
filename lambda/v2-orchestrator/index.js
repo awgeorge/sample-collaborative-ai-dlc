@@ -129,7 +129,7 @@ import {
   releaseUnusedGateCallback,
   unparkGate,
 } from './gate-callback.js';
-import { OVERRIDE_REASON_MAX } from '../shared/gate-answer.js';
+import { gateLearnings, gateOverrideReason } from '../shared/gate-answer.js';
 import { intentSessionIdFor } from '../shared/runtime-session-ids.js';
 import {
   RUNTIME_MCP_GATEWAY_ONLY,
@@ -3624,24 +3624,6 @@ const nextStageIdAfter = (runStages = [], stage = {}) => {
   );
   if (ix < 0) return null;
   return runStages[ix + 1]?.stageId ?? null;
-};
-
-// The learnings ritual's payload on an approve answer. Tolerant of
-// the shapes the answer endpoint writes, and deliberately strict about emptiness:
-// whitespace is "nothing to add", which is a recorded decision, not a learning.
-// The reason a human gave for `override-and-approve`, bounded like every other
-// free text the engine persists from a gate answer. `null` when absent.
-const gateOverrideReason = (answer) => {
-  const raw = typeof answer === 'string' ? null : (answer?.reason ?? null);
-  const text = String(raw ?? '')
-    .trim()
-    .slice(0, OVERRIDE_REASON_MAX);
-  return text || null;
-};
-
-const gateLearnings = (answer) => {
-  const raw = typeof answer === 'string' ? null : (answer?.learnings ?? answer?.learning ?? null);
-  return String(raw ?? '').trim();
 };
 
 // The artifact TYPES a stage left behind, taken from the container's graph read
