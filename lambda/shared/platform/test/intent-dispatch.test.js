@@ -1027,6 +1027,140 @@ it('publishes a replay-safe workspace join after verified scoped blob reads', as
   expect((await integrate({ ...input, repos: ['repo'] })).ok).toBe(false);
 });
 
+async function savePlanSession(store, env, input) {
+  const thread = randomUUID(),
+    sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
+  await mkdir(sessions);
+  await writeFile(
+    join(sessions, 'rollout-' + thread + '.jsonl'),
+    JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+  );
+  await store.updateStageState({
+    ...input,
+    state: 'RUNNING',
+    cli: 'codex',
+    cliSessionId: thread,
+  });
+}
+
+function parallelSteps(f) {
+  async function settle() {
+    for (let i = 0; i < 30; i++) {
+      const outcome = await f.step();
+      if (outcome.state !== 'RUNNING') return outcome.state;
+    }
+    throw new Error('Controller failed to settle');
+  }
+  async function processJobs() {
+    for (let i = 0; i < 60; i++) {
+      const result = await f.tick();
+      if (result === 'idle') return;
+      if (result === 'pending') await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error('Isolated worker did not finish');
+  }
+  async function publishPlan() {
+    const dag = [
+      '```yaml',
+      'units:',
+      ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
+      '```',
+    ].join('\n');
+    await platform.knowledge.createArtifact(f.scope, {
+      ...sampleArtifact('dag', f.worker().stageInstanceId, dag),
+      artifactType: 'unit-of-work-dependency',
+    });
+  }
+  return { settle, processJobs, publishPlan };
+}
+
+it('blocks a failing combined tree even though both parallel lanes passed independently', async ({
+  onTestFinished,
+}) => {
+  const repo = 'sample/parallel';
+  const f = await setup(
+    undefined,
+    undefined,
+    undefined,
+    [{ produces: ['unit-of-work-dependency'] }, { forEach: 'unit-of-work' }, {}],
+    [repo],
+  );
+  const github = await githubFixture(f.scope.projectId, [repo], {
+    'src/b.ts': 'export const b=false;',
+    'src/c.ts': 'export const c=false;',
+    'test/flags.test.ts':
+      'import {b} from "../src/b.js";import {c} from "../src/c.js";export function testExclusive(){return !(b && c);}',
+  });
+  onTestFinished(github.cleanup);
+  github.bindings[0].checks = 'typescript-v1';
+  githubBindings.push(...github.bindings);
+  const dispatcher = f.make({ githubAccess: github.access });
+  f.dispatch.repository = dispatcher.repository;
+  f.dispatch.integrate = dispatcher.integrate;
+  f.execute.mockImplementation(async (payload, { store, env }) => {
+    const {
+      workspaceDir,
+      executionId,
+      stageInstanceId,
+      stageCallbackId,
+      orchestratorRunId,
+      unitSlug,
+    } = payload;
+    if (!unitSlug)
+      await savePlanSession(store, env, {
+        executionId,
+        stageInstanceId,
+        ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
+      });
+    if (unitSlug)
+      await writeFile(
+        join(workspaceDir, 'src', unitSlug + '.ts'),
+        'export const ' + unitSlug + '=true;',
+      );
+    await store.updateStageState({
+      executionId,
+      stageInstanceId,
+      ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
+      state: 'SUCCEEDED',
+    });
+    return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+  });
+  const { settle, processJobs, publishPlan } = parallelSteps(f);
+  await f.start();
+  await settle();
+  await processJobs();
+  await publishPlan();
+  expect(await settle()).toBe('WAITING');
+  await f.answer('approve');
+  await settle();
+  await processJobs();
+  expect(await settle()).toBe('WAITING');
+  await f.answer('approve');
+  await settle();
+  await f.answer('autonomous');
+  await settle();
+  await processJobs();
+  expect(await settle()).toBe('FAILED');
+  expect((await f.read()).failureReason).toContain('test_failed');
+  const { rows } = await pool.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND starts_with(record_key,'INTENT_CHECK#')",
+    [f.executionId],
+  );
+  const evidence = rows.map((r) => r.data);
+  expect(
+    evidence.filter((e) => e.target === 'unit' && e.report.result.status === 'passed'),
+  ).toHaveLength(3);
+  expect(evidence.filter((e) => e.report.result.status === 'test_failed')).toMatchObject([
+    { target: 'integrated' },
+  ]);
+  const branch = intentGitBranch(f.scope);
+  const flags = ['b', 'c'].map((name) =>
+    github.git(repo, ['show', branch + ':src/' + name + '.ts']),
+  );
+  expect(flags.filter((text) => text.includes('true'))).toHaveLength(1);
+  expect(f.execute).toHaveBeenCalledTimes(4);
+}, 30000);
+
 it.for([false, true])(
   'joins signed isolated lanes and restores downstream work with GitHub %s',
   async (hosted, { onTestFinished }) => {
@@ -1083,52 +1217,17 @@ it.for([false, true])(
         expect(plan.units.some((u) => u.slug === unitSlug)).toBe(true);
         for (const dir of dirs) await writeFile(join(dir, unitSlug), unitSlug);
       } else if (stageId === f.placements[0].stageId) {
-        const thread = randomUUID(),
-          sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
-        await mkdir(sessions);
-        await writeFile(
-          join(sessions, 'rollout-' + thread + '.jsonl'),
-          JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
-        );
-        await store.updateStageState({
-          ...input,
-          state: 'RUNNING',
-          cli: 'codex',
-          cliSessionId: thread,
-        });
+        await savePlanSession(store, env, input);
         for (const dir of dirs) await writeFile(join(dir, 'plan'), 'reviewed');
       }
       await store.updateStageState({ ...input, state: 'SUCCEEDED' });
       return { ok: true, state: 'SUCCEEDED', stageInstanceId };
     });
-    async function settle() {
-      for (let i = 0; i < 30; i++) {
-        const outcome = await f.step();
-        if (outcome.state !== 'RUNNING') return outcome.state;
-      }
-      throw new Error('Controller failed to settle');
-    }
-    async function processJobs() {
-      for (let i = 0; i < 60; i++) {
-        const result = await f.tick();
-        if (result === 'idle') return;
-        if (result === 'pending') await new Promise((resolve) => setTimeout(resolve, 15));
-      }
-      throw new Error('Isolated worker did not finish');
-    }
+    const { settle, processJobs, publishPlan } = parallelSteps(f);
     await f.start();
     if (hosted) expect(await settle()).toBe('WAITING');
     await processJobs();
-    const dag = [
-      '```yaml',
-      'units:',
-      ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
-      '```',
-    ].join('\n');
-    await platform.knowledge.createArtifact(f.scope, {
-      ...sampleArtifact('dag', f.worker().stageInstanceId, dag),
-      artifactType: 'unit-of-work-dependency',
-    });
+    await publishPlan();
     expect(await settle()).toBe('WAITING');
     await f.answer('approve');
     await settle();
