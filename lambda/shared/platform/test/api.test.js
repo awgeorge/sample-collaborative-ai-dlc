@@ -725,6 +725,34 @@ it('authors blocks only as a platform administrator and preserves pinned history
   ).toBe(405);
 });
 
+it('looks up recent issue matches by intent ID across statuses within one space', async () => {
+  const accessToken = await token(randomUUID());
+  const project = (await call('/projects', accessToken, 'POST', { name: 'Issue lookup' })).body;
+  const source = { bindingId: 'b1', resourceType: 'issue', resourceId: '9' };
+  const ids = [];
+  for (const status of ['SUCCEEDED', 'RUNNING', 'CANCELLED', 'FAILED']) {
+    const intentId = randomUUID();
+    ids.push(intentId);
+    await platform.execution.createExecution({
+      projectId: project.id,
+      intentId,
+      executionId: randomUUID(),
+      status,
+      startedAt: `2026-01-0${ids.length}T00:00:00.000Z`,
+      source,
+    });
+  }
+  const path = `/projects/${project.id}/intents?sourceBindingId=b1&sourceResourceType=issue&sourceResourceId=9`;
+  const result = await call(path, accessToken);
+  expect(result.status).toBe(200);
+  expect(result.body.items.map((item) => item.id)).toEqual([ids[1], ids[0]]);
+  const recent = await platform.execution.listRecentProjectExecutionSummaries({
+    projectId: project.id,
+    limit: 2,
+  });
+  expect(recent.items.map((item) => item.intentId)).toEqual([ids[3], ids[2]]);
+});
+
 it('reads recorded execution history through shared DTOs without exposing authority or enabling recovery', async () => {
   const accessToken = await token(randomUUID());
   const project = (await call('/projects', accessToken, 'POST', { name: 'Stored history' })).body;

@@ -2542,10 +2542,31 @@ it('offers only approved GitHub issues to members and pins the verified source a
     status: 201,
     body: { source: { ...source, provider: 'github-issues' } },
   });
+  const lookup =
+    path +
+    '?' +
+    new URLSearchParams({
+      sourceBindingId: source.bindingId,
+      sourceResourceType: source.resourceType,
+      sourceResourceId: source.resourceId,
+    });
+  expect((await api(other)(lookup)).status).toBe(403);
+  expect((await call(path + '?sourceBindingId=' + source.bindingId)).status).toBe(400);
+  const matches = await call(lookup);
+  expect(matches).toMatchObject({
+    status: 200,
+    body: { complete: true, items: [{ id: draft.body.id, title: 'Seed', status: 'DRAFT' }] },
+  });
+  expect(matches.body.items[0]).not.toHaveProperty('prompt');
+  expect(matches.body.items[0]).not.toHaveProperty('source');
+  expect(
+    (await call(lookup.replace('sourceResourceId=9', 'sourceResourceId=10'))).body.items,
+  ).toEqual([]);
   const item = path + '/' + draft.body.id;
   const patch = (ifDraftRevision, fields) => call(item, 'PATCH', { ifDraftRevision, ...fields });
   expect((await patch(0, { source: { ...source, nodeId: 'fake' } })).status).toBe(400);
   expect((await patch(0, { source: null })).body.source).toBeNull();
+  expect((await call(lookup)).body.items).toEqual([]);
   expect((await patch(1, { source })).body.source).toMatchObject(source);
   expect(
     (await patch(2, { configuration: { kind: 'aidlc', initial: true } })).body.source,

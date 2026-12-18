@@ -521,6 +521,22 @@ export function createPostgresExecutionRepository(
         )
       ).rows.map(value);
     },
+    async listRecentProjectExecutionSummaries({ projectId, limit = 200 }) {
+      requireIdentifier(projectId, 'projectId');
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+        throw new PlatformError('INVALID_LIMIT', 'Limit must be 1-1000');
+      const { rows } = await pool.query(
+        `SELECT data->'intentId' AS "intentId", status, started_at AS "startedAt",
+                data->'source' AS source, data->'title' AS title,
+                data->'updatedAt' AS "updatedAt", data->'completedAt' AS "completedAt",
+                data->'currentStage' AS "currentStage", data->'pendingHumanTaskId' AS "pendingHumanTaskId",
+                data->'resumeRequired' AS "resumeRequired"
+         FROM executions WHERE project_id=$1
+         ORDER BY started_at DESC, execution_id DESC LIMIT $2`,
+        [projectId, limit],
+      );
+      return { items: rows, complete: true };
+    },
     async listProjectExecutionsPage({ projectId, status = null, limit = 50, cursor }) {
       requireIdentifier(projectId, 'projectId');
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)

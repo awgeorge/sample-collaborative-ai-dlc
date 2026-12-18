@@ -1,6 +1,7 @@
 import { MAX_ATTACHMENT_BYTES } from '../intent-attachment-keys.js';
 import { randomUUID } from 'node:crypto';
 import { mapIntent, mapSteering } from '../intent-dto.js';
+import { lookupIntentSource } from '../intent-source-lookup.js';
 import { artifactHistoryDto, artifactVersionDto } from '../artifact-dto.js';
 import { spacePermissions } from '../space-role-policy.js';
 import { projectInput, projectRepositories } from './project-input.js';
@@ -254,6 +255,12 @@ export function createApplicationHttp({
         return result(intentDto(meta), 201);
       }
       if (method === 'GET') {
+        const lookup = await lookupIntentSource({
+          store: platform.execution,
+          projectId,
+          query: Object.fromEntries(params),
+        });
+        if (lookup) return lookup;
         const status = params.get('status') || null;
         if (params.get('paged') === '1') {
           let cursor;

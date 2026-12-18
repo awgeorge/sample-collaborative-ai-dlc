@@ -226,6 +226,7 @@ import {
   prepareAgentInvocation,
 } from '../shared/agent-credential-service.js';
 import { mapIntent, mapSteering } from '../shared/intent-dto.js';
+import { lookupIntentSource } from '../shared/intent-source-lookup.js';
 import { readIntentOutputs } from '../shared/intent-output-view.js';
 import {
   mapCompose,
@@ -7509,43 +7510,11 @@ const decodeIntentListToken = (token) => {
 const handleListIntents = async ({ event, projectId, response }) => {
   // GET list — META rows for the project, in GSI1 order (grouped by status).
   const query = event.queryStringParameters ?? {};
-  const sourceFields = ['sourceBindingId', 'sourceResourceType', 'sourceResourceId'];
-  if (sourceFields.some((field) => query[field] !== undefined)) {
-    if (sourceFields.some((field) => typeof query[field] !== 'string' || !query[field].trim())) {
-      return response(400, { error: 'Source binding, resource type and resource ID are required' });
-    }
-    const { items, complete } = await store.listRecentProjectExecutionSummaries({
-      projectId,
-      limit: 200,
-    });
-    if (!complete) logger.warn('Issue duplicate lookup returned partial results', { projectId });
-    const matches = items.filter(
-      (meta) =>
-        meta.status !== 'CANCELLED' &&
-        meta.status !== 'FAILED' &&
-        meta.source?.bindingId === query.sourceBindingId &&
-        meta.source.resourceType === query.sourceResourceType &&
-        meta.source.resourceId === query.sourceResourceId,
-    );
-    const summaryFields = [
-      'id',
-      'title',
-      'status',
-      'createdAt',
-      'updatedAt',
-      'completedAt',
-      'currentStage',
-      'pendingHumanTaskId',
-      'resumeRequired',
-    ];
-    return response(200, {
-      items: matches.map((meta) => {
-        // Reuse the DTO mapper, including its removal of resume callback IDs.
-        const intent = mapIntent(meta);
-        return Object.fromEntries(summaryFields.map((field) => [field, intent[field]]));
-      }),
-      complete,
-    });
+  const lookup = await lookupIntentSource({ store, projectId, query });
+  if (lookup) {
+    if (lookup.body.complete === false)
+      logger.warn('Issue duplicate lookup returned partial results', { projectId });
+    return response(lookup.status, lookup.body);
   }
   const status = query.status || null;
   // Without paged=1 the response stays the first 100 rows as a bare array,
