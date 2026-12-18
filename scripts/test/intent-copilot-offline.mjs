@@ -10,9 +10,19 @@ import test from 'node:test';
 import { createCopilotCredentialSession } from '../../lambda/agentcore/cli/copilot-credentials.js';
 import { governedCopilot } from '../../lambda/agentcore/cli/governed-copilot.js';
 import { prepareCopilotConversation } from '../../lambda/agentcore/cli/copilot-store.js';
-import { governedTools } from '../../lambda/shared/platform/intent-session.js';
+import { governedStageTools } from '../../lambda/shared/platform/intent-session.js';
 
-test('the pinned offline CLI offers only governed tools and resumes in a fresh home', async (t) => {
+test('the pinned offline CLI offers only governed tools and resumes in a fresh home', (t) =>
+  exercise(t, false));
+test('the pinned offline CLI allows the scoped issue reader while denying general reads', (t) =>
+  exercise(t, true));
+
+async function exercise(t, hasFiles) {
+  const governedTools = governedStageTools(hasFiles);
+  const operation = hasFiles ? 'read_attachment' : 'send_output';
+  const input = hasFiles
+    ? { attachmentId: '11111111-2222-4333-8444-555555555555' }
+    : { content: 'local' };
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'offline-intent-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   const requests = [];
@@ -28,7 +38,7 @@ test('the pinned offline CLI offers only governed tools and resumes in a fresh h
       index: 0,
       id: 'call_fixture',
       type: 'function',
-      function: { name: 'aidlc-send_output', arguments: JSON.stringify({ content: 'local' }) },
+      function: { name: 'aidlc-' + operation, arguments: JSON.stringify(input) },
     };
     for (const [delta, reason] of [
       [{ role: 'assistant', ...(invoke ? { tool_calls: [tool] } : { content: text }) }, null],
@@ -83,9 +93,9 @@ exec ${sandbox} "$(dirname "$0")/copilot" "$@"
       if(id==null)return;
       const result=method==='initialize'
         ? {protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'aidlc',version:'1'}}
-        : method==='tools/call' && params.name==='send_output' && params.arguments.content==='local'
+        : method==='tools/call' && params.name==='${operation}' && JSON.stringify(params.arguments)===${JSON.stringify(JSON.stringify(input))}
         ? {content:[{type:'text',text:'fixture accepted'}]}
-        : {tools:${JSON.stringify([...governedTools, 'unrelated'])}.map(name=>({name,description:name,inputSchema:{type:'object',properties:{content:{type:'string'}}}}))};
+        : {tools:${JSON.stringify([...governedTools, 'unrelated'])}.map(name=>({name,description:name,inputSchema:{type:'object',properties:{${Object.keys(input)[0]}:{type:'string'}}}}))};
       console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
     });
   `,
@@ -127,6 +137,7 @@ exec ${sandbox} "$(dirname "$0")/copilot" "$@"
         session,
         model,
         sessionId: cliSessionId,
+        hasFiles,
         usageBaseline: state.usageBaseline,
       });
       const messages = [];
@@ -152,7 +163,7 @@ exec ${sandbox} "$(dirname "$0")/copilot" "$@"
       sink.flush();
       assert.equal(messages.at(-1), text);
       if (turn === 'first')
-        assert.ok(messages.some((message) => message.includes('send_output: completed')));
+        assert.ok(messages.some((message) => message.includes(operation + ': completed')));
       if (cliSessionId) assert.equal(driver.observed(), cliSessionId);
       cliSessionId = driver.observed();
       await state.save(cliSessionId, driver.usage());
@@ -180,4 +191,4 @@ exec ${sandbox} "$(dirname "$0")/copilot" "$@"
       (message) => message.role === 'assistant' && message.content === text,
     ),
   );
-});
+}
