@@ -92,7 +92,8 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
-  restricted worker egress and private endpoints. The manual release workflow
+  restricted worker egress, stopped Functions sites, private endpoints and
+  dedicated task hub storage. The manual release workflow
   binds the worker and three ZIPs to one candidate, checks the stopped sites
   and journals uploads. Hosted execution stays disabled.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
@@ -151,9 +152,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Intent site, identity and task hub provisioning, automated drain checks,
-  activation and rollback, hosted Codex token integration and end-to-end
-  agent execution with live providers.
+- Automated intent drain checks, activation and rollback, hosted Codex
+  token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, new-intent pin capture, parallel
@@ -202,7 +202,11 @@ covers the image build context, three separate ZIPs and opt-in private
 endpoints. Use the runtime version from the generated context and pin the
 published image independently. The [private pool and release guide](docs/development/azure-platform.md#private-intent-pool-and-release)
 covers the Terraform inputs, protected environments and stopped-site retries.
-The infrastructure expects existing private sites, identities and hub storage.
+For new installations the [managed Functions and hub guide](docs/development/azure-platform.md#managed-intent-functions-and-task-hub)
+covers the two provisioning passes. Bootstrap with `intent_host`, then pin
+the returned site names and hub account alongside the approved worker.
+Existing external sites keep their original binding when this option is
+absent. SQL grants, consent integration and activation remain separate.
 The controller has no HTTP start route.
 
 The [governed Copilot guide](docs/development/azure-platform.md#governed-copilot-intent-stages)
@@ -300,6 +304,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Private intent hosting through `dca91b8b` passed 48 mocked Azure Terraform
+plans, 100 focused packaging and release tests and four host tests on
+2026-12-18. The host tests used disposable loopback PostgreSQL 17.7 with
+the platform migrations and a focused Vitest configuration because Docker
+was unavailable. Managed and external deployment settings passed startup
+and publication checks. Live DNS, VNet routing, RBAC, deployment and
+Durable storage initialization still need qualification.
 
 Intent release automation through `95e0a760` passed 110 focused tooling
 tests and 35 Terraform mock plans on 2026-12-18. Local checks loaded isolated

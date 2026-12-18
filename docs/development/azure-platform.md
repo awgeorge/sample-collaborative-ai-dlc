@@ -623,7 +623,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection, intent site and hub provisioning, parallel
+execution-integrated release selection, intent activation and rollback, parallel
 scheduling, rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
@@ -1075,7 +1075,8 @@ job to queued.
 
 The local tests use PostgreSQL, Azurite, a loopback worker and a simulated
 pool. The shipped API keeps this host disabled. The hosted profile below
-requires a separately provisioned pool and private Functions sites.
+uses a dedicated pool and private Functions sites, with optional Terraform
+provisioning for both.
 
 ### Hosted intent packages and private endpoints
 
@@ -1095,10 +1096,11 @@ artifacts separately from the public API and Quorum release.
    Keep public access disabled, HTTPS required and request bodies and authorization
    headers out of telemetry. The controller registers only Durable functions
    and timers. The gateway and broker authenticate each POST inside the handler.
-3. With private Function Apps named `<name>-intent-gateway` and
-   `<name>-intent-broker` already provisioned in the platform resource group,
-   the optional Azure Terraform input `intent_private_endpoints` takes their
-   generated default hostnames as `gateway` and `broker`. The plan adds two
+3. [Provision private intent sites](#managed-intent-functions-and-task-hub)
+   or use existing private apps named `<name>-intent-gateway` and
+   `<name>-intent-broker` in the platform resource group. Supply their
+   generated default hostnames as `gateway` and `broker` in the Terraform
+   input `intent_private_endpoints`. The plan adds two
    site endpoints and shares the Functions private DNS zone with Quorum.
    The endpoint checks require approval and matching private A records.
    Use `intent_endpoint_settings` for `INTENT_GATEWAY_ORIGIN` and
@@ -1106,7 +1108,7 @@ artifacts separately from the public API and Quorum release.
    for TLS. The worker accepts only RFC 1918 IPv4 destinations on these
    connections. Verify private DNS from the session network. The
    [intent release](#private-intent-pool-and-release) adds the pool and a
-   separate controller endpoint. App creation and activation stay separate.
+   separate controller endpoint. All sites stay stopped during provisioning.
 
 **Worker.** Configure the two origins and `INTENT_SESSION_PUBLIC_KEY`
 (base64 DER SubjectPublicKeyInfo for the pinned P-256 key). The image sets
@@ -1150,6 +1152,71 @@ for the artifacts container and the platform's `ENTRA_TENANT_ID` and
   other identities. Existing standalone broker installations can continue
   using their original settings until the two origins are configured.
 
+### Managed intent Functions and task hub
+
+For a new installation, the optional `intent_host` input in `infra/azure`
+creates three private Flex Consumption sites. Each gets a Linux FC1 plan, a
+user-assigned identity, a delegated subnet, private host storage and its
+own deployment container. The sites run Node 22 with HTTPS required,
+public access and basic publishing authentication disabled. Terraform
+keeps the sites stopped and their role flags set to `false`.
+
+**Existing sites.** Leave `intent_host` unset to retain externally managed
+sites, storage, identities and the existing release binding. Enabling it
+declares new resources with fixed names. It does not import existing sites
+or migrate a running hub. Review ownership and retention before any change.
+
+**First pass.** Configure only the host input for the new sites. Omit
+`intent_private_endpoints`, `intent_pool` and `intent_applications` until Azure
+returns the default hostnames. The image publisher can be configured
+independently. For example, a deployment with a primary `10.240.0.0/20` VNet
+could reserve the following additional range after checking connected networks.
+
+```hcl
+intent_host = {
+  integration_address_space = "10.241.0.0/24"
+  max_instances             = 8
+  partition_count           = 4
+}
+```
+
+The added private /24 keeps the original subnets in place. Three /26
+[integration subnets](https://learn.microsoft.com/en-us/azure/azure-functions/functions-networking-options)
+isolate the controller, gateway and broker. The instance limit
+applies to each site. The hub supports 1–16 partitions and defaults to
+four. Retain `intent_host_bootstrap` for the next pass. Its values contain
+only hostnames and the hub account name. Use the names and object IDs in
+`intent_database_principals` for separate PostgreSQL Entra provisioning
+and scoped grants. Terraform does not run migrations or grant SQL access.
+
+**Second pass.** Retain `intent_host`. Set `intent_private_endpoints` from
+the matching bootstrap field. Use the returned `controller_hostname` and
+`storage_account` in `intent_applications`. Supply the rest of the
+[release inputs](#private-intent-pool-and-release), including the approved
+pool, in this same pass. The site and SCM private records must resolve to
+the [approved endpoint IP](https://learn.microsoft.com/en-us/azure/app-service/overview-private-endpoint#kuduscm-endpoint)
+for each managed site. The release binding and
+the sites use the same settings. Publication rechecks each site's plan,
+subnet, identity and package container before sending ZIPs.
+
+The distinct `<name>ijobs` account provides private Blob, Queue and Table
+endpoints for `IntentStorage`. Only the controller receives contributor
+[roles on those services](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-configure-managed-identity).
+The Durable extension initializes hub data when
+the controller first runs. Changing a hub or its partitioning requires a
+coordinated migration. Preserve the original route and storage until
+running and parked work has been resolved. Terraform protects the managed
+storage accounts against destruction.
+
+The controller can write checkpoints in the artifacts container and the
+gateway can read the pinned library. Only the intent broker receives user
+token read access among the three hosts. It shares the private token vault
+with Quorum when both are present. The separate consent broker remains
+responsible for writing tokens. An intent-only installation still needs
+consent integration before live use. With restricted worker egress enabled,
+the Functions subnets receive separate HTTPS rules for Entra discovery
+and the extension bundle CDN. They receive no worker Copilot rule.
+
 ### Private intent pool and release
 
 The manual **Intent Release** workflow prepares one immutable candidate and
@@ -1172,11 +1239,13 @@ work and verify session cleanup. Keep the original profile available until then.
    deployment identities. Run `worker` with the prepare run ID. This checks
    the private registry, uploads a missing `intent-worker` digest without a
    tag and reads the approved manifest back.
-3. **Provision the private route.** Supply the two `intent_private_endpoints`
-   hostnames and three existing user-assigned identities named
-   `<name>-intent-<role>` in the platform resource group. Pass the approved
+3. **Provision the private route.** For [managed hosts](#managed-intent-functions-and-task-hub),
+   complete the first pass and combine steps 3 and 4 in the second pass.
+   For external hosts supply the two `intent_private_endpoints` hostnames
+   and provide three user-assigned identities named `<name>-intent-<role>`
+   in the platform resource group. Pass the approved
    `worker_digest` and `runtime_version` together in `intent_pool`, plus
-   `max_sessions` and optional `copilot_egress`. The last eighth of the VNet
+   `max_sessions` and optional `copilot_egress`. The last eighth of the primary VNet range
    hosts a dedicated internal Container Apps environment with private DNS,
    zero ready sessions and a 600-second cooldown. The registry pull identity
    has lifecycle `None`. Only the controller gets session execution and
@@ -1185,12 +1254,11 @@ work and verify session cleanup. Keep the original profile available until then.
    `controller_hostname`, `hub_name`, `storage_account`, `workflow_version`,
    `runtime_profile` and `oauth_client_id`. This adds the controller private
    endpoint, the private versioned `intent-releases` container and a
-   deployer grant for reading and writing journal blobs. Configure the three
-   existing private Node 22 Flex sites with their corresponding
-   `intent_deployment.settings` entries, including the disabled role flags.
-   Each site needs its own identity for host and deployment storage. Provide
-   those endpoints, private networking, dedicated hub storage, database grants,
-   artifact permissions and the token vault separately.
+   deployer grant for reading and writing journal blobs. Terraform configures
+   managed sites directly. For external hosts apply the corresponding
+   `intent_deployment.settings` entries, including disabled role flags, and
+   provide private networking, host and hub storage, per-site identities,
+   artifact permissions and the token vault. Both paths require SQL grants.
 5. **Publish ZIPs.** Select `applications` with the same prepare run ID.
    The deployer needs registry read, pool and site inspection, app settings
    read, private SCM publication and operation status access. It verifies
@@ -2306,8 +2374,8 @@ session-scoped query cache.
 | Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image and private endpoints, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                           |
-| Missing implementation, not merely an unrun cloud check          | Intent site and hub provisioning, automated intent drain and rollback, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                  |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub and endpoints, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                          |
+| Missing implementation, not merely an unrun cloud check          | Automated intent drain, activation and rollback, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                        |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
