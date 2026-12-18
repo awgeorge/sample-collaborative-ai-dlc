@@ -480,7 +480,10 @@ async function hosted(t) {
       if (pathname.includes('/sessionPools/'))
         return pools.get(pathname.split('/').at(-1))(url, request);
       const target = targets.find((name) => pathname.startsWith(binding.sites[name]));
-      if (!target && request.cache === 'no-store') return guard.scan(url, request);
+      if (!target && request.cache === 'no-store') {
+        faults.duringScan?.();
+        return guard.scan(url, request);
+      }
       if (!target) return fetcher(url, request);
       const role = target.split('-').at(-1);
       const suffix = pathname.slice(binding.sites[target].length);
@@ -792,4 +795,23 @@ test('a registered maintenance identity cannot be silently dropped from the rele
   const { first, stage } = await hosted(t);
   delete first.apps.binding.drain_client_id;
   await assert.rejects(stage(first, 'applications'), /drain route/);
+});
+
+test('rechecks site settings after long scans and registrations before opening admission', async (t) => {
+  const { first, stage, writes, settings, faults, state, running } = await hosted(t);
+  faults.duringScan = () => {
+    if (writes.length === 1) settings()[targets[0]].EXTRA = 'drift';
+  };
+  await assert.rejects(stage(first, 'activate'), /private intent settings/);
+  assert.deepEqual(writes, ['settings broker']);
+  assert.equal(state.row.active, null);
+  assert.equal(settings()[targets[0]].AZURE_INTENT_BROKER_ENABLED, 'true');
+  delete settings()[targets[0]].EXTRA;
+  faults.duringScan = () => {
+    if (running.size === 3) faults.missing = 'gateway';
+  };
+  await assert.rejects(stage(first, 'activate'), /registration mismatch/);
+  assert.equal(running.size, 0);
+  assert.equal(state.row.active, null);
+  assert.deepEqual(settings(), first.apps.binding.settings);
 });

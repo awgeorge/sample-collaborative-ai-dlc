@@ -398,11 +398,7 @@ export async function publishIntentRelease({
       completed: plan.completed,
       resume: plan.resume,
       supersede: plan.supersede,
-      async checkpoint(entries) {
-        // Do not delay recording an accepted operation ID.
-        if (entries.at(-1)?.operation === null && drain) await verifyStopped();
-        await plan.checkpoint(entries);
-      },
+      checkpoint: plan.checkpoint,
       verifyInventory: verifyStopped,
       verifyIntentSite(target, site, settings) {
         verifyLiveHost(binding, target, site, settings);

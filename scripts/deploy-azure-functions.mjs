@@ -288,7 +288,10 @@ export async function deployAzureFunctions({
         // Check before the submission marker. Never delay recording an
         // accepted ID or leave a null marker for a failed drain check.
         if (verifyDrain) await verifyDrainedSites();
-        if (verifyIntentSite) await stopped();
+        if (verifyIntentSite) {
+          await verifyInventory?.();
+          await stopped();
+        }
         await checkpoint([...operations, { target, operation: null }]);
       },
     });

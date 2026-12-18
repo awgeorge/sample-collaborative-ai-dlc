@@ -40,9 +40,10 @@ export function intentSiteControls({ binding, source, request, verifyHost, wait 
     if (!beforeWrite) return response.json();
   }
 
-  async function inspect(site) {
+  async function inspect(site, polling = false) {
     const resource = await arm(site);
     const state = resource.properties?.state;
+    if (polling && ['Starting', 'Stopping'].includes(state)) return;
     if (!['Running', 'Stopped'].includes(state)) throw new Error('Unsettled intent host state');
     scmHost(site, resource, state);
     const settings = (await arm(site, '/config/appsettings/list', 'POST')).properties;
@@ -81,39 +82,55 @@ export function intentSiteControls({ binding, source, request, verifyHost, wait 
 
   async function settled(site, running, enabled, route) {
     for (let i = 0; i < 30; i++) {
-      const current = await inspect(site);
+      const current = await inspect(site, true);
       if (
-        current.running === running &&
+        current?.running === running &&
         current.enabled === enabled &&
         current.route === route &&
         (!running || (await checkFunctions(site)))
       )
-        return;
+        return current;
       await wait(2000);
     }
     throw new Error('Intent site did not reach the requested state');
   }
 
-  async function configure(site, route, enabled, guard) {
+  // A full inventory scan may take longer than a site transition. Check
+  // again immediately before sending credentials and a replacement map.
+  function guardSite(site, before, guard) {
+    return async () => {
+      await guard();
+      const after = await inspect(site);
+      if (
+        after.running !== before.running ||
+        after.enabled !== before.enabled ||
+        after.route !== before.route
+      )
+        throw new Error('Intent site changed during drain verification');
+    };
+  }
+
+  async function configure(site, before, route, enabled, guard) {
+    if (before.running) throw new Error('Controller or peer is still running');
     await arm(
       site,
       '/config/appsettings',
       'PUT',
       { ...route.settings[site.target], [site.flag]: String(enabled) },
-      guard,
+      guardSite(site, before, guard),
     );
-    await settled(site, false, enabled, route);
+    return settled(site, false, enabled, route);
   }
 
   async function stop(guard) {
     // Disable the only dispatcher before taking either peer away.
     for (const site of sites.toReversed()) {
-      const { running, enabled, route } = await inspect(site);
-      if (running) {
-        await arm(site, '/stop', 'POST', undefined, guard);
-        await settled(site, false, true, route);
+      let current = await inspect(site);
+      if (current.running) {
+        await arm(site, '/stop', 'POST', undefined, guardSite(site, current, guard));
+        current = await settled(site, false, true, current.route);
       }
-      if (enabled) await configure(site, route, false, guard);
+      if (current.enabled) await configure(site, current, current.route, false, guard);
     }
     await verifySites(false);
   }
@@ -139,20 +156,20 @@ export function intentSiteControls({ binding, source, request, verifyHost, wait 
 
   async function start(guard) {
     for (const site of sites) {
-      const current = await inspect(site);
+      let current = await inspect(site);
       if (current.route !== binding) throw new Error('Unexpected activation route');
-      if (!current.enabled) await configure(site, binding, true, guard);
-      if (!current.running) await arm(site, '/start', 'POST', undefined, guard);
+      if (!current.enabled) current = await configure(site, current, binding, true, guard);
+      if (!current.running)
+        await arm(site, '/start', 'POST', undefined, guardSite(site, current, guard));
       await settled(site, true, true, binding);
     }
-    await verifySites(true);
   }
 
   async function switchController(guard) {
     const site = sites.at(-1);
     const current = await inspect(site);
     if (current.running || current.enabled) throw new Error('Controller is not stopped');
-    if (current.route !== binding) await configure(site, binding, false, guard);
+    if (current.route !== binding) await configure(site, current, binding, false, guard);
   }
 
   return { verifySites, verifyOperations, start, stop, switchController };
@@ -186,6 +203,8 @@ export async function manageIntentSites({ stage, from, controls, plan, drain, ve
       await controls.start(guard);
       await controls.verifyOperations(plan.resume);
       await guard();
+      await controls.verifySites(true);
+      await plan.verifyVersion();
     } catch (error) {
       // Admission is still closed. Make a partial start resumable even
       // if Azure is unavailable during compensating shutdown.
