@@ -2290,3 +2290,47 @@ it('keeps simultaneous lane files separate and removes retired attempts from wor
     (await platform.execution.getHumanTask(f.scope.intentId, b.humanTaskId)).attachments,
   ).toMatchObject([{ attachmentId: file.attachmentId }]);
 });
+
+it('rechecks the answering member after a Blob write and retires unclaimed content', async ({
+  onTestFinished,
+}) => {
+  const f = await questionFiles(onTestFinished);
+  const { projectId } = f.scope;
+  const [file] = (await f.reserve(1)).body.uploads;
+  let ref;
+  f.put.mockImplementationOnce(async (...args) => {
+    const stored = await f.blobs.put(...args);
+    ref = stored.ref;
+    await platform.membership.change({
+      spaceId: projectId,
+      userId: f.userId,
+      actorId: owner,
+      role: null,
+      before: await platform.membership.get(projectId, f.userId),
+      action: 'member-removed',
+    });
+    return stored;
+  });
+  expect((await f.call(file.url, 'PUT', 'notes', file.contentType)).status).toBe(403);
+  const remaining = api(owner, true, f.host);
+  expect((await remaining(f.path)).body.attachments).toEqual([]);
+  expect((await remaining(f.base + '?download=' + file.attachmentId)).status).toBe(404);
+  f.advance(301000);
+  await f.host.controllerActivities.intentWorkflow.files.cleanup();
+  await expect(f.blobs.get(f.scope, ref)).rejects.toMatchObject({
+    code: 'BLOB_REFERENCE_UNAVAILABLE',
+  });
+});
+
+it('keeps previously launched hosted runs text-only until a new controller run takes ownership', async ({
+  onTestFinished,
+}) => {
+  const f = await questionFiles(onTestFinished);
+  await pool.query("UPDATE executions SET data=data-'gateAttachmentsRunId' WHERE execution_id=$1", [
+    f.scope.intentId,
+  ]);
+  expect((await f.call(f.resource)).body.intent.gateAttachmentsSupported).toBe(false);
+  expect((await f.reserve(0)).status).toBe(409);
+  expect((await f.answer([randomUUID()])).status).toBe(409);
+  expect((await f.answer([])).status).toBe(200);
+});

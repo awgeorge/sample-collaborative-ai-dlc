@@ -482,6 +482,7 @@ it('rejects source-host issue reservations and pinned Blob references in portabl
   for (const record of [
     { sk: 'ISSUE-FILE#' + randomUUID(), cleanupAfter: new Date().toISOString() },
     { sk: 'INTENT#' + randomUUID(), plan: { issueFiles: [{ ref: 'private-reference' }] } },
+    { sk: 'INTENT_JOB#' + randomUUID(), answerFiles: [{ ref: 'private-answer' }] },
   ]) {
     const copy = structuredClone(bundle);
     copy.datasets.processRecords.push({
@@ -489,7 +490,7 @@ it('rejects source-host issue reservations and pinned Blob references in portabl
       record_key: record.sk,
       data: { executionId: scope.intentId, ...record },
     });
-    expect(() => validateHistoryBundle(reseal(copy))).toThrow(/issue files must remain/);
+    expect(() => validateHistoryBundle(reseal(copy))).toThrow(/intent files must remain/);
   }
 });
 

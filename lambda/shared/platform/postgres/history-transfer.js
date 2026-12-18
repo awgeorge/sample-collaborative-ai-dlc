@@ -488,10 +488,14 @@ export function validateHistoryBundle(bundle) {
   for (const row of d.processRecords) {
     equal(row.data?.executionId, row.execution_id, 'process scope');
     equal(row.data?.sk, row.record_key, 'process record key');
-    // An issue file carries a deployment-local Blob reference or a cleanup
-    // reservation. Neither can be replayed on a historical target.
-    if (row.record_key.startsWith('ISSUE-FILE#') || row.data.plan?.issueFiles?.length)
-      fail('Hosted issue files must remain on their source host', 'ISSUE_FILES_NOT_PORTABLE', 409);
+    // A hosted file carries a deployment-local Blob reference or a cleanup
+    // reservation. Reject individual pins even in an incomplete bundle.
+    if (
+      row.record_key.startsWith('ISSUE-FILE#') ||
+      row.data.plan?.issueFiles?.length ||
+      (row.record_key.startsWith('INTENT_JOB#') && row.data.answerFiles?.length)
+    )
+      fail('Hosted intent files must remain on their source host', 'ISSUE_FILES_NOT_PORTABLE', 409);
   }
   for (const row of [...d.executions, ...d.processRecords])
     walkControl(row.data, () =>
