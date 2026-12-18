@@ -93,7 +93,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 - Opt-in GitHub.com integration for hosted intents. The controller pins source
   commits, publishes approved work to run-specific branches and verifies
   every repository before releasing dependent units. A partial update
-  resumes from its saved progress.
+  resumes from its saved progress. New GitHub plans schedule draft pull
+  requests on success, track merges and conditionally clean up generated
+  branches after all repositories have delivered.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
@@ -157,7 +159,7 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 Implementation details and limits in the
 [implementation guide](docs/development/azure-platform.md) take precedence over
 this abbreviated inventory. For example, application-account retirement does
-not delete an Entra identity; stored PR history is not live delivery integration.
+not delete an Entra identity. Imported PR history remains read-only.
 
 ## Unfinished code versus deferred cloud checks
 
@@ -166,7 +168,7 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, final GitHub pull requests, branch cleanup,
+- Remaining gate kinds and drafts, hosted tracker synchronization,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -180,7 +182,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 Entra browser/API identity, per-user OAuth/Copilot entitlement, Key Vault,
 Blob/Web PubSub, Quorum container isolation and egress, the Linux worker
 build and scan, private ACR and Functions publication, GitHub environment
-protections, infrastructure and managed service integration. Local tests
+protections, GitHub App permissions, PR delivery, branch deletion, infrastructure
+and managed service integration. Local tests
 and mocked Terraform plans do not establish this.
 
 The runtime isolation proof is particularly important: pool-wide management
@@ -211,6 +214,9 @@ supports dashboard starts without repositories or with approved GitHub repositor
 The [GitHub integration guide](docs/development/azure-platform.md#hosted-github-integration-and-merge-recovery)
 covers project bindings, the separate GitHub App signing key, workspace
 limits and recovery after partial publication. The profile defaults off.
+Before enabling [hosted PR delivery](docs/development/azure-platform.md#hosted-github-pull-requests-and-cleanup),
+update GitHub App permissions and reapply the optional drain SQL to count
+active delivery leases.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -330,6 +336,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted GitHub delivery through `b0ba5416` passed 337 focused backend tests
+on loopback PostgreSQL and Azurite, 462 dashboard tests and 25 packaging
+and publication tests on 2026-12-18. The dashboard build passed. Disposable
+Git repositories exercised merge and squash history, concurrent ref updates,
+lost responses and conditional deletion. GitHub HTTP, signing and Durable
+delivery were simulated. No remote branches, pull requests or cloud resources
+were changed.
 
 Hosted GitHub integration through `9c800b77` passed 305 focused platform
 tests on loopback PostgreSQL and Azurite, 451 dashboard tests and 25
