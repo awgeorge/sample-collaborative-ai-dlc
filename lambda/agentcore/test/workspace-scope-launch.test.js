@@ -335,10 +335,18 @@ describe('the places that start a process', () => {
   const agentcore = fileURLToPath(new URL('..', import.meta.url));
   const sources = async () => {
     const entries = await readdir(agentcore, { recursive: true, withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isFile() && /\.m?js$/.test(entry.name))
-      .map((entry) => join(entry.parentPath, entry.name).slice(agentcore.length))
-      .filter((file) => !file.startsWith('test/') && !file.includes('node_modules/'));
+    return (
+      entries
+        .filter((entry) => entry.isFile() && /\.m?js$/.test(entry.name))
+        .map((entry) => join(entry.parentPath, entry.name).slice(agentcore.length))
+        // Worker packaging writes bundled copies of the same sources under .build/.
+        .filter(
+          (file) =>
+            !file.startsWith('test/') &&
+            !file.startsWith('.build/') &&
+            !file.includes('node_modules/'),
+        )
+    );
   };
   const using = async (pattern) => {
     const found = [];
@@ -360,6 +368,13 @@ describe('the places that start a process', () => {
     const exempt = [
       // The version probe at container start: fixed commands, before a mount.
       'cli/discover.js',
+      // The disposable Azure workers run Copilot and filter checkpoint files
+      // with Git in their own containers, without the native workspace mount.
+      'cli/quorum-copilot.js',
+      'intent-checkpoint.js',
+      // The document converter runs inside the gateway proxy, which the
+      // runtime bridge already starts in the workspace scope.
+      'mcp/intent-document.js',
       // These two run inside a scope already: the launcher started them there.
       'sandbox/command.js',
       'sandbox/worker.js',
@@ -370,6 +385,21 @@ describe('the places that start a process', () => {
     expect(await using(/\bscopedCommand\b/)).toEqual(
       [...scoped, 'sandbox/workspace-scope.js'].toSorted(),
     );
+  });
+
+  it('keeps hosted process launchers confined to their workers and proxy', async () => {
+    expect(await using(/\brunQuorumCopilot\b/)).toEqual([
+      'cli/quorum-copilot.js',
+      'quorum-worker.js',
+    ]);
+    expect(await using(/\bcaptureIntentCheckpoint\b/)).toEqual([
+      'intent-checkpoint.js',
+      'intent-worker.js',
+    ]);
+    expect(await using(/\bcreateDocumentReader\b/)).toEqual([
+      'mcp/gateway-proxy.js',
+      'mcp/intent-document.js',
+    ]);
   });
 });
 
