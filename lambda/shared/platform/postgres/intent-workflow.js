@@ -40,6 +40,7 @@ async function signal(db, scope, name, callback) {
 export function createIntentWorkflowRepository({
   binding,
   roles,
+  archiveStageOutputs,
   insertExecution,
   inventory,
   intentLaunch,
@@ -89,13 +90,15 @@ export function createIntentWorkflowRepository({
     });
   }
 
-  async function enqueue(db, scope, meta, plan, launchClientId) {
+  async function enqueue(db, scope, meta, plan, launchClientId, restart) {
     await checkEditWindow(db, meta);
-    const existing = await db.query(
-      "SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%' LIMIT 1",
-      [scope.intentId],
-    );
-    if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+    if (!restart) {
+      const existing = await db.query(
+        "SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%' LIMIT 1",
+        [scope.intentId],
+      );
+      if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+    }
     const copilot =
       meta.agentCli === 'copilot'
         ? await captureIntentCopilot(db, meta, Date.parse(clock()), { launchClientId })
@@ -103,7 +106,16 @@ export function createIntentWorkflowRepository({
     try {
       await put(
         db,
-        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
+        {
+          executionId: scope.intentId,
+          sk: key(scope),
+          scope,
+          plan,
+          index: 0,
+          round: 0,
+          copilot,
+          ...restart,
+        },
         true,
       );
     } catch (error) {
@@ -228,7 +240,7 @@ export function createIntentWorkflowRepository({
         run.callback &&
         (row?.stageCallbackId !== run.callback ||
           row.orchestratorRunId !== scope.orchestratorRunId ||
-          row.attempt !== 0 ||
+          row.attempt !== (run.attempt ?? 0) ||
           row.stageId !== stage.stageId ||
           row.stageInstanceId !== stage.stageInstanceId ||
           row.unitSlug != null)
@@ -242,8 +254,24 @@ export function createIntentWorkflowRepository({
     const { stageId, stageInstanceId, phase } = stage;
     const { executionId, orchestratorRunId } = meta;
     const callback = ids();
+    // Reset rows are installed by the rewind transaction. Only its own
+    // controller may claim them, once, with a fresh callback.
+    const reset =
+      !previous && run.predecessor ? await read(executionId, 'STAGE#' + stageInstanceId, db) : null;
+    if (
+      reset &&
+      (reset.state !== 'PENDING' ||
+        reset.stageCallbackId ||
+        reset.orchestratorRunId !== orchestratorRunId ||
+        reset.stageId !== stageId ||
+        !Number.isSafeInteger(reset.attempt) ||
+        reset.attempt < 1)
+    )
+      throw conditionalFailure();
     const row =
-      previous ?? buildStageRow({ executionId, stageId, stageInstanceId, phase, now: clock() });
+      previous ??
+      reset ??
+      buildStageRow({ executionId, stageId, stageInstanceId, phase, now: clock() });
     // A revision needs fresh worker success. Keep the same attempt,
     // conversation and wait accounting, but clear the previous outcome.
     if (row.state === 'SUCCEEDED')
@@ -260,9 +288,9 @@ export function createIntentWorkflowRepository({
     await put(
       db,
       { ...row, orchestratorRunId, stageCallbackId: callback, callbackClosed: false },
-      !previous,
+      !previous && !reset,
     );
-    await put(db, { ...run, callback, resumeHumanTaskId, dispatched: false });
+    await put(db, { ...run, callback, attempt: row.attempt, resumeHumanTaskId, dispatched: false });
     await saveMeta(db, {
       ...meta,
       status: 'RUNNING',
@@ -307,6 +335,7 @@ export function createIntentWorkflowRepository({
       if (
         row?.stageCallbackId !== callback ||
         row.orchestratorRunId !== meta.orchestratorRunId ||
+        row.attempt !== (run.attempt ?? 0) ||
         row.state !== result.state ||
         row.callbackClosed ||
         (parked
@@ -354,19 +383,12 @@ export function createIntentWorkflowRepository({
     const scope = intentScope(input);
     return current(scope, (context) => abort(context, 'CANCELLED'));
   }
-  async function abort(context, status) {
-    const { db, meta, stage, run } = context;
-    const { scope } = run;
-    if (
-      !['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
-      !(status === 'CANCELLED' && meta.status === 'FAILED')
-    )
-      throw conditionalFailure();
+  async function retireGate({ db, meta, stage, run }, supersededBy) {
     const { executionId, pendingHumanTaskId: id } = meta;
     if (id) {
       const gate = await read(executionId, 'HUMAN#' + id, db);
       if (
-        gate?.orchestratorRunId !== scope.orchestratorRunId ||
+        gate?.orchestratorRunId !== run.scope.orchestratorRunId ||
         gate.stageInstanceId !== stage.stageInstanceId ||
         (gate.stageCallbackId && gate.stageCallbackId !== run.callback)
       )
@@ -376,10 +398,20 @@ export function createIntentWorkflowRepository({
           ...gate,
           status: 'superseded',
           supersededAt: clock(),
-          supersededBy: status === 'CANCELLED' ? 'cancel' : 'worker-failure',
+          supersededBy,
           ...executionTypeStateIndex({ executionId, type: 'HUMAN', state: 'superseded', id }),
         });
     }
+  }
+  async function abort(context, status) {
+    const { meta, run, db } = context;
+    const { scope } = run;
+    if (
+      !['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
+      !(status === 'CANCELLED' && meta.status === 'FAILED')
+    )
+      throw conditionalFailure();
+    await retireGate(context, status === 'CANCELLED' ? 'cancel' : 'worker-failure');
     if (status === 'CANCELLED') await signal(db, scope, 'intent-cancelled');
     else await signal(db, scope, 'intent-stage-completed', run.callback);
     return finish(
@@ -395,12 +427,13 @@ export function createIntentWorkflowRepository({
     const { executionId, orchestratorRunId } = meta;
     if (!run.callback) {
       if (meta.status !== 'CREATED') throw conditionalFailure();
-      for (const skipped of run.plan.skippedStages)
-        await put(
-          db,
-          buildStageRow({ ...skipped, executionId, state: 'SKIPPED', now: clock() }),
-          true,
-        );
+      if (!run.predecessor)
+        for (const skipped of run.plan.skippedStages)
+          await put(
+            db,
+            buildStageRow({ ...skipped, executionId, state: 'SKIPPED', now: clock() }),
+            true,
+          );
       return claim(context);
     }
     if (!['RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
@@ -575,6 +608,11 @@ export function createIntentWorkflowRepository({
     lifecycle:
       intentLaunch &&
       createIntentLifecycle({
+        archiveStageOutputs,
+        enqueue,
+        saveMeta,
+        inventory,
+        retireGate,
         pool,
         ids,
         clock,

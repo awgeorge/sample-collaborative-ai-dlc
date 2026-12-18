@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { filesFromCompatibilityFixture } from '../../aidlc-compatibility.js';
@@ -14,6 +14,10 @@ import { createIntentClient, intentRoute } from '../../../azure-api/intent-clien
 import { azureIntentLaunchConfiguration } from '../../../azure-api/config.js';
 import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { loadIntentPlan } from '../intent-workflow.js';
+
+import { artifact } from './artifact-fixture.js';
+import { createIntentCopilotAuthorization } from '../postgres/intent-copilot.js';
+import { gatewayPolicyDigest } from '../../gateway-grant.js';
 
 const taskHub = { name: 'IntentRunV1', account: 'sampleijobs' };
 const intentLaunch = {
@@ -114,26 +118,28 @@ async function space(workflowId = 'aidlc-v2') {
   return { projectId, userId: owner };
 }
 
-async function fork() {
+async function fork(twoStages = false) {
   const workflowId = randomUUID();
   const stageId = randomUUID();
-  const block = (version) =>
+  const block = (version, id = stageId) =>
     platform.library.repository.putBlock({
       tenantId: 'default',
       type: 'STAGE',
-      blockId: stageId,
+      blockId: id,
       version,
       content: {
-        id: stageId,
+        id,
         tenantId: 'default',
         type: 'STAGE',
         version,
         phase: 'inception',
         mode: 'inline',
-        humanValidation: version === 1 ? 'required' : 'none',
+        humanValidation: version === 1 && id === stageId ? 'required' : 'none',
       },
     });
   await block(1);
+  const firstId = randomUUID();
+  if (twoStages) await block(1, firstId);
   const publish = (workflowVersion) =>
     platform.library.repository.putWorkflowVersion({
       tenantId: 'default',
@@ -143,7 +149,17 @@ async function fork() {
         workflowId,
         workflowVersion,
         placements: [
-          { stageTenant: 'default', stageId, order: 0, scopeMembership: { feature: 'EXECUTE' } },
+          ...(twoStages
+            ? [
+                {
+                  stageTenant: 'default',
+                  stageId: firstId,
+                  order: 0,
+                  scopeMembership: { feature: 'EXECUTE' },
+                },
+              ]
+            : []),
+          { stageTenant: 'default', stageId, order: 1, scopeMembership: { feature: 'EXECUTE' } },
         ],
         phases: [],
         ruleRefs: [],
@@ -300,8 +316,8 @@ async function connect(userId, oauthClientId = intentLaunch.oauthClientId) {
     },
   });
 }
-async function prepared() {
-  const { scope } = await fork();
+async function prepared(twoStages = false) {
+  const { scope } = await fork(twoStages);
   const draft = await controller.drafts.save({ ...scope, input: { prompt: 'Run this' } });
   const userId = await user();
   await platform.membership.change({
@@ -634,8 +650,8 @@ it('rejects unauthorized projects and forged release settings on direct creation
   });
 });
 
-async function hostedRun() {
-  const { request, signals } = await prepared();
+async function hostedRun(twoStages = false) {
+  const { request, signals } = await prepared(twoStages);
   const { userId, projectId, intentId } = request;
   await connect(userId);
   const call = api(userId);
@@ -772,4 +788,210 @@ it('recovers a failed listener from the committed cursor without another worker 
   ).toHaveLength(1);
   await f.complete('FAILED');
   expect((await f.post('recover')).status).toBe(409);
+});
+
+it('rewinds once, archives only affected work and rejects stale requests and callbacks', async () => {
+  const f = await hostedRun(true);
+  const { intentId } = f.scope;
+  await f.step();
+  await f.step();
+  const first = f.worker();
+  const firstStage = f.dispatch.mock.calls[0][0].stage;
+  await platform.knowledge.createArtifact(f.scope, artifact('kept', first.stageInstanceId));
+  expect((await f.post('rewind', { fromStageId: firstStage.stageId })).status).toBe(409);
+  await f.complete();
+  await f.step();
+  const last = f.worker();
+  const prior = await platform.execution.getStage(intentId, first.stageInstanceId);
+  const fromStageId = f.dispatch.mock.calls.at(-1)[0].stage.stageId;
+  await platform.knowledge.createArtifact(f.scope, artifact('replaced', last.stageInstanceId));
+  await f.complete();
+  const parked = await platform.execution.getExecution(intentId);
+  expect(parked.status).toBe('WAITING');
+  const input = { fromStageId, guidance: 'Revise the design' };
+  expect((await f.post('rewind', input, api(other))).status).toBe(403);
+  expect((await f.post('rewind', { fromStageId: 'unplanned' })).status).toBe(400);
+  expect((await f.post('rewind', { ...input, callback: 'injected' })).status).toBe(400);
+  const results = await Promise.all([f.post('rewind', input), f.post('rewind', input)]);
+  expect(results.map((r) => r.status).toSorted()).toEqual([202, 409]);
+  const response = results.find((r) => r.status === 202).body;
+  expect(response.intent).toMatchObject({ status: 'CREATED', rewindFromStageId: fromStageId });
+  expect(response.intent.hostedCopilot.runVersion).not.toBe(f.runVersion);
+  expect(response.intent).not.toHaveProperty('orchestratorRunId');
+  expect(response.steering).toMatchObject({
+    kind: 'rewind',
+    targetStageId: fromStageId,
+    message: input.guidance,
+  });
+  expect((await f.post('cancel')).status).toBe(409);
+  expect((await f.post('recover')).status).toBe(409);
+  expect(await f.step()).toEqual({ state: 'SUPERSEDED' });
+  const next = await platform.execution.getExecution(intentId);
+  expect(next.methodologyRelease).toEqual(parked.methodologyRelease);
+  expect(next.orchestratorRunId).not.toEqual(parked.orchestratorRunId);
+  expect(await platform.execution.getStage(intentId, first.stageInstanceId)).toEqual(prior);
+  expect(await platform.execution.getStage(intentId, last.stageInstanceId)).toMatchObject({
+    state: 'PENDING',
+    attempt: 1,
+    cliSessionId: null,
+    stageCallbackId: null,
+  });
+  expect(await platform.execution.getHumanTask(intentId, parked.pendingHumanTaskId)).toMatchObject({
+    status: 'superseded',
+  });
+  const heads = await platform.knowledge.readArtifactHeads(f.scope, { withContent: false });
+  expect(heads.map((h) => h.id)).toEqual(['kept']);
+  expect(
+    (await pool.query('SELECT 1 FROM artifact_checkpoints WHERE intent_id=$1', [intentId]))
+      .rowCount,
+  ).toBe(1);
+  const scope = { ...f.scope, orchestratorRunId: next.orchestratorRunId };
+  const step = () =>
+    controller.step(scope, { activities: platform.controllerActivities, dispatch: f.dispatch });
+  await step();
+  await step();
+  expect(f.worker().stageInstanceId).toBe(last.stageInstanceId);
+  expect(f.worker().ownership.stageCallbackId).not.toBe(last.ownership.stageCallbackId);
+  await expect(
+    platform.execution.updateStageState({ ...last, state: 'FAILED' }),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect((await platform.execution.listPendingSteering(intentId)).map((s) => s.message)).toEqual([
+    input.guidance,
+  ]);
+  expect((await f.signals()).filter((s) => s.signal_name === 'intent-start')).toHaveLength(2);
+});
+
+it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
+  const f = await hostedRun(true);
+  const profile = randomUUID();
+  const { workers } = controller;
+  const broker = createIntentCopilotAuthorization({
+    pool,
+    binding: platform.binding,
+    oauthClientId: intentLaunch.oauthClientId,
+  });
+  f.dispatch.mockImplementation((input) => workers.accept(input, profile));
+  const { intentId: executionId } = f.scope;
+  async function work(state, expectedPrior) {
+    const ticket = await workers.claim(profile);
+    const { dispatch, checkpoint } = await workers.prepare(ticket);
+    expect(checkpoint).toEqual(expectedPrior);
+    expect(dispatch.resumeHumanTaskId).toBeNull();
+    const claim = randomUUID();
+    await workers.prepare(ticket, {
+      challenge: 'f'.repeat(64),
+      claimHash: createHash('sha256').update(claim).digest('hex'),
+    });
+    const { stageInstanceId, stageId } = dispatch.stage;
+    const { ownership } = dispatch;
+    const scope = {
+      ...dispatch.scope,
+      mode: 'stage',
+      sectionIndex: null,
+      executionId,
+      stageId,
+      stageCallbackId: ticket.callback,
+      policyDigest: gatewayPolicyDigest(dispatch.stage.policy),
+      issuedAt: Math.floor(Date.parse(ticket.issuedAt) / 1000),
+      expiresAt: Math.floor(Date.parse(ticket.deadline) / 1000),
+      grantId: ticket.grantId,
+    };
+    await broker.consumeInvocation({ scope, claim }, 1, Date.now() + 60000);
+    const cliSessionId = randomUUID();
+    const cli = 'copilot';
+    await platform.execution.updateStageState({
+      executionId,
+      stageInstanceId,
+      ownership,
+      state,
+      cliSessionId,
+      cli,
+    });
+    const reservation = { sha256: 'a'.repeat(64), bytes: 123 };
+    await workers.reserve(ticket, reservation);
+    const saved = {
+      ...reservation,
+      ref: randomUUID(),
+      dispatchId: dispatch.idempotencyKey,
+      stageInstanceId,
+      cliSessionId,
+      cli,
+    };
+    await workers.complete(
+      ticket,
+      { state, stageInstanceId, stageCallbackId: ticket.callback },
+      saved,
+    );
+    await workers.release(ticket, true);
+    return saved;
+  }
+  await f.step();
+  await f.step();
+  const upstream = await work('SUCCEEDED', undefined);
+  await f.step();
+  await f.step();
+  const discarded = await work('FAILED', upstream);
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  const fromStageId = f.dispatch.mock.calls.at(-1)[0].stage.stageId;
+  const restarted = await f.post('rewind', { fromStageId });
+  expect(restarted).toMatchObject({ status: 202, body: { steering: null } });
+  const scope = {
+    ...f.scope,
+    orchestratorRunId: (await platform.execution.getExecution(executionId)).orchestratorRunId,
+  };
+  const step = () =>
+    controller.step(scope, { activities: platform.controllerActivities, dispatch: f.dispatch });
+  await step();
+  await step();
+  const saved = await work('SUCCEEDED', upstream);
+  expect(saved.dispatchId).not.toEqual(discarded.dispatchId);
+  expect(await step()).toEqual({ state: 'WAITING' });
+  const parked = await platform.execution.getExecution(executionId);
+  const gate = await platform.execution.getHumanTask(executionId, parked.pendingHumanTaskId);
+  expect(gate).toMatchObject({ stageAttempt: 1, status: 'pending' });
+  expect(
+    (
+      await f.call(f.resource + '/gates/' + gate.humanTaskId + '/answer', 'POST', {
+        answer: { decision: 'approve' },
+      })
+    ).status,
+  ).toBe(200);
+  expect(await step()).toEqual({ state: 'SUCCEEDED' });
+});
+
+it('rolls back archival, stage retirement and a queued replacement together', async () => {
+  const f = await hostedRun();
+  const { intentId } = f.scope;
+  await f.step();
+  await f.step();
+  const { stageInstanceId } = f.worker();
+  const stage = f.dispatch.mock.calls[0][0].stage;
+  await platform.knowledge.createArtifact(f.scope, artifact('original', stageInstanceId));
+  await f.complete();
+  const meta = await platform.execution.getExecution(intentId);
+  const input = { fromStageId: stage.stageId };
+  await pool.query(
+    "ALTER TABLE process_records ADD CONSTRAINT fail_rewind_test CHECK(record_key NOT LIKE 'INTENT_ARCHIVE#%') NOT VALID",
+  );
+  try {
+    await expect(
+      controller.lifecycle.rewind({
+        projectId: f.scope.projectId,
+        intentId,
+        userId: f.userId,
+        input: { ...input, ifRunVersion: f.runVersion },
+      }),
+    ).rejects.toMatchObject({ code: '23514' });
+    expect(await platform.execution.getExecution(intentId)).toEqual(meta);
+    expect((await platform.execution.getHumanTask(intentId, meta.pendingHumanTaskId)).status).toBe(
+      'pending',
+    );
+    expect(
+      await platform.knowledge.readArtifactHeads(f.scope, { withContent: false }),
+    ).toHaveLength(1);
+    expect((await f.signals()).filter((s) => s.signal_name === 'intent-start')).toHaveLength(1);
+  } finally {
+    await pool.query('ALTER TABLE process_records DROP CONSTRAINT fail_rewind_test');
+  }
+  expect((await f.post('rewind', input)).status).toBe(202);
 });

@@ -4,6 +4,7 @@ import { loadPinnedLibrary } from '../authorization.js';
 import { conditionalFailure, PlatformError, requireFields } from '../contracts.js';
 import { intentRunVersion, intentScope, intentSignalId } from '../intent-workflow.js';
 import { transaction } from './database.js';
+import { createIntentRewind } from './intent-rewind.js';
 import { checkEditWindow } from './quorum-state.js';
 import { lockReviewer, requireWorkflowDecision } from './stage-decisions.js';
 
@@ -20,6 +21,11 @@ export function createIntentLifecycle({
   put,
   ids,
   clock,
+  archiveStageOutputs,
+  enqueue,
+  saveMeta,
+  inventory,
+  retireGate,
 }) {
   function withRun({ projectId, intentId, userId, input }, change) {
     return transaction(pool, async (db) => {
@@ -120,5 +126,18 @@ export function createIntentLifecycle({
     });
   }
 
-  return Object.freeze({ cancel, recover });
+  const rewind = createIntentRewind({
+    withRun,
+    intentLaunch,
+    archiveStageOutputs,
+    enqueue,
+    saveMeta,
+    inventory,
+    retireGate,
+    read,
+    put,
+    ids,
+    clock,
+  });
+  return Object.freeze({ cancel, recover, rewind });
 }

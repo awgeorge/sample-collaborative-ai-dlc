@@ -133,7 +133,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         row?.stageCallbackId !== job.callback ||
         row.orchestratorRunId !== meta.orchestratorRunId ||
         row.callbackClosed ||
-        row.attempt !== 0 ||
+        row.attempt !== (run.attempt ?? 0) ||
         row.stageId !== job.stageId ||
         row.unitSlug != null
       )
@@ -218,7 +218,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       !job.reservation ||
       job.reservation.sha256 !== checkpoint.sha256 ||
       job.reservation.bytes !== checkpoint.bytes ||
-      row.attempt !== 0 ||
+      row.attempt !== (run.attempt ?? 0) ||
       row.stageId !== job.stageId ||
       row.unitSlug != null ||
       checkpoint.dispatchId !== intentKey(run.scope, run.callback) ||

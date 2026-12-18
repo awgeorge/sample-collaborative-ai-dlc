@@ -458,7 +458,66 @@ export function createPostgresArtifactRepository(
       ],
     );
   };
+  // The controller archives the same heads and code files inside the
+  // transaction that supersedes the run and installs its replacement.
+  async function archiveStageOutputs(db, scope, { stageInstanceIds, restartId, reason, actor }) {
+    const all = await entries(db, scope);
+    const selected = selectCurrentArtifactHeads(
+      all.map((row) => row.view),
+      scope.intentId,
+    ).filter((row) => stageInstanceIds.includes(row.created_by_stage_instance_id));
+    const archivedAt = clock();
+    const snapshots = [];
+    let bytes = 0;
+    // Capture relationships before superseding any head changes current citations.
+    for (const row of selected) {
+      const data = {
+        ...(await load(db, scope, row.vertexId)),
+        storageId: row.vertexId,
+        archivedAt,
+        restartId,
+        restartReason: reason,
+        archivedBy: actor,
+        relationships: await relationships(db, scope, row.vertexId),
+      };
+      bytes += Buffer.byteLength(canonicalJson(data));
+      if (bytes > 32 * 1024 * 1024)
+        throw new PlatformError(
+          'ARTIFACT_RESULT_LIMIT',
+          'Artifact archive snapshots exceed the bounded read limit',
+          413,
+        );
+      snapshots.push(data);
+    }
+    const archived = [];
+    for (const data of snapshots) {
+      const generation = data.generation ?? 1;
+      const version = await checkpoint(db, scope, data, `${data.id}:v${generation}`);
+      await persist(db, scope, {
+        ...data,
+        versionId: version.versionId,
+        revision: data.revision + 1,
+        supersededAt: archivedAt,
+      });
+      archived.push({
+        artifactId: data.id,
+        logicalKey: version.logicalKey,
+        versionId: version.versionId,
+        generation,
+      });
+    }
+    await supersedeCodeFiles(db, scope, {
+      stageInstanceIds,
+      now: archivedAt,
+      restartId,
+      reason,
+      actor,
+    });
+    return archived;
+  }
+
   return Object.freeze({
+    archiveStageOutputs,
     ...createQuorumEdits({
       pool,
       quorum,
@@ -1126,59 +1185,7 @@ export function createPostgresArtifactRepository(
           )
             throw conditionalFailure('Loop-back stages must belong to the owned lane and section');
         }
-        const all = await entries(db, scope);
-        const selected = selectCurrentArtifactHeads(
-          all.map((row) => row.view),
-          scope.intentId,
-        ).filter((row) => stageInstanceIds.includes(row.created_by_stage_instance_id));
-        const archivedAt = clock();
-        const snapshots = [];
-        let bytes = 0;
-        // Capture relationships before superseding any head changes current citations.
-        for (const row of selected) {
-          const data = {
-            ...(await load(db, scope, row.vertexId)),
-            storageId: row.vertexId,
-            archivedAt,
-            restartId,
-            restartReason: reason,
-            archivedBy: actor,
-            relationships: await relationships(db, scope, row.vertexId),
-          };
-          bytes += Buffer.byteLength(canonicalJson(data));
-          if (bytes > 32 * 1024 * 1024)
-            throw new PlatformError(
-              'ARTIFACT_RESULT_LIMIT',
-              'Artifact archive snapshots exceed the bounded read limit',
-              413,
-            );
-          snapshots.push(data);
-        }
-        const archived = [];
-        for (const data of snapshots) {
-          const generation = data.generation ?? 1;
-          const version = await checkpoint(db, scope, data, `${data.id}:v${generation}`);
-          await persist(db, scope, {
-            ...data,
-            versionId: version.versionId,
-            revision: data.revision + 1,
-            supersededAt: archivedAt,
-          });
-          archived.push({
-            artifactId: data.id,
-            logicalKey: version.logicalKey,
-            versionId: version.versionId,
-            generation,
-          });
-        }
-        await supersedeCodeFiles(db, scope, {
-          stageInstanceIds,
-          now: archivedAt,
-          restartId,
-          reason,
-          actor,
-        });
-        return archived;
+        return archiveStageOutputs(db, scope, { stageInstanceIds, restartId, reason, actor });
       });
     },
     async pinArtifactReference(scope, input, { actorId } = {}) {

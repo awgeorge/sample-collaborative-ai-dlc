@@ -114,7 +114,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         row?.stageCallbackId !== stageCallbackId ||
         row.orchestratorRunId !== orchestratorRunId ||
         row.callbackClosed ||
-        row.attempt !== 0 ||
+        row.attempt !== (run.attempt ?? 0) ||
         row.stageId !== stage.stageId ||
         row.unitSlug != null ||
         job?.state !== 'sent' ||
