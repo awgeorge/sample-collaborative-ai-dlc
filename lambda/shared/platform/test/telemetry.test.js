@@ -1,3 +1,5 @@
+import { transaction } from '../postgres/database.js';
+import { timeOnCommit } from '../telemetry.js';
 import { createAzureIntentDispatcher } from '../../../azure-api/intent-dispatch.js';
 import { createIntentDelivery } from '../postgres/intent-delivery.js';
 import { deliverWorkflowSignals } from '../workflow-signals.js';
@@ -213,4 +215,61 @@ it('distinguishes empty polls from failures before the timer can obtain a ticket
   expect(c.spans()).toHaveLength(3);
   expect(c.logs()).toHaveLength(3);
   expect(JSON.stringify(c.batches)).not.toContain('private database failure');
+});
+
+it('keeps only committed timings across serialization retries, rollback and connection reuse', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished, '0');
+  const host = c.host('aidlc-intent-controller');
+  let retry = true;
+  const db = {
+    release: vi.fn(),
+    query: async (sql) => {
+      if (sql === 'COMMIT' && retry) {
+        retry = false;
+        throw Object.assign(new Error('serialization failure'), { code: '40001' });
+      }
+    },
+  };
+  const pool = { connect: async () => db };
+  await host.run('intent.step', async () => {
+    await transaction(pool, async (client) => {
+      timeOnCommit(
+        client,
+        'intent',
+        'SUCCEEDED',
+        new Date(0).toISOString(),
+        new Date(retry ? 1000 : 60000).toISOString(),
+      );
+    });
+    await expect(
+      transaction(pool, async (client) => {
+        timeOnCommit(
+          client,
+          'gate',
+          'question',
+          new Date(0).toISOString(),
+          new Date(60000).toISOString(),
+        );
+        throw Error('rollback');
+      }),
+    ).rejects.toThrow('rollback');
+    await transaction(pool, async (client) => {
+      timeOnCommit(client, 'intent', 'FAILED', undefined, new Date().toISOString());
+      timeOnCommit(
+        client,
+        'gate',
+        'private',
+        new Date(0).toISOString(),
+        new Date(1000).toISOString(),
+      );
+    });
+  });
+  await c.shutdown();
+  expect(c.histogram('aidlc_intent_duration')).toEqual([
+    expect.objectContaining({ outcome: 'succeeded', count: 1, sum: 60 }),
+  ]);
+  expect(c.histogram('aidlc_gate_wait')).toEqual([]);
+  expect(JSON.stringify(c.batches)).not.toContain('private');
 });

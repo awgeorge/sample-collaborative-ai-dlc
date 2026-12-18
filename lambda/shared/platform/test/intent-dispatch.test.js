@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { documentHeader } from '../intent-issue-input.js';
 import { issueFixture } from './intent-issue-fixture.js';
 import { createGitHubIssues } from '../intent-github-issues.js';
@@ -393,11 +394,17 @@ it('recovers an uploaded park after session loss and resumes with a new grant an
     expect(JSON.stringify(rows.rows)).not.toContain(secret);
 });
 
-it('fails closed before a new start when the pinned Blob version is missing', async () => {
+it('fails closed before a new start when the pinned Blob version is missing', async ({
+  onTestFinished,
+}) => {
+  const collector = await localCollector(onTestFinished);
+  const telemetry = collector.host('aidlc-intent-controller');
   const f = await setup();
   await f.start();
-  expect(await f.tick()).toBe('pending');
-  await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), { interval: 10 });
+  expect(await f.tick({ telemetry })).toBe('pending');
+  await vi.waitFor(async () => expect(await f.tick({ telemetry })).toBe('stopped'), {
+    interval: 10,
+  });
   const run = (
     await pool.query('SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2', [
       f.executionId,
@@ -408,10 +415,19 @@ it('fails closed before a new start when the pinned Blob version is missing', as
   await f.answer('main');
   await f.step();
   await f.step();
-  expect(await f.tick()).toBe('stopped');
+  expect(await f.tick({ telemetry })).toBe('stopped');
   expect(await f.step()).toEqual({ state: 'FAILED' });
   expect(f.requests.filter((r) => r.path === '/intent/start')).toHaveLength(1);
   expect(f.execute).toHaveBeenCalledOnce();
+  expect(await f.tick({ telemetry })).toBe('idle');
+  await collector.shutdown();
+  expect(collector.operations('intent.worker')).toMatchObject({ stopped: 1, error: 1 });
+  expect(collector.histogram('aidlc_worker_duration')).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ outcome: 'waiting', count: 1 }),
+      expect.objectContaining({ outcome: 'error', count: 1 }),
+    ]),
+  );
 });
 
 it('rechecks cancellation between signing and sending, then retries cleanup without starting', async () => {

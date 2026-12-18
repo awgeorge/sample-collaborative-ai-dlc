@@ -1,4 +1,4 @@
-import { traceFields } from '../telemetry.js';
+import { traceFields, timeOnCommit } from '../telemetry.js';
 import { pinAnswerFiles } from './intent-gate-files.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -144,6 +144,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         cursor?.callback !== job.callback ||
         !['RUNNING', 'WAITING'].includes(meta.status)
       ) {
+        timeOnCommit(db, 'worker', 'SUPERSEDED', job.issuedAt, clock());
         return { job: await put(db, { ...job, state: 'stopping' }) };
       }
       const stage = stageFor(run, cursor);
@@ -160,6 +161,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         throw conditionalFailure();
       if (failed || clock() >= job.deadline) {
         await abort({ db, meta, stage, run, cursor }, 'FAILED');
+        timeOnCommit(db, 'worker', 'FAILED', job.issuedAt, clock());
         return { job: await put(db, { ...job, state: 'stopping' }) };
       }
       if (probe) {
@@ -268,6 +270,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     cursor.checkpoint = checkpoint;
     await put(db, run);
     await put(db, { ...job, checkpoint, state: 'stopping' });
+    timeOnCommit(db, 'worker', row.state, job.issuedAt, clock());
   }
 
   function release(ticket, stopped = false) {

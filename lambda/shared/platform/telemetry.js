@@ -40,3 +40,30 @@ export function markOperationFailed() {
   const scope = current.getStore();
   if (scope) scope.failed = true;
 }
+
+// The transaction can retry after a serialization conflict. Buffer only
+// measurements for this attempt, never a callback that can mutate state.
+const timings = new WeakMap();
+
+export function timeOnCommit(client, metric, category, start, end) {
+  const scope = current.getStore();
+  if (!scope || !start || !end) return;
+  const seconds = (Date.parse(end) - Date.parse(start)) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0) return;
+  if (!timings.has(client)) timings.set(client, []);
+  timings.get(client).push({ scope, metric, category, seconds });
+}
+
+export function finishTimings(client, committed) {
+  const pending = timings.get(client);
+  if (!pending) return;
+  timings.delete(client);
+  if (!committed) return;
+  for (const { scope, metric, category, seconds } of pending) {
+    try {
+      scope.timing(metric, category, seconds);
+    } catch {
+      // A telemetry failure must never retry or disguise a committed write.
+    }
+  }
+}

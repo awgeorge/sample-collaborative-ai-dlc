@@ -1,3 +1,4 @@
+import { finishTimings } from '../telemetry.js';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
@@ -67,10 +68,12 @@ export async function transaction(pool, operation) {
   for (let attempt = 0; ; attempt++) {
     const client = await pool.connect();
     let discard = false;
+    let committed = false;
     try {
       await client.query('BEGIN');
       const value = await operation(client);
       await client.query('COMMIT');
+      committed = true;
       return value;
     } catch (error) {
       try {
@@ -80,6 +83,7 @@ export async function transaction(pool, operation) {
       }
       if (discard || !['40001', '40P01'].includes(error.code) || attempt >= 3) throw error;
     } finally {
+      finishTimings(client, committed);
       client.release(discard);
     }
   }

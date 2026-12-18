@@ -1307,6 +1307,36 @@ it('recovers a failed listener from the committed cursor without another worker 
   expect((await f.post('recover')).status).toBe(409);
 });
 
+it('counts one gate wait and one admitted run duration through retries and terminal observations', async ({
+  onTestFinished,
+}) => {
+  const collector = await localCollector(onTestFinished);
+  const telemetry = collector.host('aidlc-api');
+  const controllerHost = collector.host('aidlc-intent-controller');
+  const f = await hostedRun(false, false, { telemetry });
+  const step = () => controllerHost.run('intent.step', f.step);
+  await step();
+  await step();
+  await f.complete();
+  const gate = (await f.call(f.resource)).body.intent.pendingHumanTaskId;
+  const path = f.resource + '/gates/' + gate + '/answer';
+  const answer = { answer: { decision: 'approve' } };
+  expect((await f.call(path, 'POST', answer)).status).toBe(200);
+  await f.call(path, 'POST', answer);
+  expect(await step()).toEqual({ state: 'SUCCEEDED' });
+  expect(await step()).toEqual({ state: 'SUCCEEDED' });
+  await collector.shutdown();
+  expect(collector.histogram('aidlc_gate_wait')).toEqual([
+    expect.objectContaining({ gate_kind: 'validation', count: 1 }),
+  ]);
+  expect(collector.histogram('aidlc_intent_duration')).toEqual([
+    expect.objectContaining({ outcome: 'succeeded', count: 1 }),
+  ]);
+  expect(collector.histogram('aidlc_intent_duration')[0].sum).toBeGreaterThanOrEqual(
+    collector.histogram('aidlc_gate_wait')[0].sum,
+  );
+});
+
 it('keeps authorized recovery, rewind and cancellation on the original trace across new run IDs', async ({
   onTestFinished,
 }) => {
@@ -1325,6 +1355,9 @@ it('keeps authorized recovery, rewind and cancellation on the original trace acr
   expect(ifRunVersion).not.toEqual(f.runVersion);
   expect((await f.post('cancel', { ifRunVersion })).status).toBe(200);
   await c.shutdown();
+  expect(c.histogram('aidlc_intent_duration')).toEqual([
+    expect.objectContaining({ outcome: 'cancelled', count: 1 }),
+  ]);
   const [startSpan, denied, recovery, restart, cancel] = c.spans();
   expect(denied.traceId).not.toBe(startSpan.traceId);
   expect(recovery).toMatchObject({

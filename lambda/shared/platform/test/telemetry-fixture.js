@@ -41,6 +41,17 @@ export async function localCollector(onTestFinished, sample = '1', status = 200)
     spans: () => records('Spans', 'spans'),
     logs: () => records('Logs', 'logRecords'),
     metrics: () => records('Metrics', 'metrics'),
+    histogram(name) {
+      return records('Metrics', 'metrics')
+        .filter((metric) => metric.name === name)
+        .flatMap((metric) =>
+          metric.histogram.dataPoints.map((point) => ({
+            ...Object.fromEntries(point.attributes.map((a) => [a.key, a.value.stringValue])),
+            count: Number(point.count),
+            sum: point.sum,
+          })),
+        );
+    },
     operations(name) {
       const counts = {};
       for (const metric of records('Metrics', 'metrics')) {

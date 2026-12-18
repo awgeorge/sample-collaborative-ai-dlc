@@ -1,4 +1,4 @@
-import { observe, resumeTrace, traceFields } from '../telemetry.js';
+import { observe, resumeTrace, traceFields, timeOnCommit } from '../telemetry.js';
 import { cleanupGateDrafts, retireGateDraft } from './gate-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
@@ -160,6 +160,7 @@ export function createIntentWorkflowRepository({
         {
           executionId: scope.intentId,
           sk: key(scope),
+          enqueuedAt: clock(),
           ...traceFields(),
           scope,
           plan: plan.github && !restart ? { ...plan, githubDelivery: 1 } : plan,
@@ -474,6 +475,8 @@ export function createIntentWorkflowRepository({
       }),
       true,
     );
+    // A failed run may subsequently be cancelled without another execution.
+    if (!terminal.includes(meta.status)) timeOnCommit(db, 'intent', status, run.enqueuedAt, now);
     return actor ? saved : { state: status };
   }
 

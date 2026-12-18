@@ -49,6 +49,7 @@ const operations = new Set([
 ]);
 const outcomes = new Map([
   ['WAITING', 'waiting'],
+  ['WAITING_FOR_HUMAN', 'waiting'],
   ['FAILED', 'error'],
   ['CANCELLED', 'cancelled'],
   ['SUCCEEDED', 'succeeded'],
@@ -163,6 +164,18 @@ export function createTelemetry(service, env = process.env) {
       explicitBucketBoundaries: [0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 240],
     },
   });
+  const elapsedHistogram = (name, boundaries) =>
+    meter.createHistogram(name, {
+      unit: 's',
+      advice: { explicitBucketBoundaries: boundaries },
+    });
+  const workerTime = elapsedHistogram(
+    'aidlc_worker_duration',
+    [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200],
+  );
+  const longWait = [1, 10, 60, 300, 900, 3600, 14400, 43200, 86400, 259200, 604800, 2592000];
+  const gateWait = elapsedHistogram('aidlc_gate_wait', longWait);
+  const intentTime = elapsedHistogram('aidlc_intent_duration', longWait);
   const usage = meter.createCounter('aidlc_model_usage');
   const labels = { aidlc_service: service, aidlc_environment: environment };
   const connections = meter.createGauge('aidlc_yjs_connections');
@@ -197,6 +210,21 @@ export function createTelemetry(service, env = process.env) {
         traceparent() {
           const { traceId, spanId, traceFlags } = open().spanContext();
           return '00-' + traceId + '-' + spanId + '-0' + (traceFlags & 1);
+        },
+        timing(metric, category, seconds) {
+          if (metric === 'gate') {
+            if (['question', 'approval', 'validation', 'review-verdict'].includes(category))
+              gateWait.record(seconds, { ...labels, gate_kind: category });
+            return;
+          }
+          const result = outcomes.get(category);
+          if (!result) return;
+          if (metric === 'worker') {
+            if (result === 'error') scope.failed = true;
+            workerTime.record(seconds, { ...labels, outcome: result });
+          } else if (metric === 'intent') {
+            intentTime.record(seconds, { ...labels, outcome: result });
+          }
         },
         usage(samples) {
           for (const { metrics: values } of samples)

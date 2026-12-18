@@ -1,4 +1,4 @@
-import { resumeTrace } from '../telemetry.js';
+import { resumeTrace, timeOnCommit } from '../telemetry.js';
 import { GATE_ANSWER_MAX_BYTES, gateAnswerBytes } from '../../gate-answer.js';
 import { gateDocumentKind, validGateDraft } from '../../gate-draft.js';
 import { retireGateDraft } from './gate-documents.js';
@@ -544,6 +544,7 @@ export function createHumanTaskRepository({
           ? await commitGateFiles(db, put, meta, gate, stage, review.attachmentIds, clock())
           : null;
         const answeredAt = clock();
+        timeOnCommit(db, 'gate', gate.kind, gate.createdAt, answeredAt);
         const updated = {
           ...(await retireGateDraft(db, meta, gate, answeredAt)),
           ...(files?.length && { attachments: files }),
