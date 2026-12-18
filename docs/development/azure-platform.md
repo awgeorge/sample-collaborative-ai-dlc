@@ -376,6 +376,77 @@ query parameters and exchanges the single-use code only once under React
 StrictMode. A successful OAuth connection alone does not prove Copilot
 entitlement or hosted execution readiness.
 
+## Hosted telemetry and Grafana
+
+Telemetry defaults to off. The trusted Functions apps and Azure Yjs host can
+send traces, metrics and structured operation logs to a private OTLP/HTTP
+collector. The session pools receive no collector settings, credentials or new
+network routes. The application never needs Grafana credentials.
+
+For a future rollout, prepare the receiver and data sources before enabling
+the hosts. The repository supplies configuration only.
+
+1. Adapt `infra/azure/observability/collector.yaml` for your
+   [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/).
+   Supply `AIDLC_COLLECTOR_ADDRESS` as the private bind address and
+   `AIDLC_COLLECTOR_CERT` and `AIDLC_COLLECTOR_KEY` as mounted TLS file paths.
+   The sample listens on HTTPS port 443. Restrict ingress to the trusted hosts
+   and arrange private DNS and certificate trust. The listener relies on that
+   network isolation. Supply the HTTPS OTLP base URL as `GRAFANA_OTLP_ENDPOINT`
+   and the complete `GRAFANA_OTLP_AUTHORIZATION` header value from the
+   collector's secret store. An existing collector can instead use its
+   configured routes to metrics, logs and traces backends.
+2. Import `infra/azure/observability/grafana.json` in Grafana. Select the
+   Prometheus-compatible, Loki and Tempo data sources, then the environment.
+   The queries expect [Prometheus OTLP naming with suffixes](https://prometheus.io/docs/guides/opentelemetry/),
+   [Loki OTLP structured metadata](https://grafana.com/docs/loki/latest/send-data/otel/)
+   and a [Tempo trace search table](https://grafana.com/docs/learning-paths/visualization-traces/add-traces-table/).
+   Configure the Prometheus data source's scrape interval to match the
+   30-second metric export. Load `infra/azure/observability/alerts.yaml` as
+   data source rules in the Prometheus-compatible ruler. Tune thresholds,
+   retention, access and notification routing in the existing stack.
+   The rules cover repeated workflow failures, access denials, Yjs capacity
+   and checkpoint errors. Monitor ingestion availability separately.
+3. The optional Azure Terraform `telemetry` object takes `collector_host`
+   (DNS name only), `environment` (lowercase slug) and `sample_ratio`
+   (zero through one, default one). Changing it affects the intent release
+   settings hash. Review the updated binding and follow the existing release,
+   drain and rollback procedures. Remove the object to return to defaults.
+   No new firewall allowance or Grafana resources are provisioned.
+4. For independently configured trusted processes, including Yjs, set
+   `AIDLC_OTEL_ENABLED=true`, `AIDLC_OTEL_ENVIRONMENT`,
+   `OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.internal.example` and
+   optionally `OTEL_TRACES_SAMPLER_ARG`. The host appends `/v1/traces`,
+   `/v1/logs` and `/v1/metrics`. Plain HTTP is limited to numeric loopback
+   for tests. `OTEL_SDK_DISABLED=true` disables the providers at startup.
+   Keep the endpoint free of credentials and query parameters.
+
+Authorized activity, dispatch, gate, recovery and delivery operations restore
+W3C parents from private PostgreSQL records. A rewind can join its new run
+to the original trace. Older records without a valid parent start fresh traces
+without a backfill. The Durable generators, message shapes and replay order
+stay unchanged. Traces cover trusted worker boundaries. Public callers cannot
+choose the parent or supply baggage. For a failed request, use
+`ApiError.traceId` or the `X-AIDLC-Trace-Id` platform API response header in
+Tempo Explore. The header is omitted on 401 and 403 responses. Root sampling
+and backend retention determine whether a trace is available.
+
+The application exports fixed operation names and outcomes. It omits raw
+URLs, payloads, provider errors, document contents, identities, run IDs,
+prompts and secrets. Metrics count attempts, including retries. Token and
+credit counters use newly persisted stage samples where reported. Keep
+PostgreSQL as the accounting and recovery authority. Export is buffered and
+best effort. Failures and denials can produce logs even when spans are sampled
+out. Shutdown can lose pending batches.
+
+Local contract and alert checks use synthetic traffic and time series.
+
+```bash
+node --test scripts/test/azure-observability.test.mjs
+promtool check rules infra/azure/observability/alerts.yaml
+promtool test rules scripts/test/fixtures/azure-alerts.yaml
+```
+
 ## Local validation
 
 Install the repository's declared dependencies and keep a local Docker daemon

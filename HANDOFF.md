@@ -78,6 +78,12 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 
 ## Implemented and locally exercised
 
+- [Hosted telemetry and Grafana](docs/development/azure-platform.md#hosted-telemetry-and-grafana)
+  provide opt-in OTLP export for trusted Azure services, trace correlation
+  across delayed work and recovery, a dashboard and Prometheus alert rules.
+  The collector, data sources and notification routing still need deployed
+  qualification. Telemetry remains disabled by default.
+
 - Provider composition/capabilities and immutable execution-provider binding,
   retaining legacy AWS interpretation and avoiding fallback to AWS.
 - PostgreSQL execution ownership/attempt fences, human-answer persistence,
@@ -363,6 +369,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted observability through `a0ebe98f` passed 579 focused backend tests,
+196 frontend service tests, 27 packaging, release and observability checks
+and 52 mocked Terraform plans on 2026-12-18. The frontend build passed.
+A loopback TLS Collector forwarded all three signals to a local test receiver.
+Local Prometheus matched all 13 dashboard metric queries. Promtool exercised
+alert firing and recovery. No Azure or hosted Grafana services were contacted
+for this validation.
 
 Hosted review feedback through `afa4ef38` passed 460 focused backend tests
 using local PostgreSQL and Azurite, 220 dashboard tests and three packaging
