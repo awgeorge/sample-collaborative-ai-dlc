@@ -3,6 +3,7 @@ import { intentSiteControls, manageIntentSites } from './intent-lifecycle.mjs';
 import { verifyIntentDrainTarget, withVerifiedIntentDrain } from './quorum-drain.mjs';
 import { createHash } from 'node:crypto';
 import { intentTaskHub } from '../lambda/azure-api/config.js';
+import { intentGitHubConfiguration } from '../lambda/shared/platform/azure/intent-github.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
 import { intentRuntimeVersion } from '../lambda/shared/platform/azure/intent-routes.js';
 import { canonicalJson } from '../lambda/shared/workflow-checkpoint.js';
@@ -53,6 +54,12 @@ function verifyHostBinding(binding, target) {
   const hostname = binding.hostnames[role];
   const settings = binding.settings[target];
   const controller = binding.settings['azure-intent-controller'];
+  const github = Object.keys(settings).filter((key) => /^INTENT_GITHUB_/i.test(key));
+  if (
+    github.length &&
+    (role !== 'controller' || github.length !== 3 || !intentGitHubConfiguration(settings))
+  )
+    throw new Error('Unexpected GitHub binding for ' + target);
   // Older, externally provisioned sites supply their own host storage.
   // The managed profile pins every host account in the signed-off settings.
   const managed = controller.AzureWebJobsStorage__accountName !== undefined;

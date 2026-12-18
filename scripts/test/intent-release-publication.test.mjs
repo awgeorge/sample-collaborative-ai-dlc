@@ -439,7 +439,21 @@ test('managed host aliases, hub swaps and partition drift cannot replace pinned 
   assert.deepEqual(calls, []);
 });
 
-async function hosted(t) {
+const githubSettings = {
+  INTENT_GITHUB_REPOSITORIES: JSON.stringify([
+    {
+      projectId: 'demo',
+      repo: 'sample/app',
+      repositoryId: 23,
+      installationId: 42,
+      baseBranch: 'main',
+    },
+  ]),
+  INTENT_GITHUB_APP_ID: '123',
+  INTENT_GITHUB_APP_KEY_ID: 'https://aidlctest-git.vault.azure.net/keys/github/' + 'b'.repeat(32),
+};
+
+async function hosted(t, github = false) {
   const running = new Set(),
     writes = [],
     pools = new Map();
@@ -468,6 +482,10 @@ async function hosted(t) {
     });
     const { apps } = f;
     const { binding, fetcher } = apps;
+    if (github) {
+      Object.assign(binding.settings['azure-intent-controller'], githubSettings);
+      binding.pool_settings.route_sha256 = intentRouteHash(binding.settings);
+    }
     const own = maintenance(binding);
     guard ??= own;
     journal ??= f.journal;
@@ -686,6 +704,48 @@ test('an unrecorded OneDeploy response blocks activation, recovery and rollback'
   );
   assert.deepEqual(writes, []);
   assert.deepEqual(second.sent, [targets[0]]);
+});
+
+test('keeps the approved GitHub controller binding through activation, drain and rollback', async (t) => {
+  const { first, stage, candidate, settings } = await hosted(t, true);
+  const controller = () => settings()['azure-intent-controller'];
+  controller().INTENT_GITHUB_APP_ID = '999';
+  await assert.rejects(stage(first, 'activate'), /private intent settings/);
+  Object.assign(controller(), githubSettings);
+  await stage(first, 'activate');
+  await stage(first, 'drain');
+  const second = await candidate(runtime, 'github-update');
+  const next = await stage(second, 'applications');
+  await stage(second, 'activate', next);
+  await stage(first, 'rollback', next, rollbackEnv(second));
+  assert.deepEqual(settings(), first.apps.binding.settings);
+  for (const [name, value] of Object.entries(githubSettings))
+    assert.equal(controller()[name], value);
+});
+
+test('rejects partial, malformed and misplaced GitHub settings before deployment', async (t) => {
+  for (const [role, settings] of [
+    ['broker', githubSettings],
+    ['gateway', githubSettings],
+    ['controller', { INTENT_GITHUB_REPOSITORIES: '[]' }],
+    ['controller', { ...githubSettings, INTENT_GITHUB_REPOSITORIES: '[]' }],
+    [
+      'controller',
+      {
+        ...githubSettings,
+        INTENT_GITHUB_APP_KEY_ID: 'https://aidlctest-git.vault.azure.net/keys/github',
+      },
+    ],
+  ]) {
+    const { apps, calls } = await setup(t);
+    Object.assign(apps.binding.settings['azure-intent-' + role], settings);
+    apps.binding.pool_settings.route_sha256 = intentRouteHash(apps.binding.settings);
+    await assert.rejects(
+      publishIntentRelease(apps),
+      /GitHub binding|hosted GitHub binding|version-pinned/,
+    );
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('ZIP-only rollback on the same pool keeps the controller on the verified route', async (t) => {

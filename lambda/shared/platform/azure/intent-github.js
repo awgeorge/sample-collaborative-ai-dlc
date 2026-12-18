@@ -7,16 +7,7 @@ import { keyReference } from './grants.js';
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const unavailable = () => new Error('Hosted GitHub access unavailable');
 
-// GitHub App signing is separate from both session grants and Copilot OAuth.
-// Never give the worker a reusable key, an installation token or a signed URL.
-export function createIntentGitHubAccess({
-  env,
-  credential,
-  signer,
-  issueReader = false,
-  fetcher = fetch,
-  clock = Date.now,
-}) {
+export function intentGitHubConfiguration(env, issueReader = false) {
   const bindings = intentGitHubBindings(env);
   if (!bindings) return;
   if (issueReader && !bindings.some((b) => b.issueReaderInstallationId)) return;
@@ -31,6 +22,22 @@ export function createIntentGitHubAccess({
     [env.INTENT_SESSION_SIGNING_KEY_ID, env.QUORUM_SESSION_SIGNING_KEY_ID].includes(keyId)
   )
     throw unavailable();
+  return { bindings, keyId, app };
+}
+
+// GitHub App signing is separate from both session grants and Copilot OAuth.
+// Never give the worker a reusable key, an installation token or a signed URL.
+export function createIntentGitHubAccess({
+  env,
+  credential,
+  signer,
+  issueReader = false,
+  fetcher = fetch,
+  clock = Date.now,
+}) {
+  const config = intentGitHubConfiguration(env, issueReader);
+  if (!config) return;
+  const { bindings, keyId, app } = config;
   const client =
     signer ?? new CryptographyClient(keyId, credential, { retryOptions: { maxRetries: 0 } });
   return async (projectId, binding, contents, pullRequests) => {

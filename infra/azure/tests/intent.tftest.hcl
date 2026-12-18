@@ -409,6 +409,8 @@ run "intent_private_release" {
   assert {
     condition = (
       output.intent_deployment.kind == "intent-applications" &&
+      length(output.intent_github_api_settings) == 0 &&
+      !contains(keys(output.intent_deployment.settings["azure-intent-controller"]), "INTENT_GITHUB_REPOSITORIES") &&
       output.intent_deployment.client_id != output.intent_worker_publication.client_id &&
       length(output.intent_deployment.sites) == 3 &&
       length(azurerm_private_endpoint.intent) == 3 &&
@@ -528,6 +530,30 @@ run "reject_intent_host_partitions" {
   expect_failures = [var.intent_host]
 }
 
+run "reject_unversioned_github_key" {
+  command = plan
+  variables {
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+      github = {
+        app_id     = "12345"
+        app_key_id = "https://aidlctest-git.vault.azure.net/keys/github"
+        repositories = [{
+          projectId = "project", repo = "example/app", repositoryId = 33, installationId = 41, baseBranch = "main"
+        }]
+      }
+    }
+  }
+  expect_failures = [var.intent_applications]
+}
+
 run "managed_intent_release" {
   command = plan
   variables {
@@ -543,6 +569,13 @@ run "managed_intent_release" {
       workflow_version    = "test"
       runtime_profile     = "intent-copilot"
       oauth_client_id     = "fixture"
+      github = {
+        app_id     = "12345"
+        app_key_id = "https://aidlctest-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
+        repositories = [{
+          projectId = "project", repo = "example/app", repositoryId = 33, installationId = 41, baseBranch = "main"
+        }]
+      }
     }
   }
   override_resource {
@@ -551,6 +584,16 @@ run "managed_intent_release" {
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
   }
 
+  assert {
+    condition = (
+      length(output.intent_github_api_settings) == 1 &&
+      output.intent_github_api_settings.INTENT_GITHUB_REPOSITORIES == output.intent_deployment.settings["azure-intent-controller"].INTENT_GITHUB_REPOSITORIES &&
+      output.intent_deployment.settings["azure-intent-controller"].INTENT_GITHUB_APP_ID == "12345" &&
+      output.intent_deployment.settings["azure-intent-controller"].INTENT_GITHUB_APP_KEY_ID == var.intent_applications.github.app_key_id &&
+      alltrue([for role in ["broker", "gateway"] : alltrue([for name in keys(output.intent_deployment.settings["azure-intent-${role}"]) : !startswith(name, "INTENT_GITHUB_")])])
+    )
+    error_message = "Only the controller may receive the GitHub publisher binding. The API must share its repository map."
+  }
   assert {
     condition = (
       alltrue([for app in azurerm_function_app_flex_consumption.intent : (

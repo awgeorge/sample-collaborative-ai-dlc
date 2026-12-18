@@ -1336,6 +1336,28 @@ binds one project to one GitHub.com repository and base branch.
 ]
 ```
 
+For a Terraform-managed release, set `github` within `intent_applications`.
+Use the same repository fields as above. For example,
+
+```hcl
+github = {
+  app_id     = "12345"
+  app_key_id = "https://example-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
+  repositories = [{
+    projectId = "example-project", repo = "example/service", repositoryId = 123,
+    installationId = 456, baseBranch = "main"
+  }]
+}
+```
+
+Terraform includes the controller settings in the approved route hash and
+shares the repository list with the managed dashboard API. Apply the
+`intent_github_api_settings` output to an independently managed API.
+Omit `github` to preserve an existing repository-free route. Drain before
+changing a binding and verify the new settings before activation. Keep the
+same repository bindings across a worker upgrade or rollback. Adding
+settings manually causes release verification to reject the site.
+
 Only the private controller needs `INTENT_GITHUB_APP_ID` and
 `INTENT_GITHUB_APP_KEY_ID`. The latter is the versioned Key Vault key URI
 for the GitHub App's RSA signing key. Keep it separate from the worker grant

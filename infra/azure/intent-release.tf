@@ -19,6 +19,18 @@ variable "intent_applications" {
     workflow_version    = string
     runtime_profile     = string
     oauth_client_id     = string
+    github = optional(object({
+      app_id     = string
+      app_key_id = string
+      repositories = list(object({
+        projectId                 = string
+        repo                      = string
+        repositoryId              = number
+        installationId            = number
+        baseBranch                = string
+        issueReaderInstallationId = optional(number)
+      }))
+    }))
   })
   default = null
   validation {
@@ -34,9 +46,27 @@ variable "intent_applications" {
     )
     error_message = "Supply a private controller, dedicated hub storage, pinned workflow and OAuth client with an approved intent pool and publisher."
   }
+  validation {
+    condition = try(var.intent_applications.github, null) == null ? true : (
+      can(regex("^[1-9][0-9]{0,15}$", var.intent_applications.github.app_id)) &&
+      can(regex("^https://[a-z0-9-]+[.]vault[.]azure[.]net/keys/[A-Za-z0-9-]{1,127}/[a-f0-9]{32}$", var.intent_applications.github.app_key_id)) &&
+      length(var.intent_applications.github.repositories) > 0
+    )
+    error_message = "GitHub publication requires a numeric App ID, a versioned Key Vault key URI and project repository bindings."
+  }
 }
 
 locals {
+  intent_github = try(var.intent_applications.github, null)
+  intent_github_api_settings = local.intent_github == null ? {} : {
+    INTENT_GITHUB_REPOSITORIES = jsonencode([for repo in local.intent_github.repositories : {
+      for name, value in repo : name => value if value != null
+    }])
+  }
+  intent_github_controller_settings = local.intent_github == null ? {} : merge(local.intent_github_api_settings, {
+    INTENT_GITHUB_APP_ID     = local.intent_github.app_id
+    INTENT_GITHUB_APP_KEY_ID = local.intent_github.app_key_id
+  })
   intent_apps  = var.intent_applications == null || length(local.intent) == 0 || !var.intent_publication ? {} : { private = var.intent_applications }
   intent_sites = merge(coalesce(var.intent_private_endpoints, {}), { for key, app in local.intent_apps : "controller" => app.controller_hostname })
   intent_publisher = var.intent_publication && var.quorum_worker_publisher != null ? merge(local.quorum_registry, {
@@ -85,7 +115,7 @@ locals {
       AZURE_WORKFLOW_VERSION = app.workflow_version
       AZURE_RUNTIME_PROFILE  = app.runtime_profile
       AZURE_POSTGRES_URL     = "postgres://${identity.name}@${azurerm_postgresql_flexible_server.platform.fqdn}/${azurerm_postgresql_flexible_server_database.platform.name}"
-      }, local.intent_bootstrap[role], role == "broker" ? {
+      }, local.intent_bootstrap[role], role == "controller" ? local.intent_github_controller_settings : {}, role == "broker" ? {
       AZURE_KEY_VAULT_URL           = azurerm_key_vault.broker.vault_uri
       AZURE_COPILOT_TOKEN_VAULT_URL = var.intent_host == null ? "https://${var.name}-tokens.vault.azure.net/" : azurerm_key_vault.quorum_tokens[key].vault_uri
       } : {
@@ -109,6 +139,11 @@ locals {
         IntentStorage__tableServiceUri                                                  = azurerm_storage_account.intent["jobs"].primary_table_endpoint
     })
   }])
+}
+
+output "intent_github_api_settings" {
+  description = "Matching repository bindings for an independently managed dashboard API."
+  value       = local.intent_github_api_settings
 }
 
 output "intent_deployment" {
