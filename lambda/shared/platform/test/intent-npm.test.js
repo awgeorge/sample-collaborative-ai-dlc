@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { checkSources, digest, npmProfile, UnsupportedCheck } from '../intent-checks.js';
-import { npmProject } from './intent-npm-fixture.js';
+import { runIntentChecks } from '../../../agentcore/intent-check.js';
+import { libraryProject, npmProject } from './intent-npm-fixture.js';
 
 const project = [
   ['src/service.ts', 'export const value = 1;'],
@@ -59,4 +60,37 @@ it.each([
   const fixture = npmProject();
   mutate(fixture.manifest, fixture.lock.packages, fixture.lock);
   expect(() => checkSources(sources(fixture), npmProfile)).toThrow(UnsupportedCheck);
+});
+
+const check = (files) => runIntentChecks(Object.entries(files), { profile: npmProfile });
+it('compiles against real declarations, runs ESM dependencies in the guest and binds the lock to output', async () => {
+  const files = libraryProject();
+  const result = await check(files);
+  expect(result).toMatchObject({ status: 'passed', tests: 2 });
+  expect(await check(files)).toEqual(result);
+  files['package-lock.json'] += '\n';
+  const next = await check(files);
+  expect(next.status).toBe('passed');
+  expect(next.buildSha256).not.toBe(result.buildSha256);
+  files['src/price.ts'] = files['src/price.ts'].replace('strip(a)', 'strip(123)');
+  expect(await check(files)).toEqual({ status: 'build_failed', tests: 0 });
+});
+
+it.each([
+  'ansi-regex',
+  'zod',
+  'strip-ansi/index.js',
+  '../npm/strip-ansi/index.js',
+  'typescript',
+  'node:fs',
+])('prevents direct imports of %s outside the selected dependency set', async (name) => {
+  const files = { ...npmProject(['strip-ansi']).files(), ...Object.fromEntries(project) };
+  files['src/service.ts'] = `import "${name}";`;
+  expect(await check(files)).toEqual({ status: 'build_failed', tests: 0 });
+  // Suppressing a diagnostic does not expand the guest module loader.
+  files['test/service.test.ts'] = `// @ts-ignore
+      import "${name}";
+      export function testAccess(){return true;}`;
+  files['src/service.ts'] = 'export const n=1;';
+  expect(await check(files)).toMatchObject({ status: 'test_failed', tests: 0 });
 });

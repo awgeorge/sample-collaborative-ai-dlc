@@ -128,10 +128,9 @@ async function preview(run, repo) {
     } while (offset !== null);
   }
   checkSources(sources);
-  const { status, tests } = await runIntentChecks(
-    sources,
-    new URL('../checks/intent-check-runner.js', import.meta.url),
-  );
+  const { status, tests } = await runIntentChecks(sources, {
+    runner: new URL('../checks/intent-check-runner.js', import.meta.url),
+  });
   return { status, tests };
 }
 

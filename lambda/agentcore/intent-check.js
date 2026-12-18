@@ -7,7 +7,7 @@ import { checkTimeout, verifyCheckResult } from '../shared/platform/intent-check
 // the fixed entry point from each bundle, never from tool arguments.
 export function runIntentChecks(
   sources,
-  runner = new URL('./checks/intent-check-runner.js', import.meta.url),
+  { profile, runner = new URL('./checks/intent-check-runner.js', import.meta.url) } = {},
 ) {
   return new Promise((resolve) => {
     const child = fork(runner, {
@@ -32,7 +32,7 @@ export function runIntentChecks(
       }
       resolve({ status: 'limit', tests: 0 });
     });
-    child.send(sources, (error) => {
+    child.send({ sources, profile }, (error) => {
       if (error) child.kill('SIGKILL');
     });
   });

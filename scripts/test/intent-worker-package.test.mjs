@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { execFileSync, fork } from 'node:child_process';
 import { createServer, request } from 'node:https';
+import { libraryProject } from '../../lambda/shared/platform/test/intent-npm-fixture.js';
 import { privateIntentPost } from '../../lambda/agentcore/intent-private-http.js';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, readFile, rm, writeFile } from 'node:fs/promises';
@@ -60,17 +61,12 @@ test('the isolated worker starts from a reproducible standalone context with pin
   t.after(() => child.kill());
   const reports = [];
   child.on('message', (result) => reports.push(result));
-  child.send([
-    ['src/example.ts', 'export const value: number = 42;'],
-    [
-      'test/example.test.ts',
-      'import {value} from "../src/example.js";export function testValue(){return value === 42;}',
-    ],
-  ]);
+  child.send({ profile: 'typescript-npm-v1', sources: Object.entries(libraryProject()) });
   const [code] = await once(child, 'exit');
   assert.equal(code, 0);
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'passed');
+  assert.equal(reports[0].tests, 2);
   // The proxy is bundled one level below the worker. Exercise its real
   // runner lookup and verify only the operation goes to the gateway.
   const { createGatewayProxyServer } = await import(

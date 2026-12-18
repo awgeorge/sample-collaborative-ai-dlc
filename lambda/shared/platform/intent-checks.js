@@ -57,8 +57,8 @@ export function checkSources(sources, profile = checkProfile) {
   if (!npm) return { files };
   const lock = metadata.get('package-lock.json');
   try {
-    const dependencies = npmDependencies(metadata.get('package.json'), lock);
-    return { files, dependencies, lockSha256: digest(lock) };
+    const packages = npmDependencies(metadata.get('package.json'), lock);
+    return { files, ...packages, lockSha256: digest(lock) };
   } catch {
     throw new UnsupportedCheck();
   }

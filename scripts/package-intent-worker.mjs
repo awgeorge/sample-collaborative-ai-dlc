@@ -1,3 +1,4 @@
+import { libraries } from '../lambda/agentcore/checks/intent-check-libraries.js';
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { createRequire, isBuiltin } from 'node:module';
@@ -28,6 +29,14 @@ export async function packageIntentWorker(directory) {
     // TypeScript probes an optional debugger dependency. The check subprocess
     // runs without an inspector or source maps. Keep the external import ban.
     plugins: [
+      {
+        name: 'embedded-check-libraries',
+        setup(builder) {
+          builder.onLoad({ filter: /[/\\]intent-check-libraries\.js$/ }, () => ({
+            contents: 'export const libraries = ' + JSON.stringify(libraries),
+          }));
+        },
+      },
       {
         name: 'no-compiler-debugger',
         setup(builder) {

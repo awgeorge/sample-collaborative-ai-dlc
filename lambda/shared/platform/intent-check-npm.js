@@ -113,5 +113,8 @@ export function npmDependencies(manifestText, lockText) {
     for (const child of Object.keys(checkPackages[name].dependencies ?? {})) graph.add(child);
   }
   requireFields(lock.packages, ['', ...Array.from(graph, (name) => 'node_modules/' + name)]);
-  return direct.toSorted();
+  return {
+    dependencies: direct.toSorted(),
+    libraries: [...graph].filter((name) => name !== 'typescript').toSorted(),
+  };
 }
