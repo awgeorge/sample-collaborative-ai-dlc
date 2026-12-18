@@ -129,8 +129,26 @@ const validHistory = (rows, migrations) =>
     (row, index) => row.version === index + 1 && row.checksum === migrations[index].checksum,
   );
 
-export async function migrateDatabase(pool) {
+function schemaReview(migrations) {
+  const history = migrations.map(({ version, checksum }) => ({ version, checksum }));
+  return {
+    version: history.length,
+    sha256: createHash('sha256').update(JSON.stringify(history)).digest('hex'),
+  };
+}
+
+export async function reviewDatabaseSchema() {
+  return schemaReview(await readMigrations());
+}
+
+export async function migrateDatabase(pool, { expectedSha256 } = {}) {
   const migrations = await readMigrations();
+  if (expectedSha256 !== undefined && schemaReview(migrations).sha256 !== expectedSha256)
+    throw new PlatformError(
+      'SCHEMA_APPROVAL_MISMATCH',
+      'Migration inputs changed since review',
+      409,
+    );
   await transaction(pool, async (db) => {
     await db.query("SELECT pg_advisory_xact_lock(hashtextextended('aidlc.schema', 0))");
     await db.query(

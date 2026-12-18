@@ -17,7 +17,7 @@ import {
 import { methodologyReleasePinFromManifest } from '../../release-resolver-core.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { sha256 } from '../../blocks.js';
-import { createDatabase, migrateDatabase } from '../postgres/database.js';
+import { createDatabase, migrateDatabase, reviewDatabaseSchema } from '../postgres/database.js';
 import { createPostgresLibrary } from '../postgres/catalog.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { createAzureBlobStore } from '../azure/blob.js';
@@ -195,7 +195,14 @@ it('publishes reviewed bundles only on explicit local apply, without registering
     HISTORY_BLOB_CONTAINER: container.containerName,
   };
   try {
-    await migrateDatabase(database);
+    const schema = await reviewDatabaseSchema();
+    await expect(migrateDatabase(database, { expectedSha256: 'incorrect' })).rejects.toMatchObject({
+      code: 'SCHEMA_APPROVAL_MISMATCH',
+    });
+    expect(
+      (await database.query("SELECT to_regclass('aidlc_schema') AS result")).rows[0].result,
+    ).toBeNull();
+    await migrateDatabase(database, { expectedSha256: schema.sha256 });
     await writeFile(file, JSON.stringify(bundle), { mode: 0o600 });
     const preview = await run(process.execPath, [script, '--file', file], {
       env: { PATH: process.env.PATH },
@@ -217,8 +224,10 @@ it('publishes reviewed bundles only on explicit local apply, without registering
       run(process.execPath, [script, '--file', file, '--apply'], { env, timeout: 15000 }),
     ).rejects.toMatchObject({ stderr: expect.stringContaining('INVALID_IDENTIFIER') });
     const args = [script, '--file', file, '--apply', '--published-by', 'publication-test-operator'];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await run(process.execPath, args, { env, timeout: 15000 });
+    const attempts = await Promise.all(
+      [1, 2].map(() => run(process.execPath, args, { env, timeout: 30000 })),
+    );
+    for (const result of attempts) {
       expect(JSON.parse(result.stdout)).toMatchObject({ operation: 'publish', applied: true });
     }
     expect((await database.query('SELECT count(*) FROM catalog_releases')).rows[0].count).toBe('1');

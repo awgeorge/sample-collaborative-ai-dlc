@@ -115,13 +115,16 @@ export function createPostgresLibraryRepository(
     // deleted object that a successfully committed record could reference.
     const result = await pool.query(
       `INSERT INTO catalog_objects(object_key,digest,bytes,blob_ref) VALUES($1,$2,$3,$4)
-       ON CONFLICT(object_key) DO UPDATE SET digest=catalog_objects.digest
-       WHERE catalog_objects.digest=EXCLUDED.digest AND catalog_objects.bytes=EXCLUDED.bytes
-       RETURNING blob_ref`,
+       ON CONFLICT(object_key) DO NOTHING`,
       [key, digest, bytes.length, stored.ref],
     );
-    if (result.rows[0]?.blob_ref !== stored.ref) await blobs.remove(blobScope, stored.ref);
-    if (!result.rowCount) throw conditionalFailure('Published catalog objects are immutable');
+    if (!result.rowCount) {
+      // A concurrent publisher won. Only our unreferenced upload can be
+      // retired. A separate statement sees the winner's committed bytes.
+      await blobs.remove(blobScope, stored.ref);
+      if ((await readText(key, { maxBytes })) !== text)
+        throw conditionalFailure('Published catalog objects are immutable');
+    }
   };
 
   const publishBlock = async ({ tenantId, type, blockId, version, content }, db = pool) => {
@@ -374,13 +377,18 @@ export function createPostgresLibraryRepository(
       };
       const result = await pool.query(
         `INSERT INTO catalog_releases(manifest_key,release_id,importer_revision,digest,data) VALUES($1,$2,$3,$4,$5)
-         ON CONFLICT(manifest_key) DO UPDATE SET digest=catalog_releases.digest
-         WHERE catalog_releases.digest=EXCLUDED.digest RETURNING data`,
+         ON CONFLICT(manifest_key) DO NOTHING RETURNING data`,
         [key, manifest.releaseId, manifest.importerRevision, manifest.closureDigest, data],
       );
-      if (!result.rowCount)
+      if (result.rowCount) return result.rows[0].data;
+      // Reconcile retries without granting the publisher UPDATE rights.
+      const existing = await pool.query(
+        'SELECT data FROM catalog_releases WHERE manifest_key=$1 AND digest=$2',
+        [key, manifest.closureDigest],
+      );
+      if (!existing.rowCount)
         throw conditionalFailure('Published release registrations are immutable');
-      return result.rows[0].data;
+      return existing.rows[0].data;
     },
   });
   return repository;
