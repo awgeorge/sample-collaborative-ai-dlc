@@ -576,6 +576,9 @@ export function createIntentWorkflowRepository({
       intentLaunch &&
       createIntentLifecycle({
         pool,
+        ids,
+        clock,
+        put,
         roles,
         library,
         intentLaunch,

@@ -28,6 +28,7 @@ export function createIntentClient({ client, taskHub, intent }) {
     intentRoute: route,
     async signal({ id, name, executionId, runId, payload }) {
       const start = name === 'intent-start';
+      const recover = start && payload?.recover === true;
       const cancel = name === 'intent-cancelled';
       if (
         (!start && !cancel && !['intent-stage-completed', 'human-task-answered'].includes(name)) ||
@@ -57,17 +58,25 @@ export function createIntentClient({ client, taskHub, intent }) {
         status.name === intentOrchestrator &&
         isDeepStrictEqual(status.input, scope);
       const status = await lookup(client, instanceId);
-      if (!status) {
+      // An explicit recovery may recreate a lost or failed listener. Keep
+      // the same instance and SQL cursor, including the dispatch key.
+      if (
+        !status ||
+        (recover &&
+          matches(status) &&
+          [Status.Failed, Status.Terminated].includes(status.runtimeStatus))
+      ) {
         // Only the committed start may create an instance. A wake that beats
         // its start is retried and the first activity also sees its outcome.
         if (!start) return { accepted: cancel };
+        if (recover && !active(await state())) return { accepted: true };
         const created = await client.startNew(intentOrchestrator, { instanceId, input: scope });
         return { accepted: created === instanceId };
       }
       if (!matches(status)) return { accepted: false };
       if (status.runtimeStatus === Status.Pending) return { accepted: start || cancel };
       if (status.runtimeStatus !== Status.Running) return { accepted: !active(await state()) };
-      if (start) return { accepted: true };
+      if (start && !recover) return { accepted: true };
       // No callback tokens, answer bodies or stage results enter the hub.
       await client.raiseEvent(instanceId, intentWake, { id: intentKey(scope, 'wake', id) });
       const after = await lookup(client, instanceId);

@@ -192,3 +192,38 @@ it('does not start on other signals or address a different hub, instance or scop
   expect(client.startNew).not.toHaveBeenCalled();
   expect(client.raiseEvent).not.toHaveBeenCalled();
 });
+
+const recovery = { ...request, payload: { ...request.payload, recover: true } };
+it.each(['Failed', 'Terminated', null])(
+  'recovers only the bound interrupted instance (%s)',
+  async (status) => {
+    const { client, signal } = listener();
+    client.getStatus.mockResolvedValue(status && { ...running, runtimeStatus: status });
+    if (status) expect(await signal(request)).toEqual({ accepted: false });
+    expect(await signal(recovery)).toEqual({ accepted: true });
+    expect(client.startNew).toHaveBeenCalledWith('intent-run-v1', { instanceId, input: scope });
+    client.getStatus.mockResolvedValue(running);
+    expect(await signal(recovery)).toEqual({ accepted: true });
+    expect(client.startNew).toHaveBeenCalledOnce();
+    expect(client.raiseEvent).toHaveBeenCalledOnce();
+  },
+);
+
+it('never replaces a mismatched or completed instance, or races a retired run', async () => {
+  const { client, intent, signal } = listener();
+  for (const status of [
+    { ...running, runtimeStatus: 'Failed', input: { ...scope, route: 'different' } },
+    { ...running, runtimeStatus: 'Completed' },
+    { ...running, runtimeStatus: 'Suspended' },
+  ]) {
+    client.getStatus.mockResolvedValue(status);
+    expect(await signal(recovery)).toEqual({ accepted: false });
+  }
+  client.getStatus.mockResolvedValue({ ...running, runtimeStatus: 'Failed' });
+  intent.status
+    .mockResolvedValueOnce({ state: 'RUNNING' })
+    .mockResolvedValue({ state: 'SUPERSEDED' });
+  expect(await signal(recovery)).toEqual({ accepted: true });
+  expect(client.startNew).not.toHaveBeenCalled();
+  expect(client.raiseEvent).not.toHaveBeenCalled();
+});

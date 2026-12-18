@@ -1,14 +1,26 @@
 import { isDeepStrictEqual } from 'node:util';
+import { buildEventRow } from '../../v2-process-keys.js';
 import { loadPinnedLibrary } from '../authorization.js';
 import { conditionalFailure, PlatformError, requireFields } from '../contracts.js';
-import { intentRunVersion, intentScope } from '../intent-workflow.js';
+import { intentRunVersion, intentScope, intentSignalId } from '../intent-workflow.js';
 import { transaction } from './database.js';
 import { checkEditWindow } from './quorum-state.js';
 import { lockReviewer, requireWorkflowDecision } from './stage-decisions.js';
 
 // Resolve the run from locked state. The version only fences stale requests.
 // The caller never selects a controller route, credential or callback.
-export function createIntentLifecycle({ pool, roles, library, intentLaunch, lock, read, abort }) {
+export function createIntentLifecycle({
+  pool,
+  roles,
+  library,
+  intentLaunch,
+  lock,
+  read,
+  abort,
+  put,
+  ids,
+  clock,
+}) {
   function withRun({ projectId, intentId, userId, input }, change) {
     return transaction(pool, async (db) => {
       const reviewer = await lockReviewer(db, projectId, userId);
@@ -65,5 +77,48 @@ export function createIntentLifecycle({ pool, roles, library, intentLaunch, lock
     });
   }
 
-  return Object.freeze({ cancel });
+  // Re-arm the original start under the same lease discipline. A concurrent
+  // request cannot create a second start or steal a relay's in-flight claim.
+  function recover(request) {
+    requireFields(request.input, ['ifRunVersion']);
+    return withRun(request, async ({ db, meta, run, stage, decide, actor }) => {
+      if (
+        !['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) ||
+        meta.intentReleaseSha256 !== intentLaunch.releaseSha256
+      )
+        throw conditionalFailure('Expected an active run on its original deployment');
+      await decide([stage.stageId]);
+      const start = await db.query(
+        `SELECT delivered_at, payload, lease_until > now() AS leased FROM workflow_outbox
+         WHERE id=$1 AND execution_id=$2 AND run_id=$3 AND signal_name='intent-start' FOR UPDATE`,
+        [intentSignalId(run.scope, 'intent-start'), meta.executionId, meta.orchestratorRunId],
+      );
+      const row = start.rows[0];
+      if (row?.payload?.runId !== meta.orchestratorRunId)
+        throw conditionalFailure('Missing start receipt');
+      if (!row.delivered_at && row.payload.recover === true) return meta;
+      if (!row.delivered_at && row.leased) throw conditionalFailure('Start delivery in progress');
+      await db.query(
+        `UPDATE workflow_outbox SET delivered_at=NULL, lease_id=NULL, lease_until=NULL,
+          payload=payload || '{"recover":true}'::jsonb WHERE id=$1`,
+        [intentSignalId(run.scope, 'intent-start')],
+      );
+      await put(
+        db,
+        buildEventRow({
+          executionId: meta.executionId,
+          eventId: ids(),
+          now: clock(),
+          actor,
+          type: 'v2.execution.recovery-requested',
+          summary: 'Requested recovery of the current workflow',
+          stageInstanceId: stage.stageInstanceId,
+        }),
+        true,
+      );
+      return meta;
+    });
+  }
+
+  return Object.freeze({ cancel, recover });
 }

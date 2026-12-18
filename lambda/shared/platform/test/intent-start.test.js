@@ -731,3 +731,45 @@ it('closes a failed hosted attempt or cancels an undelivered start', async () =>
   expect(await fresh.step()).toEqual({ state: 'CANCELLED' });
   expect(fresh.dispatch).not.toHaveBeenCalled();
 });
+
+it('recovers a failed listener from the committed cursor without another worker or new run', async () => {
+  const f = await hostedRun();
+  const { intentId } = f.scope;
+  let status;
+  const client = {
+    taskHubName: taskHub.name,
+    getStatus: async () => status,
+    startNew: vi.fn(async (name, { instanceId, input }) => {
+      status = { name, instanceId, input, runtimeStatus: 'Running' };
+      return instanceId;
+    }),
+  };
+  const workflow = createIntentClient({ client, taskHub, intent: controller });
+  const relay = () =>
+    deliverWorkflowSignals({ outbox: platform.outbox, workflow, executionId: intentId });
+  expect(await relay()).toEqual({ delivered: 1 });
+  await f.step();
+  await f.step();
+  const meta = await platform.execution.getExecution(intentId);
+  const before = await platform.execution.getStage(intentId, f.worker().stageInstanceId);
+  status.runtimeStatus = 'Failed';
+  expect((await f.post('recover', {}, api(other))).status).toBe(403);
+  expect((await f.post('recover', { ifRunVersion: 'outdated' })).status).toBe(409);
+  expect((await f.post('recover', { runId: 'other' })).status).toBe(400);
+  const requests = await Promise.all([f.post('recover'), f.post('recover')]);
+  expect(requests.map((r) => r.status)).toEqual([202, 202]);
+  expect(await relay()).toEqual({ delivered: 1 });
+  expect(await relay()).toEqual({ delivered: 0 });
+  expect(client.startNew.mock.calls[1]).toEqual(client.startNew.mock.calls[0]);
+  expect(await f.step()).toEqual({ state: 'WAITING' });
+  expect(f.dispatch).toHaveBeenCalledOnce();
+  expect(await platform.execution.getStage(intentId, before.stageInstanceId)).toEqual(before);
+  expect(await platform.execution.getExecution(intentId)).toEqual(meta);
+  expect(
+    (await platform.execution.getExecutionRecords(intentId)).events.filter(
+      (e) => e.eventType === 'v2.execution.recovery-requested',
+    ),
+  ).toHaveLength(1);
+  await f.complete('FAILED');
+  expect((await f.post('recover')).status).toBe(409);
+});
