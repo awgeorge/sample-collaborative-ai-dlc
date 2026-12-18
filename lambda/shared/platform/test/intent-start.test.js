@@ -1,3 +1,4 @@
+import { createGitHubIssues } from '../intent-github-issues.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
@@ -30,6 +31,12 @@ const intentLaunch = {
 };
 const database = 'intent_start_' + randomUUID().replaceAll('-', '');
 const approvedRepos = [];
+const issueFetch = vi.fn();
+const issues = createGitHubIssues({
+  origin: 'https://dashboard.invalid',
+  bindings: approvedRepos,
+  access: async () => ({ fetchImpl: issueFetch }),
+});
 let root, pool, platform, owner, other, actor, release, controller;
 const user = () =>
   platform.identities.resolve({ issuer: 'https://issuer.invalid', subject: randomUUID() });
@@ -46,7 +53,7 @@ beforeAll(async () => {
   await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
   const objects = new Map();
   platform = await createPostgresPlatform({
-    intentLaunch: { ...intentLaunch, github: approvedRepos },
+    intentLaunch: { ...intentLaunch, github: approvedRepos, issues },
     provider: 'local',
     pool,
     binding: {
@@ -1723,4 +1730,97 @@ it('offers rewind only at a fully parked lane boundary and withdraws it on the f
   await f.drive();
   expect((await f.post('rewind', request)).status).toBe(202);
   expect((await f.records()).humanTasks.some((t) => t.status === 'pending')).toBe(false);
+});
+
+it('offers only approved GitHub issues to members and pins the verified source across draft configuration', async () => {
+  const repo = 'team/tracked';
+  const {
+    scope: { projectId },
+  } = await fork(false, false, { gitRepo: repo });
+  const binding = {
+    projectId,
+    repo,
+    repositoryId: 81,
+    installationId: 17,
+    issueReaderInstallationId: 18,
+    baseBranch: 'main',
+  };
+  approvedRepos.push(binding);
+  const issue = {
+    number: 9,
+    title: 'Issue',
+    node_id: 'private-node',
+    html_url: 'https://github.com/' + repo + '/issues/9',
+    state: 'open',
+  };
+  issueFetch.mockImplementation(async (url) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/comments')) return Response.json([{ id: 1, body: 'Repro' }]);
+    if (path.endsWith('/issues/9')) return Response.json(issue);
+    if (path.endsWith('/issues')) return Response.json([issue]);
+    throw new Error('Unexpected issue request');
+  });
+  const userId = await user();
+  await platform.membership.change({
+    spaceId: projectId,
+    userId,
+    actorId: owner,
+    role: 'member',
+    action: 'member-added',
+  });
+  const call = api(userId);
+  const rootPath = '/projects/' + projectId;
+  const source = {
+    bindingId: 'github-issues-81',
+    resourceId: '9',
+    resourceType: 'issue',
+    resourceUrl: issue.html_url,
+  };
+  const list = rootPath + '/trackers/' + source.bindingId + '/issues';
+  const path = rootPath + '/intents';
+  const input = { draftOnly: true, title: 'Seed', prompt: 'Imported text', source };
+  expect((await api(other)(list)).status).toBe(403);
+  expect((await api(other)(path, 'POST', input)).status).toBe(403);
+  expect((await call(list.replace('-81', '-82'))).status).toBe(409);
+  expect(issueFetch).not.toHaveBeenCalled();
+  const project = (await call(rootPath)).body;
+  expect(project.trackers).toMatchObject([{ id: source.bindingId, externalProjectKey: repo }]);
+  expect(JSON.stringify(project)).not.toContain('nstallationId');
+  expect((await call(list)).body.items).toMatchObject([{ resourceId: '9' }]);
+  expect((await call(list + '/9/comments?page=1')).body.comments).toMatchObject([
+    { body: 'Repro' },
+  ]);
+  const draft = await call(path, 'POST', input);
+  expect(draft).toMatchObject({
+    status: 201,
+    body: { source: { ...source, provider: 'github-issues' } },
+  });
+  const item = path + '/' + draft.body.id;
+  const patch = (ifDraftRevision, fields) => call(item, 'PATCH', { ifDraftRevision, ...fields });
+  expect((await patch(0, { source: { ...source, nodeId: 'fake' } })).status).toBe(400);
+  expect((await patch(0, { source: null })).body.source).toBeNull();
+  expect((await patch(1, { source })).body.source).toMatchObject(source);
+  expect(
+    (await patch(2, { configuration: { kind: 'aidlc', initial: true } })).body.source,
+  ).toMatchObject(source);
+  expect((await patch(3, { prompt: 'Edited' })).body.source).toMatchObject(source);
+  expect((await patch(4, { source })).body.source).toMatchObject(source);
+  await connect(userId);
+  const start = () => call(item + '/start', 'POST', { ifDraftRevision: 5, agentCli: 'copilot' });
+  binding.installationId = 99;
+  expect((await start()).status).not.toBe(200);
+  binding.installationId = 17;
+  expect((await start()).status).toBe(200);
+  const detail = (await call(item)).body;
+  expect(detail.intent.source).toMatchObject(source);
+  expect(JSON.stringify(detail)).not.toContain('private-node');
+  const { rows } = await pool.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'INTENT#%'",
+    [draft.body.id],
+  );
+  expect(rows[0].data.plan.githubIssue).toMatchObject({
+    binding,
+    nodeId: issue.node_id,
+    number: 9,
+  });
 });

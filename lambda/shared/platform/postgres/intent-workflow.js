@@ -43,6 +43,7 @@ async function signal(db, scope, name, callback) {
 // Only a trusted controller can schedule a run, acknowledge a dispatch or
 // report its completion. The worker's stage row alone never advances the plan.
 export function createIntentWorkflowRepository({
+  issueSource,
   binding,
   roles,
   archiveStageOutputs,
@@ -108,6 +109,7 @@ export function createIntentWorkflowRepository({
       );
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
     }
+    if (!restart && meta.source) await issueSource.capture(db, meta, plan);
     const copilot =
       meta.agentCli === 'copilot'
         ? await captureIntentCopilot(db, meta, Date.parse(clock()), { launchClientId })
@@ -748,6 +750,7 @@ export function createIntentWorkflowRepository({
     drafts:
       intentLaunch &&
       createIntentDrafts({
+        issueSource,
         intentLaunch,
         pool,
         binding,
@@ -758,6 +761,7 @@ export function createIntentWorkflowRepository({
         insertExecution,
         saveMeta,
       }),
+    issues: intentLaunch?.issues,
     start: intentLaunch && start,
     lifecycle:
       intentLaunch &&

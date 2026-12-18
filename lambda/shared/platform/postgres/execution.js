@@ -1,3 +1,4 @@
+import { createIssueSource } from './intent-issue-source.js';
 import { randomUUID, createHash } from 'node:crypto';
 import {
   buildExecutionMeta,
@@ -112,6 +113,7 @@ export function createPostgresExecutionRepository(
     if (ownership) await ownedStage(db, row, ownership);
     return row;
   };
+  const issueSource = createIssueSource({ pool, intentLaunch, read, lock, put });
   const indexedMeta = (meta) => {
     const { GSI3PK: _pk, GSI3SK: _sk, ...rest } = meta;
     return {
@@ -199,12 +201,7 @@ export function createPostgresExecutionRepository(
     async createBusinessDraft({ projectId, userId, input }) {
       const invalid = validateBusinessDraft(input);
       if (invalid) throw new PlatformError('INVALID_DRAFT', invalid.error);
-      if (input.source != null)
-        throw new PlatformError(
-          'TRACKER_SOURCE_UNAVAILABLE',
-          'Tracker source binding has not been ported',
-          501,
-        );
+      const pin = await issueSource.prepare({ projectId, userId, input });
       const id = ids();
       const item = buildExecutionMeta({
         executionId: id,
@@ -213,6 +210,7 @@ export function createPostgresExecutionRepository(
         platform: binding,
         status: 'DRAFT',
         configurationPending: true,
+        source: pin?.source,
         title: input.title?.trim() || null,
         prompt: input.prompt?.trim() || null,
         draftSetup: input.draftSetup,
@@ -228,7 +226,9 @@ export function createPostgresExecutionRepository(
         ).rows[0];
         if (project?.data.kind !== 'v2')
           throw new PlatformError('INVALID_PROJECT_KIND', 'Project is not a v2 project');
-        return insertExecution(db, item);
+        const saved = await insertExecution(db, item);
+        await issueSource.save(db, saved, pin);
+        return saved;
       });
     },
     async updateBusinessDraft({ projectId, intentId, userId, input }) {
@@ -239,12 +239,7 @@ export function createPostgresExecutionRepository(
           'Read the draft before editing it',
           428,
         );
-      if (input.source != null)
-        throw new PlatformError(
-          'TRACKER_SOURCE_UNAVAILABLE',
-          'Tracker source binding has not been ported',
-          501,
-        );
+      const pin = await issueSource.prepare({ projectId, intentId, userId, input });
       for (const field of ['title', 'prompt'])
         if (input[field] !== undefined && input[field] !== null && typeof input[field] !== 'string')
           throw new PlatformError('INVALID_DRAFT', `${field} must be text or null`);
@@ -262,13 +257,15 @@ export function createPostgresExecutionRepository(
         if ((before.draftRevision ?? 0) !== input.ifDraftRevision)
           throw conditionalFailure('Draft changed; reload before saving');
         const fields = Object.fromEntries(
-          ['title', 'prompt', 'source']
+          ['title', 'prompt']
             .filter((key) => input[key] !== undefined)
             .map((key) => [key, input[key]]),
         );
         const next = { ...before, ...fields, draftRevision: input.ifDraftRevision + 1 };
         if (!next.title?.trim() && !next.prompt?.trim())
           throw new PlatformError('INVALID_DRAFT', 'A title or prompt is required');
+        if (pin !== undefined) next.source = pin?.source ?? null;
+        await issueSource.save(db, next, pin);
         return saveMeta(db, indexedMeta(next));
       });
     },
@@ -704,6 +701,7 @@ export function createPostgresExecutionRepository(
   return Object.freeze({
     ...repo,
     intentWorkflow: createIntentWorkflowRepository({
+      issueSource,
       binding,
       roles,
       insertExecution,

@@ -1,3 +1,5 @@
+import { createGitHubIssues } from '../shared/platform/intent-github-issues.js';
+import { createIntentGitHubAccess } from '../shared/platform/azure/intent-github.js';
 import { intentRoute } from './intent-client.js';
 import { intentGitHubBindings } from '../shared/platform/intent-github.js';
 import { quorumModelConfiguration } from '../shared/platform/azure/quorum-configuration.js';
@@ -62,7 +64,7 @@ export function azureQuorumConfiguration(env = process.env) {
 
 // The API submits a PostgreSQL outbox entry. Only the private controller
 // needs a Durable client or task-hub data permissions.
-export function azureIntentLaunchConfiguration(env = process.env) {
+export function azureIntentLaunchConfiguration(env = process.env, credential) {
   if (env.AZURE_INTENT_START_ENABLED === undefined || env.AZURE_INTENT_START_ENABLED === 'false')
     return;
   const account = env.INTENT_STORAGE_ACCOUNT;
@@ -75,7 +77,15 @@ export function azureIntentLaunchConfiguration(env = process.env) {
   )
     throw new PlatformError('INVALID_INTENT_PROFILE', 'A dedicated intent route is required', 503);
   const github = intentGitHubBindings(env);
+  const issues =
+    github?.some((b) => b.issueReaderInstallationId) &&
+    createGitHubIssues({
+      bindings: github,
+      origin: env.APPLICATION_ORIGIN,
+      access: createIntentGitHubAccess({ env, credential, issueReader: true }),
+    });
   return {
+    ...(issues && { issues }),
     ...(github && { github }),
     route: intentRoute({ name: env.INTENT_HUB_NAME, account }),
     model: env.INTENT_COPILOT_MODEL,

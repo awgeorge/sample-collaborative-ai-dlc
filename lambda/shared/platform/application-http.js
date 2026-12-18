@@ -45,8 +45,10 @@ export function createApplicationHttp({
       throw new PlatformError('SPACE_FORBIDDEN', `Space ${action} permission required`, 403);
     return member;
   };
+  const issues = platform.controllerActivities?.intentWorkflow?.issues;
   const projectDto = (project, member) => ({
     ...project,
+    ...(issues && { trackers: issues.trackers(project) }),
     userRole: member.membershipRole,
     permissions: spacePermissions(member.membershipRole),
   });
@@ -207,6 +209,21 @@ export function createApplicationHttp({
           url: url?.startsWith('azure-devops:') ? url : url == null ? null : segment(url),
         }),
       );
+    }
+    const tracker = /^trackers\/([^/]+)\/issues(?:\/([1-9]\d*)(\/comments)?)?$/.exec(tail);
+    if (tracker && method === 'GET' && issues) {
+      await access(projectId, user, 'write');
+      const project = await platform.knowledge.getProject(projectId);
+      if (!project) throw new PlatformError('PROJECT_NOT_FOUND', 'Space not found', 404);
+      const page = await issues.browse(
+        project,
+        segment(tracker[1]),
+        tracker[2],
+        tracker[3],
+        params,
+      );
+      await access(projectId, user, 'write');
+      return result(page);
     }
     if (tail === 'intents') {
       await access(projectId, user, method === 'GET' ? 'read' : 'write');

@@ -141,6 +141,7 @@ async function validateSelection(library, meta) {
 }
 
 export function createIntentDrafts({
+  issueSource,
   intentLaunch,
   pool,
   binding,
@@ -177,7 +178,7 @@ export function createIntentDrafts({
         input,
         config !== undefined
           ? ['configuration', 'ifDraftRevision']
-          : ['title', 'prompt', 'conversationLanguage', 'ifDraftRevision', ...selection],
+          : ['title', 'prompt', 'source', 'conversationLanguage', 'ifDraftRevision', ...selection],
       );
       if (!Number.isSafeInteger(input.ifDraftRevision) || input.ifDraftRevision < 0)
         throw new PlatformError(
@@ -203,7 +204,14 @@ export function createIntentDrafts({
           );
       }
     } else {
-      requireFields(input, ['draftOnly', 'title', 'prompt', ...configuration, ...selection]);
+      requireFields(input, [
+        'draftOnly',
+        'title',
+        'prompt',
+        'source',
+        ...configuration,
+        ...selection,
+      ]);
       if (input.draftOnly !== undefined && input.draftOnly !== false)
         throw new PlatformError('INVALID_DRAFT', 'Expected a configured draft');
     }
@@ -216,6 +224,7 @@ export function createIntentDrafts({
       if (Object.hasOwn(input, field)) text[field] = input[field];
     const invalid = validateBusinessDraft(text);
     if (invalid) throw new PlatformError('INVALID_DRAFT', invalid.error);
+    const issue = await issueSource.prepare(request);
     const id = intentId ?? ids();
     const pin = !draft || config ? await snapshot(library, project, config ?? input) : null;
     const meta = pin
@@ -226,10 +235,12 @@ export function createIntentDrafts({
           projectId,
           intentId: id,
           status: 'DRAFT',
+          source: draft?.source,
           startedBy: draft?.startedBy ?? userId,
           startedAt: draft?.startedAt ?? clock(),
         })
       : { ...draft };
+    if (issue !== undefined) meta.source = issue?.source ?? null;
     if (pin) {
       meta.cliModels = { ...meta.cliModels, copilot: intentLaunch.model };
       meta.intentRoute = intentLaunch.route;
@@ -261,6 +272,7 @@ export function createIntentDrafts({
         throw conditionalFailure('Project or draft changed');
       await pin?.assertCurrent(db);
       const result = await (draft ? saveMeta(db, item) : insertExecution(db, item));
+      await issueSource.save(db, result, issue);
       await ensureIntentAnchor(
         db,
         { projectId, intentId: id, title: item.title ?? '', revision: item.draftRevision },

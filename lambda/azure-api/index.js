@@ -1,3 +1,4 @@
+import { ManagedIdentityCredential } from '@azure/identity';
 import { app } from '@azure/functions';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
 import {
@@ -9,10 +10,13 @@ import { registerPlatformApi } from './functions.js';
 import { publishApplicationEvents } from '../shared/platform/application-events.js';
 
 const quorumDispatch = azureQuorumConfiguration();
+const settings = azureApiConfiguration();
+const credential = new ManagedIdentityCredential({ clientId: settings.managedIdentityClientId });
 const platform = await createAzurePlatform({
-  ...azureApiConfiguration(),
+  ...settings,
+  credential,
   quorumDispatch,
-  intentLaunch: azureIntentLaunchConfiguration(),
+  intentLaunch: azureIntentLaunchConfiguration(process.env, credential),
 });
 registerPlatformApi({
   platform,
