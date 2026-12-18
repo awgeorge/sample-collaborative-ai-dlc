@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -112,6 +113,63 @@ export async function packageAzure(target, destination) {
         path.basename(file) === 'migrations' || /^\d+[-\w]+\.sql$/.test(path.basename(file)),
     },
   );
+}
+
+// Let npm select the transitive closure, including nested versions and peers.
+// Standalone npm ci on the entire workspace lock also installs unrelated SDKs.
+export async function stageAzureRuntime(target, directory) {
+  await packageAzure(target, directory);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'package.json'), 'utf8'));
+  const { packages } = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'));
+  if (target === 'yjs-azure') {
+    // Yjs has its own lockfile outside the backend workspaces. Retain the
+    // platform lock for shared dependencies and add only missing entries.
+    const yjs = JSON.parse(
+      await readFile(path.join(root, 'lambda/yjs-server/package-lock.json'), 'utf8'),
+    );
+    for (const [key, entry] of Object.entries(yjs.packages)) packages[key] ??= entry;
+  }
+  const lock = path.join(directory, 'package-lock.json');
+  await writeFile(
+    lock,
+    JSON.stringify({
+      name: manifest.name,
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': manifest,
+        ...Object.fromEntries(
+          Object.entries(packages).filter(
+            ([name, entry]) => name.startsWith('node_modules/') && !entry.link && !entry.dev,
+          ),
+        ),
+      },
+    }),
+  );
+  const npm = (...args) =>
+    execFileSync(
+      'npm',
+      [...args, '--ignore-scripts', '--no-audit', '--no-fund', '--omit=dev', '--no-bin-links'],
+      { cwd: directory, stdio: ['ignore', 'ignore', 'inherit'] },
+    );
+  npm('prune', '--package-lock-only', '--offline');
+  const selected = JSON.parse(await readFile(lock, 'utf8')).packages;
+  for (const [name, entry] of Object.entries(selected)) {
+    if (!name) continue;
+    const pinned = packages[name];
+    if (
+      !pinned?.integrity?.startsWith('sha512-') ||
+      pinned.integrity !== entry.integrity ||
+      pinned.resolved !== entry.resolved ||
+      pinned.version !== entry.version ||
+      entry.hasInstallScript ||
+      entry.cpu ||
+      entry.os ||
+      /^node_modules\/(?:@aws-sdk|@github|gremlin|vitest)(?:\/|$)/.test(name)
+    )
+      throw new Error('Unexpected Azure runtime dependency: ' + name);
+  }
+  npm('ci', '--prefer-offline');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -31,6 +31,8 @@ jobs:
             lambda/yjs-server/package-lock.json
       - run: npm ci
       - run: npm ci --prefix lambda/yjs-server --ignore-scripts
+      - run: npm run package:azure-yjs
+      - run: docker build --network=none lambda/dist/yjs-azure
       # The test harness owns disposable PostgreSQL, DynamoDB Local and Azurite.
       - run: npm run test:platform
         env:
