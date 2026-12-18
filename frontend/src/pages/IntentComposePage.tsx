@@ -420,6 +420,11 @@ function IntentComposePageContent() {
           const refreshed = await intentsService.attachments(projectId, intentId);
           setAttachments(refreshed.attachments);
           setAttachmentRevision(refreshed.attachmentRevision);
+          const saved = new Set(refreshed.attachments.map((file) => file.attachmentId));
+          if (uploads.every((file) => saved.has(file.attachmentId))) {
+            setUploadProgress(null);
+            return;
+          }
         }
         const rejected = results.find(
           (result): result is PromiseRejectedResult => result.status === 'rejected',
@@ -476,7 +481,14 @@ function IntentComposePageContent() {
 
   useEffect(() => {
     const files = routeState?.incomingFiles;
-    if (!draftReady || !intent || incomingFilesStarted.current || !files?.length) return;
+    if (
+      !draftReady ||
+      !intent ||
+      (hosted && projectLoading) ||
+      incomingFilesStarted.current ||
+      !files?.length
+    )
+      return;
     incomingFilesStarted.current = true;
     const state = { ...location.state };
     delete state.incomingFiles;
@@ -492,7 +504,7 @@ function IntentComposePageContent() {
     void handleAttachmentPick(files);
     // The handler uses the current draft and attachment revision at the first ready render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftReady, intent]);
+  }, [draftReady, intent, hosted, projectLoading, uploadsEnabled]);
 
   // Seed the CRDT from the persisted row once synced (no-op if peers already
   // populated it).

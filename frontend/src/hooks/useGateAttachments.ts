@@ -81,6 +81,7 @@ export function useGateAttachments(
     setError(null);
     try {
       selected.forEach(validateAttachmentFile);
+      const beforeUpload = revision.current;
       const { uploads } = await intentsService.attachmentUploadUrls(
         projectId,
         intentId,
@@ -98,6 +99,40 @@ export function useGateAttachments(
           uploadAttachment(reservation, selected[index], signal, setProgress),
         ),
       );
+      signal.throwIfAborted();
+      // An authenticated PUT can commit even when its response is lost.
+      // Release only unfinished reservations using the pre-upload revision,
+      // then reconcile the durable list before asking for a retry.
+      const interrupted = uploads.filter(
+        (reservation, index) =>
+          reservation.transport === 'application' && results[index].status === 'rejected',
+      );
+      if (interrupted.length) {
+        await Promise.allSettled(
+          interrupted.map((file) =>
+            intentsService.deleteAttachment(
+              projectId,
+              intentId,
+              file.attachmentId,
+              beforeUpload,
+              humanTaskId,
+            ),
+          ),
+        );
+        signal.throwIfAborted();
+        const current = await intentsService.gateAttachments(projectId, intentId, humanTaskId);
+        signal.throwIfAborted();
+        applyFiles(current, signal);
+        const saved = new Set(current.attachments.map((file) => file.attachmentId));
+        const missing = uploads.filter((file) => !saved.has(file.attachmentId));
+        if (missing.length)
+          setError(
+            'Could not confirm upload of ' +
+              missing.map((file) => file.filename).join(', ') +
+              '. Check the file list before retrying.',
+          );
+        return;
+      }
       const failed = selected.filter((_, index) => results[index].status === 'rejected');
       const expected = new Set(
         uploads

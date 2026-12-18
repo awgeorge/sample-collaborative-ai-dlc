@@ -20,3 +20,17 @@ export async function downloadAttachment(path: string, preview: boolean) {
   const safe = preview ? blob : new Blob([blob], { type: 'application/octet-stream' });
   return { url: URL.createObjectURL(safe), expiresIn: 0 };
 }
+
+// A hosted download is an object URL owned by this tab. Give the browser
+// time to consume it before releasing it. Provider URLs have their own TTL.
+export function saveAttachmentDownload(url: string, filename: string) {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener noreferrer';
+  try {
+    link.click();
+  } finally {
+    if (url.startsWith('blob:')) window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}

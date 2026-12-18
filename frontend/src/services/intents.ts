@@ -233,6 +233,7 @@ export interface IntentAttachment {
   size: number;
   s3Key?: string;
   s3VersionId?: string;
+  previewSupported?: boolean;
   uploadedBy: string;
   uploadedByName?: string | null;
   uploadedAt: string;

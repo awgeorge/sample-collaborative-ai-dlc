@@ -1,3 +1,4 @@
+import { saveAttachmentDownload } from '@/services/attachment-download';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Download, Paperclip, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -180,12 +181,7 @@ function AttachmentFile({
       if (inline) {
         setPreview({ url, local });
       } else {
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = file.filename;
-        link.rel = 'noopener noreferrer';
-        link.click();
-        if (local) window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        saveAttachmentDownload(url, file.filename);
       }
     } catch (reason) {
       if (mounted.current)

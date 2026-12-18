@@ -201,3 +201,30 @@ it('retains per-question scope through upload and recovery without partitioning 
   expect(result.current.files).toEqual([shared, questionFile]);
   expect(result.current.attachmentIds).toEqual(['shared', 'a1']);
 });
+
+it('recovers a committed hosted gate file after a lost PUT response without deleting its new revision', async () => {
+  const { result } = renderHook(() => useGateAttachments('p1', 'i1', 'h1'));
+  await waitFor(() => expect(result.current.busy).toBe(false));
+  vi.mocked(intentsService.attachmentUploadUrls).mockResolvedValue({
+    uploads: [
+      {
+        ...file,
+        transport: 'application',
+        contentType: 'application/pdf',
+        url: '/files/a1',
+        fields: {},
+        expiresIn: 300,
+      },
+    ],
+  });
+  vi.mocked(uploadAttachment).mockRejectedValueOnce(new Error('Disconnected'));
+  vi.mocked(intentsService.deleteAttachment).mockRejectedValueOnce(new Error('Stale revision'));
+  vi.mocked(intentsService.gateAttachments).mockResolvedValue({
+    attachments: [file],
+    attachmentRevision: 1,
+  });
+  await act(() => result.current.upload([new File(['abc'], file.filename)]));
+  expect(intentsService.deleteAttachment).toHaveBeenCalledWith('p1', 'i1', 'a1', 0, 'h1');
+  expect(result.current.error).toBeNull();
+  expect(result.current.attachmentIds).toEqual(['a1']);
+});
