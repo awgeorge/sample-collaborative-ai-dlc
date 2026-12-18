@@ -1142,6 +1142,8 @@ it('rewinds GitHub work onto a new branch from the retained verified commit with
     if (task.kind === 'pin') return [source];
     if (task.kind === 'checkout') return seed;
     if (task.kind === 'prepare') return { ...head, branch: task.branch, expected: null };
+    if (task.kind === 'publish') return task.result.sha;
+    if (task.kind === 'verify') return task.prepared.map((item) => item.sha);
   });
   f.dispatch.repository = repository;
   const settle = async () => {

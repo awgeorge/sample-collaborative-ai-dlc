@@ -72,3 +72,43 @@ it('refuses unexpected Git metadata and workflow writes before publishing any br
   }
   expect(f.writes).toEqual([]);
 });
+
+it('keeps both lane histories for identical edits and rechecks authorization before any ref mutation', async () => {
+  const seed = { entries: await git.checkout(projectId, [binding], [pin]) };
+  const checkpoint = { entries: [...seed.entries, ['workspace/other', 'file', 'YQ==']] };
+  const branch = 'aidlc/identical';
+  const common = {
+    projectId,
+    binding,
+    multi: false,
+    seed,
+    branch,
+    pin,
+    date: new Date().toISOString(),
+    checkpoint,
+  };
+  const first = await git.prepare({
+    ...common,
+    key: 'one',
+    lane: { base: pin, branch: branch + '--s1-unit-one', checkpoint },
+  });
+  await expect(
+    git.publish(projectId, binding, first, async () => {
+      throw new Error('revoked');
+    }),
+  ).rejects.toThrow('revoked');
+  expect(f.writes).toHaveLength(0);
+  await git.publish(projectId, binding, first);
+  const next = await git.prepare({
+    ...common,
+    key: 'two',
+    prior: first,
+    lane: { base: pin, branch: branch + '--s1-unit-two', checkpoint },
+  });
+  expect(next.tree).toBe(first.tree);
+  expect(next.sha).not.toBe(first.sha);
+  await git.publish(projectId, binding, next);
+  expect(f.git(binding.repo, ['show', '-s', '--format=%P', branch])).toBe(
+    first.sha + ' ' + next.unit.sha,
+  );
+});

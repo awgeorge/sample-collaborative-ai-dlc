@@ -118,11 +118,12 @@ export function createGitHubObjects(access) {
     }
     // A lost write acknowledgement is reconciled by reading the exact ref.
     // Never move an unknown head, force a push or update a source branch.
-    async function updateRef(branch, expected, next) {
+    async function updateRef(branch, expected, next, beforeWrite) {
       check(branch.startsWith('aidlc/') && branch !== binding.baseBranch);
       const before = await head(branch);
       if (before === next) return;
       check(before === expected);
+      await beforeWrite?.();
       if (expected)
         await request('refs/heads/' + branch, { sha: sha(next), force: false }, 'PATCH');
       else await request('refs', { ref: 'refs/heads/' + branch, sha: sha(next) });
@@ -218,7 +219,9 @@ export function createGitHubObjects(access) {
     async function commit(snapshot, base, other) {
       const current = files(snapshot, prefix);
       const tree = gitTreeId(current.values());
-      if (tree === base.tree) return { sha: base.sha, tree };
+      // Identical edits from two lanes still need both reviewed commits
+      // in the ancestry of the target.
+      if (tree === base.tree && !other) return { sha: base.sha, tree };
       for (const path of new Set([...original.keys(), ...current.keys()])) {
         if (/^\.github\/workflows\//i.test(path))
           check(
@@ -265,17 +268,19 @@ export function createGitHubObjects(access) {
     };
   }
 
-  async function publish(projectId, binding, result) {
+  async function publish(projectId, binding, result, beforeWrite) {
     const { updateRef } = await client(projectId, binding, 'write');
     check(result.repo === binding.repo);
-    if (result.unit) await updateRef(result.unit.branch, null, result.unit.sha);
-    await updateRef(result.branch, result.expected, result.sha);
+    if (result.unit) await updateRef(result.unit.branch, null, result.unit.sha, beforeWrite);
+    await updateRef(result.branch, result.expected, result.sha, beforeWrite);
+    return result.sha;
   }
 
   async function verify(projectId, binding, result) {
     const { head } = await client(projectId, binding, 'read');
     check(result.repo === binding.repo && (await head(result.branch)) === sha(result.sha));
     if (result.unit) check((await head(result.unit.branch)) === sha(result.unit.sha));
+    return result.sha;
   }
   return { pin: pinSource, checkout, prepare, publish, verify };
 }

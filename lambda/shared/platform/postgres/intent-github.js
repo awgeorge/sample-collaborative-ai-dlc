@@ -114,7 +114,25 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
     if (!dispatch.repository) throw conditionalFailure('GitHub integration is unavailable');
     let result;
     try {
-      result = await dispatch.repository(git);
+      result = await dispatch.repository(git, async () => {
+        // The token exchange and ref read may race revocation or a retry.
+        // A superseded controller must never issue a fresh branch mutation.
+        const allowed = await current(git.scope, async (context) => {
+          if (!isDeepStrictEqual(context.run.github, github)) return false;
+          await authorize(context);
+          return true;
+        });
+        if (allowed !== true) throw conditionalFailure();
+      });
+      if (
+        (git.kind === 'publish' && result !== git.result.sha) ||
+        (git.kind === 'verify' &&
+          !isDeepStrictEqual(
+            result,
+            git.prepared.map((p) => p.sha),
+          ))
+      )
+        throw conditionalFailure();
     } catch {
       // Never store provider bodies or exception text in the workflow.
       return current(git.scope, async (context) => {
@@ -154,6 +172,9 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
           result.repo !== git.binding.repo ||
           result.branch !== git.branch ||
           result.expected !== (git.prior?.sha ?? null) ||
+          (result.unit &&
+            (result.unit.branch !== git.lane?.branch || !/^[0-9a-f]{40}$/.test(result.unit.sha))) ||
+          !/^[0-9a-f]{40}$/.test(result.tree) ||
           !/^[0-9a-f]{40}$/.test(result.sha)
         )
           throw conditionalFailure();

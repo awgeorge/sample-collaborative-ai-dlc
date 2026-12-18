@@ -788,7 +788,9 @@ it.for([false, true])(
       expect(await settle()).toBe('WAITING');
       const first = github.head(repos[0], branch);
       expect(github.git(repos[0], ['show', first + ':a'])).toBe('a');
-      expect(github.git(repos[1], ['ls-tree', '--name-only', branch])).not.toContain('\na\n');
+      expect(github.git(repos[1], ['ls-tree', '--name-only', branch]).split('\n')).not.toContain(
+        'a',
+      );
       const writes = github.writes.length;
       expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
       expect(f.dispatch).toHaveBeenCalledTimes(2);
@@ -799,6 +801,20 @@ it.for([false, true])(
       github.faults.lost = repos[1];
       expect(await settle()).toBe('WAITING');
       expect(github.writes).toHaveLength(writes + 2);
+      expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
+      // The first receipt by itself no longer proves that its ref still
+      // points to the reviewed commit when the second repo recovers.
+      const ref = 'refs/heads/' + branch;
+      github.git(repos[0], ['update-ref', ref, github.head(repos[0], 'main')]);
+      restoreDispatcher();
+      expect(await settle()).toBe('WAITING');
+      expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
+      expect(f.dispatch).toHaveBeenCalledTimes(2);
+      expect(github.writes).toHaveLength(writes + 2);
+      github.git(repos[0], ['update-ref', ref, first]);
+      const repository = f.dispatch.repository;
+      f.dispatch.repository = async (task) => (task.kind === 'verify' ? [first] : repository(task));
+      expect(await settle()).toBe('WAITING');
       expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
       restoreDispatcher();
       expect(await settle()).toBe('WAITING');

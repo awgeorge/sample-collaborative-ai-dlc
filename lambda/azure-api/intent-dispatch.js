@@ -417,7 +417,7 @@ export function createAzureIntentDispatcher({
   }
 
   const objects = githubAccess && createGitHubObjects(githubAccess);
-  async function repository(task) {
+  async function repository(task, beforeWrite) {
     const { scope, kind, bindings, binding, lane } = task;
     ensure(scope.route === route && objects);
     const { projectId } = scope;
@@ -444,10 +444,12 @@ export function createAzureIntentDispatcher({
         checkpoint: await load(task.checkpoint),
         ...(lane && { lane: { ...lane, checkpoint: await load(lane.checkpoint) } }),
       });
-    if (kind === 'publish') return objects.publish(projectId, binding, task.result);
+    if (kind === 'publish') return objects.publish(projectId, binding, task.result, beforeWrite);
     ensure(kind === 'verify' && task.prepared.length === bindings.length);
+    const verified = [];
     for (const [index, b] of bindings.entries())
-      await objects.verify(projectId, b, task.prepared[index]);
+      verified.push(await objects.verify(projectId, b, task.prepared[index]));
+    return verified;
   }
 
   const dispatch = (input) => {
