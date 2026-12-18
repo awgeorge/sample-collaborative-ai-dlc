@@ -208,16 +208,61 @@ other knowledge domains, runtime artifact derivation,
 full tenant administration, provider delivery and managed environments are not
 advertised as implemented. Unsupported operations fail explicitly.
 
-`lambda/yjs-server/server-azure.js` is a separate entry point for the existing
-collaboration service. It requires `AZURE_YJS_CLIENT_ID`, `YJS_INSTANCE_ID`,
-`YJS_ADVERTISE_ADDRESS`, `YJS_BIND_HOST` and `YJS_CLUSTER_ENABLED=true`, in
-addition to the explicit platform/database/Entra settings. The advertised
-address must be a trusted private IPv4 WebSocket endpoint; public origin
-routing and peer-network isolation still require deployment qualification.
+### Private shared editing deployment
 
-The API and Yjs host require the same explicitly version-pinned document-token
-secret: `AZURE_KEY_VAULT_URL`, `YJS_TOKEN_SECRET_NAME` and
-`YJS_TOKEN_SECRET_VERSION`. It is not a Copilot credential or repository token.
+The optional `collaboration` input in `infra/azure/collaboration.tf` targets the
+existing stopped `quorum_applications` API and consent sites. It requires a
+routed Quorum environment, a distinct Entra SPA registration and a dedicated
+private /23 outside the platform and hosted intent address ranges. Omitting
+the input leaves the existing deployment unchanged.
+
+1. Set `collaboration.browser_client_id` and `collaboration.integration_address_space`
+   with `release` omitted. Review `collaboration_bootstrap`. This stage prepares
+   a private Container Apps environment and DNS, an empty document vault,
+   a separate Yjs identity, and Web PubSub with public and key access disabled.
+   The dashboard and document host have read access to the dedicated vault.
+   The control identity alone gets the
+   [Web PubSub service role](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-authorize-from-application).
+2. Map the returned Yjs principal in PostgreSQL and verify the database schema
+   and grants. It needs identity resolution, access checks on canonical records,
+   member registration, scope locks and conditional document lease writes.
+   Keep execution, deployment and admission privileges separate. Store a
+   randomly generated document signing secret of at least 256 bits as
+   `yjs-signing` in the returned vault using the approved secret bootstrap
+   process. Do not supply its value to Terraform.
+3. Run `npm run package:azure-yjs` from a clean checkout with backend and Yjs
+   dependencies installed. Build with `docker build --network=none lambda/dist/yjs-azure`.
+   Use a fresh destination for each package. After review and private registry
+   publication, set `collaboration.release.image_digest` to the `sha256:…`
+   digest in the returned `azure-yjs` repository and `secret_version` to the
+   32-character Key Vault version. This stage creates the document host and
+   configures both services with `AZURE_KEY_VAULT_URL`, `YJS_TOKEN_SECRET_NAME`
+   and `YJS_TOKEN_SECRET_VERSION`. Drain old connections and restart both
+   services together when rotating. Keep the API stopped pending verification.
+4. Use only the named `terraform output -json collaboration_deployment`
+   result as input to `npm run package:azure-dashboard -- <file.json>` at
+   repository root with frontend dependencies installed. The fresh
+   `lambda/dist/azure-dashboard` directory contains `site/` and a separate
+   `routes.conf` include for an existing private NGINX HTTPS server. Serve
+   only `site/`. Check upstream CA trust, private DNS and TLS, disable logging
+   of query strings and authorization headers throughout the path, and
+   validate the configuration with the actual server before use. The API
+   keeps `/api/`. The more specific `/api/agent-auth/copilot/` route goes to
+   consent. Register the output's `entra_redirect` with the SPA and
+   `consent_redirect` with the GitHub OAuth application. Configure the API
+   scope under `api://<API client ID>`. Browsers must reach the private Yjs
+   and Web PubSub hosts over WSS. The package does not provision the browser
+   origin, certificates, DNS forwarding or application registrations.
+
+`lambda/yjs-server/server-azure.js` requires `AZURE_YJS_CLIENT_ID`,
+`YJS_BIND_HOST` and `YJS_CLUSTER_ENABLED=true` alongside the platform settings.
+The managed host sets `YJS_SINGLE_REPLICA=true`. It chooses a fresh identity
+per process, stores leases in PostgreSQL and snapshots in the artifacts
+container, and returns 503 during a conflicting live lease so clients retry.
+It cannot forward credentials or host multiple active peers. Independently
+managed multi-owner hosts still require `YJS_INSTANCE_ID` and a trusted
+private IPv4 WebSocket `YJS_ADVERTISE_ADDRESS`.
+
 Entra subjects map to stable application users before tokens or document
 permissions are evaluated. A scope token cannot authorize another principal.
 The local integration exercise uses independently signed test identities,
@@ -491,7 +536,7 @@ is needed for these commands:
 
 ```bash
 npm run test:platform
-npm run test:azure-infra
+npm run test:azure-infra -- --build-dashboard
 npm --workspace azure-api run build
 npm --workspace azure-broker run build
 npm --workspace azure-broker run build:quorum
@@ -499,6 +544,13 @@ npm --prefix lambda/yjs-server run build:azure
 npm --prefix frontend test -- src/services/auth.test.ts src/services/auth-entra.test.ts
 npm --prefix frontend run build
 ```
+
+The Azure validation workflow runs on pull requests and pushes to `main`.
+It exercises the platform contracts, builds the isolated Yjs image, checks
+the browser clients and tests the Azure root with mock providers. The
+`--build-dashboard` option builds the real React bundle from the same mock
+plan used by the startup parsers. It requires the frontend dependency tree.
+No deployment identity or actual Terraform backend is used.
 
 The platform suite starts uniquely named, disposable PostgreSQL, DynamoDB
 Local and Azurite containers, published only on `127.0.0.1`. It never uses
@@ -1078,6 +1130,27 @@ verifier. The API needs no task hub credentials, pool access or OAuth tokens.
 | `INTENT_COPILOT_MODEL`                      | Approved model identifier captured at configuration.                                                                    |
 | `COPILOT_OAUTH_CLIENT_ID`                   | Application client ID shared with consent and the private intent broker.                                                |
 | `INTENT_RELEASE_SHA256`                     | Lowercase SHA-256 of the activated intent application release manifest. Update with every activation or rollback.       |
+
+For the managed API, set `intent_dashboard` on a foundation with
+`intent_host`, a drain verifier and `quorum_applications`. Set `model` to the
+approved pinned model and `release_sha256` to the exact application manifest
+digest. When any repository has an `issueReaderInstallationId`, also supply
+`issue_reader.app_id` and `issue_reader.app_key_id`. The latter must reference
+a distinct signing key, including across rotations. Provision signing rights
+and private access to the GitHub key vault separately. OAuth client, workflow
+version and runtime profile must match the private intent sites.
+
+With the API stopped, install its settings before activation or rollback.
+The verifier reads the actual private site's profile before the transition
+and again before reopening admission. Readiness can inspect a running API
+for an active release. A mismatch blocks activation, while drain stays
+available. Restore the target settings before retrying a failed rollback.
+The verifier never starts the dashboard. Start it separately only after the
+approved hash is active. The route fingerprint includes the origin, Entra
+settings, model and optional issue reader. The manifest digest is checked
+separately so a ZIP change can use the same route. An existing unbound
+journal keeps its old fingerprint. Adding or changing a binding needs a
+drained route migration and cannot be done as a ZIP-only update.
 
 Use these requests under `/projects/{projectId}/intents` with space write
 access. Platform administrators also need membership.
@@ -2515,8 +2588,11 @@ also permit the Microsoft registry, AKS and identity endpoints listed in
 destinations except same-subnet traffic and the private registry's HTTPS
 addresses. The default route uses the firewall with BGP propagation off.
 Each configured Functions subnet gets the same route with separate rules
-for Entra discovery and the Functions extension CDN. Only the consent
-subnet gets both `github.com` and `api.github.com` for OAuth.
+for Entra discovery and the Functions extension CDN. The consent subnet
+gets `github.com` and `api.github.com` for OAuth. A configured GitHub
+controller also gets `api.github.com`. A configured dashboard issue reader
+gets the GitHub API and the attachment hosts listed above. The document
+subnet gets only the Microsoft infrastructure and identity destinations.
 
 This policy filters hostnames. It cannot restrict paths on `api.github.com`
 or distinguish infrastructure from session traffic on the same subnet.

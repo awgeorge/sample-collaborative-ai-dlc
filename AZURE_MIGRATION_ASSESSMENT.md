@@ -1,11 +1,11 @@
 # Azure migration gap assessment
 
-**18 December 2026 · [awgeorge PR #1](https://github.com/awgeorge/sample-collaborative-ai-dlc/pull/1) · code at `19199f3a`, including `main` at `2416aad7`**
+**18 December 2026 · [awgeorge PR #1](https://github.com/awgeorge/sample-collaborative-ai-dlc/pull/1) · local follow-up through `71c5a3a3`, including `main` at `2416aad7`**
 
 **Decision — keep hosted starts disabled.** The repository has a locally tested
-path for gated Copilot work with GitHub. The deployment still needs a way to
-connect that path to the dashboard and shared editing. A production cutover
-also requires live evidence of isolation, recovery and rollback.
+path for gated Copilot work with GitHub, a release-bound dashboard and
+private shared editing. A pilot still needs tenant and network setup, an
+approved toolchain and evidence of isolation, recovery and rollback.
 
 This assessment uses the [approved plan](AZURE_PLATFORM_PLAN.md), including
 the M0–M7 exit conditions and acceptance matrix. The first target is one
@@ -17,43 +17,32 @@ configured controller and returns `501` for unported routes.
 
 ## What blocks the first pilot
 
-### 1. Connect the dashboard to the active release
+### 1. Qualify the dashboard against an approved release
 
-The [intent lifecycle](scripts/intent-lifecycle.mjs) controls private hosts and
-database admission. The [API launch profile](lambda/azure-api/config.js)
-defaults to off. [Application settings](infra/azure/quorum-applications.tf)
-and [GitHub bindings](infra/azure/intent-release.tf) supply repository
-metadata, but the release workflow leaves the API's hub, storage account,
-model and `INTENT_RELEASE_SHA256` to the operator. A stale digest fails the
-[admission check](lambda/shared/platform/postgres/intent-drain.js). Issue
-import also needs a [separate reader App and signing key](lambda/shared/platform/azure/intent-github.js).
+The [Terraform binding](infra/azure/intent-release.tf) supplies the stopped
+API with the pinned model, approved manifest digest, hub, repository map
+and optional GitHub issue reader. [Release checks](scripts/intent-lifecycle.mjs)
+verify the live profile against the controller before opening admission.
+A mismatched API blocks activation and rollback. The verifier can still drain.
 
-**Next code change.** Add a preflight that compares the stopped dashboard
-API's non-secret configuration with the approved release manifest and the
-controller route before activation and after rollback. Check the OAuth client,
-model, repository bindings, optional reader identity and admission digest.
-Keep admission writes with the verifier. The API needs no pool or task hub
-credentials. Cover a mismatched digest, stale hub, missing reader key and
-interrupted rollback. Verify a fresh intent starts on the selected release
-and an existing intent keeps its original binding.
+Exercise this with real private hosts. Verify a fresh intent starts on the
+selected release, an existing intent keeps its binding and a failed rollback
+can resume after the target API settings are restored. Verify the dashboard
+has no access to intent queues, the worker pool or the publisher signing key.
 
-### 2. Deliver the dashboard and shared editing together
+### 2. Qualify private shared editing
 
-The [Entra client](frontend/src/services/auth-entra.ts),
-[Azure Yjs host](lambda/yjs-server/server-azure.js) and
-[Web PubSub adapter](lambda/shared/platform/azure/realtime.js) exist.
-The [Azure root](infra/azure/) has private Functions and storage resources.
-It lacks a complete frontend and Yjs rollout, browser-facing routes and
-Web PubSub provisioning or binding to an existing service.
-[Host configuration](lambda/shared/platform/azure/configuration.js) enables
-collaboration and event delivery separately. Configuring one leaves the other
-unavailable.
+[Terraform](infra/azure/collaboration.tf) stages the identity, private
+document vault, Web PubSub service and network before deploying a digest-pinned
+Yjs host. The [dashboard packager](frontend/package-azure.mjs) builds the SPA
+and private API and consent routes. The [setup guide](docs/development/azure-platform.md#private-shared-editing-deployment)
+covers the external HTTPS origin, certificates, Entra and OAuth registrations,
+private DNS, database grants, image publication and secret bootstrap.
 
-Wire the frontend origin, Entra redirects, API and consent routes, Yjs
-WebSocket routing, the shared versioned document secret, and intent-scoped
-PubSub permissions. Verify two signed-in users can edit, reconnect after an
-owner restart and recover exactly one draft. Revoke one user's membership and
-verify both edits and event access stop. Preserve the viewer's read-only role.
+Test two signed-in users over the actual private routes. Restart the owner
+and recover exactly one draft. Revoke membership and verify both edits and
+event access stop. Verify the viewer stays read-only. The first deployment
+uses one document replica and requires capacity and failover measurements.
 
 ### 3. Prove what the worker can deliver
 
@@ -66,15 +55,12 @@ direct shell and credential access disabled. Define the supported toolchain,
 run checks in isolation against the exact revision and block delivery on
 missing or failed required checks.
 
-### 4. Run the Azure checks on pull requests
+### 4. Confirm the Azure checks on the PR
 
-The [unit workflow](.github/workflows/test.yml) invokes `npm test` and
-`npm run test:release`. The [default Vitest configuration](vitest.config.js)
-collects workspace-level tests. The nested platform tests have a
-[separate configuration](vitest.platform.config.js). No PR workflow invokes
-`npm run test:platform` or `npm run test:azure-infra`. Add credential-free
-jobs for both, with local service containers and Terraform mock providers.
-A green AWS job alone cannot establish that the hosted controller works.
+The [Azure workflow](.github/workflows/azure-validation.yml) runs platform
+tests, an isolated Yjs image build, browser checks and Terraform validation.
+It builds the dashboard from a mock deployment plan. Confirm both jobs on
+GitHub before relying on them as merge checks. They need no cloud credentials.
 
 ## Remaining scope against the plan
 
@@ -83,7 +69,7 @@ A green AWS job alone cannot establish that the hosted controller works.
 | M0–M1 · Compatibility         | [Provider contracts](lambda/shared/platform/contracts.js), [stage rules](lambda/shared/stage-access.js) and shared gate DTOs. Local checks exercised both providers.                                                                           | Finish the call-site and graph-query inventory. Check older AWS replay histories and upgrade fixtures against the supported release versions.                                                                                                                                                                                                                            |
 | M2 · Persistence and identity | [PostgreSQL repositories](lambda/shared/platform/postgres/), [Entra and Blob integration](lambda/shared/platform/azure/) and a separate Terraform root.                                                                                        | Bootstrap least-privilege database roles and schema, qualify Entra guest and role mappings, and account for remaining REST and graph operations.                                                                                                                                                                                                                         |
 | M3 · Hosted execution         | [Controller](lambda/azure-api/intent-controller-host.js), [release-pinned starts](lambda/shared/platform/postgres/intent-workflow.js), checkpoints, gates, cancellation and rewind.                                                            | Close the API binding gap above. Prove a real run survives host loss, credential rotation and duplicate callbacks.                                                                                                                                                                                                                                                       |
-| M4 · Collaboration            | Persistent shared answers and feedback, scoped files, discussions and managed intent events.                                                                                                                                                   | Complete dashboard delivery and the two-user revocation and recovery checks above.                                                                                                                                                                                                                                                                                       |
+| M4 · Collaboration            | Persistent shared answers and feedback, scoped files, discussions and managed intent events.                                                                                                                                                   | Qualify private dashboard delivery and the two-user revocation and recovery checks above.                                                                                                                                                                                                                                                                                |
 | M5 · Product coverage         | Parallel lanes, Quorum, [GitHub delivery](lambda/shared/platform/intent-github-delivery.js) and [issue sync](lambda/shared/platform/postgres/intent-tracker.js).                                                                               | [Plan loading](lambda/shared/platform/intent-workflow.js) rejects native execution and per-unit PRs for parallel plans. [Draft setup](lambda/shared/platform/postgres/intent-drafts.js) requires gated autonomy. Qualify multi-repository partial failure and finish or explicitly scope native methodology, managed tools, customer MCP, notifications and maintenance. |
 | M6 · Migration and resilience | [Offline history transfer](lambda/shared/platform/postgres/history-transfer.js) checks target emptiness and identity mappings.                                                                                                                 | For a fresh pilot, preserve existing AWS executions on AWS. Moving historical data would also require a DynamoDB and Neptune exporter, reconciliation and a restore rehearsal. Never import live durable histories as runnable jobs.                                                                                                                                     |
 | M7 · Release and operations   | [Intent](.github/workflows/intent-release.yml) and [Quorum](.github/workflows/quorum-release.yml) release controls, [OpenTelemetry](lambda/shared/platform/azure/telemetry.js), [collector, dashboard and alerts](infra/azure/observability/). | Verify private OTLP delivery, trace continuity and alert routing. Exercise backup restoration, drain, rollback and reactivation. Establish capacity, retention, cost and recovery limits before widening access.                                                                                                                                                         |
@@ -106,7 +92,13 @@ telemetry, then rehearse rollback and database and Blob restoration.
 
 ## Local verification boundary
 
-The merge checks used disposable PostgreSQL, Azurite, DynamoDB Local and
+The dashboard follow-up passed 629 platform tests, 58 Azure mock cases,
+38 release checks, 82 focused frontend tests and 12 workflow checks. The
+React bundle built from the mock plan. The isolated Yjs package loaded
+through its missing-identity guard. Live identity, private routing, the
+container build and GitHub Actions remain unverified locally.
+
+The earlier merge checks used disposable PostgreSQL, Azurite, DynamoDB Local and
 Gremlin on loopback. They covered hosted intents, GitHub fixtures, Quorum,
 collaboration, telemetry, AWS handlers and frontend regressions. Both frontend
 provider builds and seven Azure service bundles built locally. Terraform
