@@ -339,7 +339,7 @@ export default function NewIntentPage() {
           }))}
           disabled={busy || readOnly}
           error={attachmentError}
-          onPick={pickAttachments}
+          onPick={project.intentAttachmentUploads === false ? undefined : pickAttachments}
           onRemove={removeAttachment}
           getFileUrl={async (id) => {
             const attachment = attachments.find((item) => item.id === id);

@@ -2,7 +2,7 @@ import { createPublicKey } from 'node:crypto';
 import { CryptographyClient, KeyClient } from '@azure/keyvault-keys';
 import { PlatformError } from '../contracts.js';
 
-const keyReference = (id) => {
+export const keyReference = (id) => {
   const url = new URL(id);
   const match = /^\/keys\/([A-Za-z0-9-]{1,127})\/([a-f0-9]{32})$/.exec(url.pathname);
   if (
@@ -65,7 +65,8 @@ export function createAzureGrantKeys({
   const cache = new Map();
   return {
     keyId,
-    sign: async (bytes) => derSignature((await signer.signData('ES256', bytes)).signature),
+    sign: async (bytes, options) =>
+      derSignature((await signer.signData('ES256', bytes, options)).signature),
     async publicKeyFor(id) {
       if (!trusted.has(id)) return null;
       if (cache.has(id)) return cache.get(id);

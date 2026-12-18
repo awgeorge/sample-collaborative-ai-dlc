@@ -35,6 +35,7 @@ import { APPLICATION_CREDENTIAL_ENV, INFERENCE_CREDENTIAL_ENV } from './cli/envi
 import { CREDENTIAL_ADAPTER_ENV_NAMES } from './credential-material-registry.js';
 import { currentCredentialSession } from './credential-session.js';
 import { createRuntimeMcpBridge } from './mcp/runtime-bridge.js';
+import { governedStageTools } from '../shared/platform/intent-session.js';
 import { currentGatewayGrant } from './mcp/gateway-context.js';
 import { DEFAULT_CODEX_HOME_ROOT } from './cli/codex-store.js';
 import { codexUntrustedProjectsToml, exclusiveOpenCodeConfig } from './cli/exclusive-mcp.js';
@@ -649,7 +650,7 @@ export const scrubCustomMcpAuth = (customServers = {}) =>
 // collision too, and it carries no endpoint or credential.
 const relayEntry = (socketPath) => ({
   command: process.execPath,
-  args: [new URL('./mcp/stdio-relay.js', import.meta.url).pathname, socketPath],
+  args: [fileURLToPath(new URL('./mcp/stdio-relay.js', import.meta.url)), socketPath],
   env: CUSTOM_MCP_AUTH_ENV_SCRUB,
 });
 
@@ -740,7 +741,7 @@ export const buildMcpConfig = ({ mcpEntry, scope, env = {}, customServers = {} }
   },
 });
 
-const GATEWAY_PROXY_ENTRY = new URL('./mcp/gateway-proxy.js', import.meta.url).pathname;
+const GATEWAY_PROXY_ENTRY = fileURLToPath(new URL('./mcp/gateway-proxy.js', import.meta.url));
 
 const localMcpDisabled = (message) =>
   Object.assign(new Error(message), { code: 'MCP_LOCAL_SERVER_DISABLED' });
@@ -749,8 +750,10 @@ const localMcpDisabled = (message) =>
 // local server. A missing grant fails closed: falling back to the local server
 // would silently restore direct data access the deployment opted out of.
 export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
+  const copilot = env.AIDLC_INTENT_GATEWAY === 'copilot';
   if (!env.AIDLC_MCP_GATEWAY_URL) {
-    if (env.ENGINE_DATA_FUNCTION) throw localMcpDisabled('Engine data requires the MCP Gateway');
+    if (copilot || env.ENGINE_DATA_FUNCTION)
+      throw localMcpDisabled('Engine data requires the MCP Gateway');
     return { entry: mcpEntry, trustedEnv };
   }
   if (!grant) {
@@ -760,11 +763,26 @@ export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
   }
   return {
     entry: GATEWAY_PROXY_ENTRY,
+    // The governed proxy needs only the private CA and the scoped launch
+    // context. Do not inherit credentials or provider overrides from the host.
+    ...(copilot ? { runtimeEnv: { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } } : {}),
     trustedEnv: {
       ...trustedEnv,
       AIDLC_MCP_GATEWAY_URL: env.AIDLC_MCP_GATEWAY_URL,
       AIDLC_MCP_GATEWAY_TARGET: env.AIDLC_MCP_GATEWAY_TARGET ?? 'aidlc',
       AIDLC_MCP_GATEWAY_GRANT: grant,
+      ...(copilot ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
+      ...(copilot &&
+        env.AIDLC_INTENT_WORKSPACE_MODE && {
+          AIDLC_INTENT_WORKSPACE_MODE: env.AIDLC_INTENT_WORKSPACE_MODE,
+          AIDLC_INTENT_WORKSPACE_DIR: env.AIDLC_INTENT_WORKSPACE_DIR,
+          AIDLC_INTENT_REPOS: env.AIDLC_INTENT_REPOS,
+        }),
+      ...(copilot &&
+        env.AIDLC_INTENT_FILES === 'true' && {
+          AIDLC_INTENT_FILES: 'true',
+          AIDLC_INTENT_REFERENCE_DIR: env.AIDLC_INTENT_REFERENCE_DIR,
+        }),
     },
   };
 };
@@ -847,6 +865,18 @@ export const materializeMcpConfig = async ({
     aidlcDir,
     env.AIDLC_MCP_CONTEXT_ID ? `mcp-${env.AIDLC_MCP_CONTEXT_ID}.json` : 'mcp-config.json',
   );
+  if (env.AIDLC_INTENT_GATEWAY === 'copilot') {
+    if (!env.AIDLC_MCP_SOCKET || Object.keys(mcpConfig.mcpServers).length !== 1)
+      throw localMcpDisabled('Copilot requires only the scoped MCP relay');
+    const relay = mcpConfig.mcpServers.aidlc;
+    relay.tools = governedStageTools(
+      env.AIDLC_INTENT_FILES === 'true',
+      scope.role === 'author' && scope.checkpointOwner !== false
+        ? env.AIDLC_INTENT_WORKSPACE_MODE
+        : undefined,
+    );
+    relay.env = { ...relay.env, COPILOT_GITHUB_TOKEN: '' };
+  }
   await writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), {
     encoding: 'utf8',
     mode: 0o600,

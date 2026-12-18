@@ -51,3 +51,22 @@ export const validateAttachmentDescriptor = (raw) => {
   }
   return { value: { filename, mimeType, size, extension } };
 };
+
+export const normalizeImportedAttachment = (raw) => {
+  let filename = raw.filename || '';
+  const extension = filename.includes('.') ? `.${filename.split('.').pop().toLowerCase()}` : '';
+  let mimeType = raw.mimeType;
+  if (
+    attachmentTypes.has(extension) &&
+    ['application/octet-stream', 'binary/octet-stream', 'application/zip'].includes(mimeType)
+  ) {
+    mimeType = attachmentTypes.get(extension);
+  }
+  if (!extension) {
+    const inferred = [...attachmentTypes].find(([, type]) => type === mimeType)?.[0];
+    // An HTML login/error page must not become an attachment when a provider
+    // protects an extensionless image URL with a browser session.
+    if (inferred && inferred !== '.html') filename += inferred;
+  }
+  return validateAttachmentDescriptor({ filename, mimeType, size: raw.size });
+};

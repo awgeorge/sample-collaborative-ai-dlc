@@ -4,7 +4,7 @@
 
     The repository contains working, locally tested adapter foundations.
     The complete application has **not** been ported or cloud-qualified.
-    Azure workflow execution remains disabled. Missing routes and operations
+    Azure workflow execution defaults to disabled. Missing routes and operations
     return explicit errors; they do not call AWS or return synthetic success.
 
 AWS remains the default deployment. The existing local Copilot workflow and
@@ -20,7 +20,8 @@ Azure Boards are integrations, not Azure hosting adapters.
 `lambda/shared/platform/index.js` loads only the selected provider. Callers
 declare required capabilities; an unavailable capability fails rather than
 selecting another cloud or credential. The Azure HTTP host reports
-`release: foundation`, `executionEnabled: false` and `cloudQualified: false`.
+`release: foundation` and `cloudQualified: false`. Execution defaults to disabled.
+Only the [hosted intent profile](#creating-and-starting-hosted-intents) enables startup.
 
 New execution records capture a versioned `platform` binding. Older records
 without it retain the legacy AWS interpretation. Existing AWS runtime-target
@@ -34,18 +35,19 @@ The existing AWS durable host and its step names/order remain in place.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | Composition and binding | Lazy provider loading, capability checks, immutable creation-time bindings, legacy AWS interpretation                                                                                       | Capabilities describe implemented contracts, not full feature parity                                                  |
 | Execution persistence   | PostgreSQL execution/stage rows, ownership fences, human answers with outbox signals, outputs, metrics, receipts, conversation-state resume and unit scheduling records                     | Not every existing process-store operation has been ported                                                            |
-| Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces, worker bootstrap and deployment routing remain to be integrated |
+| Intent orchestration    | Opt-in Durable Functions host, isolated sequential and parallel dispatch and recovery from scoped Blob checkpoints                                                                          | Requires a dedicated hub, pool, private hosts and explicit API opt-in                                                 |
+| Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces and live worker routing need integration                         |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
-| Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Runtime derivation/enrichment, remaining graph mutations, worker integration and Quorum edits remain unported         |
+| Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Hosted Quorum planning and rewriting, remaining graph mutations and runtime enrichment remain unported                |
 | Stored history          | Existing detail, transcript, audit and composer-history contracts; shared DTO allowlists, captured completion/delivery evidence and session-scoped UI caches                                | Native workspace export and live Git/tracker status refresh remain unported; execution controls stay disabled         |
-| Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Execution-integrated selection remains unported                                                                       |
-| Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration, hosted publication and new-intent auto-pinning remain unimplemented                    |
-| Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion uploads/downloads, message claims and abandoned-file cleanup                                            | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
+| Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Hosted startup requires a registered, selectable release                                                              |
+| Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration and hosted publication remain unimplemented                                             |
+| Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion and hosted intent transfers, message claims and abandoned-file cleanup                                  | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
-| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Not registered as a production agent; hosted runner integration and real OAuth/entitlement validation are unfinished  |
+| Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                           |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
-| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only until their canonical answer and durable-signal paths are ported               |
+| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, shared editing of drafts, discussions, artifacts, answers and review feedback                    | Review feedback requires an evaluated gate offering request-changes                                                   |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
 | Infrastructure          | Separate private PostgreSQL/Blob/Key Vault/ACR foundation, service identities, telemetry resources and Terraform lockfile                                                                   | No Functions, Yjs, dynamic-session, gateway or full web-delivery rollout is enabled                                   |
 
@@ -58,8 +60,8 @@ the production application.
 
 The Azure API now serves the existing space list/create/read/settings,
 business-draft create/read/edit, intent-list pagination, artifact read/history, and discussion
-contracts. Draft edits compare the current revision atomically; a draft never
-resolves a runtime or starts work. Discussions retain scoped anchors, append
+contracts. Draft edits compare the current revision atomically. Configuration
+captures the execution settings. A separate request starts work. Discussions retain scoped anchors, append
 idempotency, per-user unread cursors, owner-only redaction and changed-message
 pagination. Membership and deletion checks run inside mutation transactions.
 Platform administration does not bypass space membership.
@@ -154,7 +156,9 @@ are refused. Current space membership, stage policy and the role claims that
 determine fallback permissions stay fenced through the database transaction.
 Content history, downstream stale markers, event hints and parked-run steering
 commit together; a failed outbox write rolls them all back. Verification is
-metadata-only and remains possible during an active run.
+metadata-only and remains possible during an active run. While an answered
+gate awaits consumption, evidence-changing edits and verification return
+HTTP 409 (`gate_resume_pending`). Retry after refreshing the execution.
 
 Artifact Yjs rooms use the same current stage decision rules. The PostgreSQL
 host checks permissions on incoming and outgoing document/presence frames,
@@ -166,11 +170,13 @@ rejection and passive-reader revocation. A removed reader cannot keep receiving
 updates merely by staying connected without sending a frame. Permission
 lookups and output queues preserve wire order and close explicitly on lookup
 failure or backpressure. The AWS host's existing behavior is unchanged.
-Gate/answer rooms still cannot write.
+[Structured question rooms](#hosted-question-drafts-and-answer-recovery)
+and [review rooms](#hosted-review-feedback) allow stage contributors to
+edit while the corresponding gate is open.
 
 These saves return `derived: false`: they never dispatch runtime derivation
 or inference. An explicit offline operator command can rebuild deterministic
-projections; Quorum edits remain unimplemented. Impact responses explicitly report unavailable declared-plan
+projections. Quorum replacements rebuild deterministic projections in the edit transaction. Impact responses explicitly report unavailable declared-plan
 evidence; the existing edit dialog then avoids claiming the document has no
 dependencies and honors fresh server-side read-only fences.
 
@@ -198,7 +204,7 @@ Functions-host behavior still need deployment qualification.
 
 These are real storage-backed operations, not an alternative dashboard or
 synthetic data. They are still a subset: execution configuration/actions,
-other knowledge domains, runtime artifact derivation, intent/gate uploads,
+other knowledge domains, runtime artifact derivation,
 full tenant administration, provider delivery and managed environments are not
 advertised as implemented. Unsupported operations fail explicitly.
 
@@ -329,6 +335,16 @@ references, not in PostgreSQL or browser responses. A connection revision
 captured by a run cannot silently change accounts. Revoked, missing, expired
 or mismatched bindings require reconnecting that user's account.
 
+The hosted Quorum and governed intent profiles set `AZURE_COPILOT_TOKEN_VAULT_URL`
+on consent and the respective private redemption services. The broker writes user tokens there
+and keeps the OAuth application secret and PKCE verifiers in its original
+`AZURE_KEY_VAULT_URL`. The model identity can read only the user-token
+vault. A failed read never falls back to the consent vault. Existing
+single-vault consent installations retain their behavior when the new
+setting is absent. Drain existing edits and obtain fresh consent before
+using the new vault. Old token references contain a name and version
+and cannot locate the previous vault after a switch.
+
 An explicitly reauthorized token for the same GitHub user and OAuth client
 can rotate without changing the captured binding. The binding generation is
 separate from the connection record's optimistic concurrency revision.
@@ -343,9 +359,9 @@ This is credential isolation, **not proof of a hosted sandbox**.
 Rotating OAuth refresh is not implemented. Expiry or an ambiguous exchange
 requires fresh consent. Removing an application binding prevents future
 redemption; it is not a claim that the upstream GitHub authorization was
-deleted or that an already issued token was instantly revoked. Hosted
-cancellation, callback authorization and token lifetime behavior still
-require integration and acceptance.
+deleted or that an already issued token was instantly revoked. The [private intent broker](#governed-copilot-intent-stages) checks callback
+authority and lease expiry locally. Hosted cancellation and token lifetime
+behavior still require acceptance testing.
 
 The separate `lambda/azure-broker` entrypoint serves self-scoped status,
 authorize, callback and disconnect operations under `/api/agent-auth/copilot`.
@@ -362,6 +378,111 @@ query parameters and exchanges the single-use code only once under React
 StrictMode. A successful OAuth connection alone does not prove Copilot
 entitlement or hosted execution readiness.
 
+## Hosted telemetry and Grafana
+
+Telemetry defaults to off. The trusted Functions apps and Azure Yjs host can
+send traces, metrics and structured operation logs to a private OTLP/HTTP
+collector. The session pools receive no collector settings, credentials or new
+network routes. The application never needs Grafana credentials.
+
+For a future rollout, prepare the receiver and data sources before enabling
+the hosts. The repository supplies configuration only.
+
+1. Adapt `infra/azure/observability/collector.yaml` for your
+   [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/).
+   Supply `AIDLC_COLLECTOR_ADDRESS` as the private bind address and
+   `AIDLC_COLLECTOR_CERT` and `AIDLC_COLLECTOR_KEY` as mounted TLS file paths.
+   The sample listens on HTTPS port 443. Restrict ingress to the trusted hosts
+   and arrange private DNS and certificate trust. The listener relies on that
+   network isolation. Supply the HTTPS OTLP base URL as `GRAFANA_OTLP_ENDPOINT`
+   and the complete `GRAFANA_OTLP_AUTHORIZATION` header value from the
+   collector's secret store. An existing collector can instead use its
+   configured routes to metrics, logs and traces backends.
+2. Import `infra/azure/observability/grafana.json` in Grafana. Select the
+   Prometheus-compatible, Loki and Tempo data sources, then the environment.
+   The queries expect [Prometheus OTLP naming with suffixes](https://prometheus.io/docs/guides/opentelemetry/),
+   [Loki OTLP structured metadata](https://grafana.com/docs/loki/latest/send-data/otel/)
+   and a [Tempo trace search table](https://grafana.com/docs/learning-paths/visualization-traces/add-traces-table/).
+   Configure the Prometheus data source's scrape interval to match the
+   30-second metric export. Load `infra/azure/observability/alerts.yaml` as
+   data source rules in the Prometheus-compatible ruler. Tune thresholds,
+   retention, access and notification routing in the existing stack.
+   The five rules cover repeated workflow or queue failures, stalled work,
+   access denials, Yjs capacity and checkpoint errors. Monitor ingestion
+   availability separately.
+3. The optional Azure Terraform `telemetry` object takes `collector_host`
+   (DNS name only), `environment` (lowercase slug) and `sample_ratio`
+   (zero through one, default one). Changing it affects the intent release
+   settings hash. Review the updated binding and follow the existing release,
+   drain and rollback procedures. Remove the object to return to defaults.
+   No new firewall allowance or Grafana resources are provisioned.
+4. For independently configured trusted processes, including Yjs, set
+   `AIDLC_OTEL_ENABLED=true`, `AIDLC_OTEL_ENVIRONMENT`,
+   `OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.internal.example` and
+   optionally `OTEL_TRACES_SAMPLER_ARG`. The host appends `/v1/traces`,
+   `/v1/logs` and `/v1/metrics`. Plain HTTP is limited to numeric loopback
+   for tests. `OTEL_SDK_DISABLED=true` disables the providers at startup.
+   Keep the endpoint free of credentials and query parameters.
+
+Authorized activity, dispatch, gate, recovery and delivery operations restore
+W3C parents from private PostgreSQL records. A rewind can join its new run
+to the original trace. Older records without a valid parent start fresh traces
+without a backfill. The Durable generators, message shapes and replay order
+stay unchanged. Traces cover trusted worker boundaries. Public callers cannot
+choose the parent or supply baggage. For a failed request, use
+`ApiError.traceId` or the `X-AIDLC-Trace-Id` platform API response header in
+Tempo Explore. The header is omitted on 401 and 403 responses. Root sampling
+and backend retention determine whether a trace is available.
+
+The application exports fixed operation names and outcomes. It omits raw
+URLs, payloads, provider errors, document contents, identities, run IDs,
+prompts and secrets. Export is buffered and best effort. Failures and
+denials can produce logs even when spans are sampled out. Shutdown can
+lose pending batches. Keep PostgreSQL as the accounting and recovery
+authority.
+
+### Reading the hosted dashboard
+
+The operations counter counts attempts, including retries. An idle claim
+shows that polling ran and found no eligible work. A claim error identifies
+a failure before dispatch. An acknowledged Quorum request can record a
+failed model result. The Yjs authentication measurement covers the complete
+initial upgrade decision, including document scope and read permission.
+The rejected connection count includes those 401 and 403 responses.
+
+| Prometheus series                                        | What it measures                                                                                                                                                       |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aidlc_operation_duration_seconds_bucket`                | Time for one operation, including individual worker polls and cleanup attempts.                                                                                        |
+| `aidlc_worker_duration_seconds_bucket`                   | One result per worker attempt from enqueue to checkpoint acceptance, failure or supersession. The timer excludes subsequent cleanup.                                   |
+| `aidlc_gate_wait_seconds_bucket`                         | Creation to first accepted answer, grouped by gate kind. Pending and superseded gates do not contribute.                                                               |
+| `aidlc_intent_duration_seconds_bucket`                   | Admission to the first terminal state, including gate waits. Recovery keeps the original start, rewind starts a new run and asynchronous GitHub follow-up is separate. |
+| `aidlc_queue_depth` and `aidlc_queue_oldest_age_seconds` | Ready work and its oldest age on the active deployment and route.                                                                                                      |
+| `aidlc_model_usage_total`                                | Newly committed usage samples. Hosted Copilot supplies tokens. Its credit limit is not a spend measurement, so the dashboard omits credits.                            |
+
+Duration samples are published only after commit. A rolled-back transaction
+or an already completed transition produces no additional sample. Older
+intent runs without the private `enqueuedAt` field skip the duration
+measurement. There is no backfill or schema change.
+
+The existing signal timers sample PostgreSQL at most once a minute per
+host. Signal age starts at outbox insertion, queued worker age at admission
+and GitHub age when a check becomes due. Active leases, workers awaiting
+results and future GitHub checks are excluded. These gauges describe
+application work that can be claimed. They do not inspect the underlying
+Durable task hub. Failed reads omit the sample and record a `queue.sample`
+error. The host stops exporting snapshots after 90 seconds. Grafana uses
+the maximum across replicas to avoid summing overlapping snapshots during
+a host change. The backlog rule fires when the oldest ready item stays
+over five minutes old for five minutes.
+
+Local contract and alert checks use synthetic traffic and time series.
+
+```bash
+node --test scripts/test/azure-observability.test.mjs
+promtool check rules infra/azure/observability/alerts.yaml
+promtool test rules scripts/test/fixtures/azure-alerts.yaml
+```
+
 ## Local validation
 
 Install the repository's declared dependencies and keep a local Docker daemon
@@ -373,6 +494,7 @@ npm run test:platform
 npm run test:azure-infra
 npm --workspace azure-api run build
 npm --workspace azure-broker run build
+npm --workspace azure-broker run build:quorum
 npm --prefix lambda/yjs-server run build:azure
 npm --prefix frontend test -- src/services/auth.test.ts src/services/auth-entra.test.ts
 npm --prefix frontend run build
@@ -419,7 +541,8 @@ Immutable generation references and relationship snapshots are captured before a
 supersession; artifact and file retirement commit together without touching
 sibling stages. Aggregate archive snapshots are capped at 32 MiB, including
 metadata, before any write. The archive operation does not resume or rerun a
-stage; controller-wide rewind and hosted loop-back execution remain unimplemented.
+stage. The [hosted controller](#hosted-cancellation-listener-recovery-and-rewind)
+can rewind a run. Hosted loop-back execution remains unavailable.
 Execution-wide grants cannot invent a stage owner, and stage writes must name
 the intent's execution. Other graph operations return `operation_unavailable`.
 
@@ -530,7 +653,7 @@ Display profiles are retained, but their source token timestamps are reset so
 the first verified target sign-in can refresh its own display claims.
 
 The format omits credential stores, OAuth requests, invocation grants,
-durable/application outboxes and live collaboration members. Known
+Quorum dispatch receipts, durable/application outboxes and live collaboration members. Known
 invocation-authority fields are removed from historical control records and
 listed in the manifest. Release decisions and channel revisions are retained
 as historical-only audit records. They never become active target selections
@@ -611,10 +734,8 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection; the separate
-Azure durable workflow host and isolated production agent integration;
-other canonical graph domains, intent/gate attachments, gate/answer collaboration
-mutations and deployed Yjs/Web PubSub qualification; native
+other hosted tracker providers and hosted Codex credential integration,
+other canonical graph domains and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
 delivery and recovery parity; AWS extraction and full data/identity migration; backup,
 resilience and capacity rehearsals; and controlled release operations.
@@ -813,6 +934,2123 @@ entries and every revision, checks checksums and history closure, and keeps
 imported executions non-resumable. This requires schema migration 13; no running
 user store is migrated automatically.
 
+### Trusted controller activities
+
+The workflow controller owns execution-wide writes. It must pass the run ID
+captured when scheduling an activity. The worker HTTP gateway never resolves a
+missing run ID from the current execution. Existing AWS grants and durable
+step names stay unchanged.
+
+Execution-mode grants are read-only on the PostgreSQL worker store. Stage
+workers may open questions and save their own checkpoint evidence. They
+cannot issue validation gates, record stage approvals or sensor overrides,
+or mark the execution complete. The AWS store retains its existing grant
+contract. No running Azure workers need a transition because hosted dispatch
+remains disabled.
+
+The worker may claim an unassigned stage or repeat its own signed callback.
+To replace a callback on a parked stage, the controller must first claim the
+new callback through the trusted repository with the captured previous
+`ifStageCallbackId`. The stage save preserves the signed callback and
+the stored attempt number. A worker cannot reset the attempt after rewind.
+
+For a release-pinned sensor pass the runner forwards the check's execution
+plane (`write` or `gate`) and applicability. PostgreSQL stamps owned verdicts
+with the current attempt number and a hash of the dispatch identity under
+the execution lock. The stored sensor row carries no raw callback token.
+Earlier sensor rows remain readable. The AWS sensor record format is unchanged.
+
+An owned worker progress update can repeat the current status and pending
+task. It cannot replace the execution's wait. Competing linear parks commit
+only one gate. A worker with a signed unit must include that unit on its
+questions so that only its own stage parks.
+
+The controller calls `controllerActivities.openEngineGate` with a stable
+`humanTaskId`, the captured scope and the gate definition. A stage gate
+includes its captured attempt. The activity verifies the stage, inserts
+the pending task and parks the execution in one transaction. An explicit
+lane gate leaves the execution running for its siblings. Concurrent calls
+and retries with the same definition return the same ID, including after
+an answer. A changed definition or attempt cannot reuse that ID.
+
+For a release validation the trusted host passes `validation`
+with the dispatched `stageCallbackId`, pinned `policy`, `outputArtifacts`
+and `sensors`. It can also supply the validation round, reviewer verdict,
+ensemble evidence and changed inputs captured by the runner. The controller
+derives the options from the shared preconditions, the stage findings and
+the stored evidence. It refuses a caller-supplied option list for these gates.
+Sequential validation enables the learning ritual only when `learnings` is `on`.
+The controller rejects a contradictory gate flag.
+As with stage-owned graph writes, the execution ID must equal the intent ID
+so artifact edits and approval checks acquire the same execution lock.
+
+An absent check, a different dispatch or a held write sensor prevents this
+gate from opening. An ordinary blocking gate verdict requires a reasoned
+override or revision. A release-integrity failure cannot be overridden.
+The controller checks the evidence again before accepting an approval.
+If evidence changed, the reviewer can still request changes. Earlier gates
+without the validation inputs retain their existing answer and resume behavior.
+
+On PostgreSQL, the saved human task determines which run receives an answer.
+Caller preconditions must agree with that task. A worker question must still
+be the pending question for the same stage callback. A stale answer changes
+neither the task nor the workflow outbox.
+
+`deliverWorkflowSignals` leases a bounded batch from that outbox and calls an
+injected `workflow.signal` with the stable message ID, execution ID, original
+run ID, signal name and payload. The transport must target that specific run
+and tolerate duplicate IDs. Only `{ accepted: true }` acknowledges a delivery.
+Failures and expired leases allow another attempt. A failed delivery leaves
+other acknowledged messages alone. This is a private workflow channel,
+separate from realtime refresh hints. Tests exercise both an in-process
+transport and the registered listeners with a simulated task hub.
+
+The host calls `controllerActivities.resumeHumanTask` before waiting and
+again when woken. It supplies the captured project, intent, execution, run
+and task IDs, plus the stage instance, callback, unit and section when
+applicable. A pending task returns `{ pending: true }`. An answered task
+returns the saved gate for the host to evaluate, including rejections. The
+activity accepts no decision or reviewer from a signal.
+
+The first consumption marks the task and clears its linear wait atomically.
+Retries return the same gate without rewriting the execution. Changed owners
+and replaced waits fail the condition. Lane gates preserve the execution's
+other waits. A parked question keeps its stage and conversation intact until
+the worker resumes.
+
+For evaluated validation gates, the intent controller supplies the captured
+`attempt` to `resumeHumanTask`. It checks evidence and records the decision in
+the same transaction as consumption. A stale approval fails the run without
+issuing a receipt. Restart the stage for fresh review. Replay also handles
+previously consumed answers without a receipt. Without an attempt, consumption
+alone grants no approval. Older callers can still follow it with
+`controllerActivities.recordStageApproval` using the captured `projectId`,
+`intentId`, `executionId`, `orchestratorRunId`, `stageInstanceId`, `attempt`
+and `humanTaskId`. It reads the saved decision and reviewer, checks the
+successful dispatch and verifies that the evidence still matches the offer.
+A revision or loop-back returns its decision without writing approval records.
+An unevaluated gate cannot issue an approval.
+
+The stage approval, any sensor override and their timeline events commit
+together. The receipt records the reviewed artifact fingerprints for this
+stage, including unattributed legacy heads, and the learning disposition.
+Retries preserve the first receipt even after later edits. A different
+decision for the same attempt conflicts. Sensor override evidence includes
+the reviewer, bounded reason, affected sensor IDs, results and diagnostics.
+Workers and browser clients cannot invoke this activity. The PostgreSQL
+worker gateway also reserves the approval, override and learning audit
+events for the controller.
+
+The PostgreSQL adapter exposes `controllerActivities.recordGateLearning` for a
+once-per-workflow validation gate. After recording the stage approval, the
+trusted host supplies `projectId`, `intentId`, `executionId`, `orchestratorRunId`,
+`stageInstanceId`, `attempt` and `humanTaskId`. The activity takes the lesson
+and reviewer from the saved human answer and checks the matching approval
+receipt under the execution lock. Empty answers produce no rule.
+
+The project rule, immutable revision, timeline event and `knowledge.changed`
+refresh hint commit together. Retries use the gate's timeline event to avoid
+reapplying the original text over a later edit. Cancellation, rewind and
+attempt or dispatch changes invalidate stale calls. A failed write leaves the approval
+intact. The intent host retries the same receipt and learning before it
+advances the stage.
+
+### Creating and starting hosted intents
+
+The authenticated dashboard API can create and start gated
+Copilot intents. It needs a configured [private controller](#durable-functions-intent-orchestration),
+the reviewed methodology bundle in the registry, and a starter who has
+connected their own account through [Copilot consent](#per-user-copilot-consent).
+Keep startup off until the isolated worker and private endpoints have been
+qualified. The profile defaults to off and is independent of Quorum.
+
+Configure the dashboard API with the same PostgreSQL database, catalog,
+`AZURE_WORKFLOW_VERSION` and `AZURE_RUNTIME_PROFILE` as the controller.
+Install the [admission guard](#hosted-intent-drain-activation-and-rollback)
+and grant its API role column-level SELECT on
+`public.intent_admission.active_sha256`. Keep admission writes with the drain
+verifier. The API needs no task hub credentials, pool access or OAuth tokens.
+
+| API setting                                 | Value                                                                                                                   |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `AZURE_INTENT_START_ENABLED`                | Explicit `true` after coordinated deployment. Absent or `false` keeps startup disabled.                                 |
+| `INTENT_HUB_NAME`, `INTENT_STORAGE_ACCOUNT` | Exact hub and storage account names from the approved private controller. Use the intent account, separate from Quorum. |
+| `INTENT_COPILOT_MODEL`                      | Approved model identifier captured at configuration.                                                                    |
+| `COPILOT_OAUTH_CLIENT_ID`                   | Application client ID shared with consent and the private intent broker.                                                |
+| `INTENT_RELEASE_SHA256`                     | Lowercase SHA-256 of the activated intent application release manifest. Update with every activation or rollback.       |
+
+Use these requests under `/projects/{projectId}/intents` with space write
+access. Platform administrators also need membership.
+
+1. POST with `draftOnly: true` and a title or prompt saves an unconfigured
+   business draft. PATCH `/{intentId}` with the current `ifDraftRevision`
+   and `configuration` containing `kind: aidlc`, `initial: true` and an optional
+   `methodologyReleaseId`. A direct POST with a title or prompt and optional
+   `methodologyReleaseId` and `scope` creates a configured draft in one step.
+2. The wizard submits the displayed release ID. Omitting it resolves the
+   eligible stable channel. The server verifies the published bytes and
+   checks the registry revisions again before committing. It captures the
+   workflow version, release digest and importer revision, versioned fork
+   blocks, project settings, model and controller route. Later edits use
+   those pins. To change releases, create a new intent.
+3. PATCH the configured draft with `ifDraftRevision` to change text, language
+   or stage selection. Send AI-DLC settings with the scope or composed grid.
+   Read `/{intentId}?editState=draft` for the saved revision. A prompt and a
+   supported pinned plan are required to start.
+4. POST `/{intentId}/start` with `agentCli: copilot` and `ifDraftRevision`.
+   The API rechecks membership and the draft after loading the plan. It
+   requires matching active admission and the starter's live Copilot
+   connection. One transaction records the run, credential reference,
+   plan, `CREATED` state and start signal. Concurrent retries by the same
+   starter return the active run. A failed write leaves the draft intact.
+5. The private controller delivers queued starts and gate answers. Retain
+   the matching API profile for in-flight answers. Closing admission blocks
+   new starts while existing work drains. An unmatched release hash also
+   blocks new starts. Native execution, hidden test releases, autonomous
+   stage approvals and PR-per-unit delivery are unavailable on this path.
+
+### Hosted question drafts and answer recovery
+
+While a hosted Copilot stage waits for a structured question, space members
+with stage `edit` permission can work on a shared answer. Other readers can
+follow changes. Submitting the answer still requires `decide`. Each question,
+including one in a parallel lane, has its own `intent-sq-{intentId}-{humanTaskId}`
+Yjs room. The host checks the pinned execution, current run, lane, parked
+stage, attempt and callback. Questions opened before the attempt field was
+added still require the original callback and current pending task.
+
+The dashboard flushes Yjs edits before saving a backup with
+`PUT /projects/{projectId}/intents/{intentId}/gates/{humanTaskId}/draft`.
+The hosted API stores one `answers` entry per question, with distinct
+`selectedOptions` from the offered choices, optional `freeText` and an
+optional top-level `agentNote`. Partial answers are valid. Each text field
+is limited to 20,000 characters and the saved JSON to 100,000 characters.
+The pending gate exposes `draftAnswer` on reload. The editor waits for sync
+and seeds only a new, untouched document, so a newer checkpoint or a
+deliberately cleared answer survives reconnect. Saving a draft creates no
+steering, approval or wake signal. Workers cannot read unfinished answers.
+
+Submission, cancellation and rewind clear drafts and close the affected
+rooms in the same transaction as the gate change. The API cleanup timer
+retries deletion of retired checkpoints every five minutes. History export
+omits question rooms and preserves the submitted answer on the gate.
+
+Update the API, private controller, worker gateway and Yjs host together
+before enabling edits. No SQL migration or new worker permission is needed.
+Keep the matching startup profile available for in-flight saves and answers.
+
+### Hosted review feedback
+
+When a pending hosted validation, walking skeleton or batch review offers
+**Request changes**, contributors can edit its feedback together. Each
+`intent-review-{intentId}-{humanTaskId}` room has its own `feedback` text.
+Stage reviews use the pinned stage edit policy. Section reviews use the
+same affected stages as their decision, with `edit` permission on each.
+Viewers can follow edits. Submitting a decision still requires decision
+rights. Section mode choices have no feedback editor.
+
+The dashboard waits for sync and restores the PostgreSQL backup only into
+an untouched room. A newer Yjs checkpoint wins, including an intentional
+clear. After a local edit the dashboard flushes Yjs, reads the merged text
+and sends `{ "feedback": "..." }` to the [gate draft PUT](#hosted-question-drafts-and-answer-recovery).
+An empty string clears the backup. The text must fit a 64 KiB JSON
+request-changes answer. An eligible pending gate returns `draftFeedback`,
+initially `null`. Omission keeps older hosts on their existing Yjs path.
+
+A listener restart preserves the pending gate. Saving feedback never wakes
+the worker. Only the submitted answer supplies revision guidance. Skeleton and
+batch revisions deliver the complete accepted feedback to each affected lane. A stage
+approval can also include guidance. Approving a skeleton or batch discards
+its unsubmitted feedback. A revision receives a new gate and room.
+Submission, cancellation and rewind retire affected drafts and fence late
+writes. The same cleanup timer retries retired review checkpoints, and
+portable history excludes unsubmitted feedback.
+
+Upgrade the dashboard, API, Yjs service, private controller and worker
+gateway together before enabling feedback backups. Existing open reviews
+with matching evidence can resume without a schema migration or additional
+worker permissions.
+
+### Hosted intent and gate attachments
+
+With the hosted startup profile enabled, projects advertise
+`intentAttachmentUploads`. A writer can select **Attach files** on a new
+intent or saved draft. Local uploads work without a GitHub connection.
+The dashboard first saves the draft and uploads local files before importing
+any issue attachments. Review all inputs before starting.
+
+Space readers can download files through the authenticated API.
+The dashboard previews PNG, JPEG and WebP. The [attachment formats](../using-the-platform/creating-intents.md#attachments)
+and limits apply here too, with 50 files per intent, 5 MiB per file and 25 MiB
+in total. Text must be UTF-8. File signature and encoding checks cannot
+detect malware. Treat files as untrusted and check what may be shared with
+space members and Copilot before uploading or importing files.
+
+When a Copilot author requests a PDF, DOCX or XLSX by ID, the worker uses
+MarkItDown to extract text and tables on demand. Scans need a text layer.
+Attach important charts and images separately and describe them in the prompt.
+The [governed tool limits](#governed-copilot-intent-stages) apply to both
+initial files and files supplied with answers.
+
+**Upload protocol.** Under `/projects/{projectId}/intents/{intentId}`,
+POST `attachments/upload` with an `attachments` array of `filename`,
+`mimeType` and `size` descriptors. Each reservation returns a relative
+application URL and content type. PUT the bytes to that URL using the
+same authenticated identity. The API checks the reserved type, size and
+contents, then rechecks access after the immutable Blob write. Repeating
+the same PUT is safe while the draft or gate remains open. On a lost
+response, check GET `attachments` for the saved ID. Use the returned
+`attachmentRevision` when removing a file. Outstanding draft uploads
+block startup until they finish, are released or expire.
+
+**Files on answers.** New hosted runs advertise `gateAttachmentsSupported`.
+Older runs keep text answers until a new compatible run takes ownership.
+Use the same upload route with `humanTaskId` and optionally a zero-based
+`questionIndex` for a particular question. Include `humanTaskId` in the
+query when listing or removing these files. The API checks the live gate,
+stage permissions and attempt on writes. Unsubmitted files expire after
+24 hours. Wait for other reviewers' uploads before answering. Submit
+`attachmentIds` with the decision so the API saves selected files, retires
+unselected uploads and queues the wake-up in one transaction.
+
+The existing API cleanup timer retires removed files and abandoned
+`ISSUE-FILE#` reservations. Reservations expire after five minutes.
+Startup pins each committed Blob reference and SHA-256 digest to the run.
+Each worker job also pins the applicable answer files at dispatch. Concurrent
+lanes exclude files from sibling stages in the same section. Rewind and
+batch revision remove retired attempts from active inputs. Their original
+files remain downloadable from the saved answers.
+
+The private gateway checks membership, grant and job lease before and after
+reading the file. On each dispatch, including resume, the worker verifies
+the digest and rebuilds read-only `.aidlc/references/`. Git and workspace
+checkpoints exclude that directory. Conversation history can retain tool
+results. History transfer rejects bundles containing private file records
+or pinned references because the bytes remain on the source host.
+
+Drain active work and update the API, dashboard, controller, gateway and
+worker together. No database migration or additional worker permissions
+are required. Qualify the application gateway's PUT and download size limits
+before activation.
+
+### Hosted cancellation, listener recovery and rewind
+
+Use the same opt-in API profile and POST under
+`/projects/{projectId}/intents/{intentId}`. Send the displayed
+`hostedCopilot.runVersion` as `ifRunVersion` on every request. Reload on
+a stale version. The API resolves the actual run and route, checks current
+space write access and applies the pinned stage decision policy. The
+controller serializes changes with worker callbacks and human answers.
+
+- **Cancel run** uses `/cancel` for `CREATED`, `WAITING` or `FAILED`. It
+  returns the cancelled intent with HTTP 200. A repeat for the same run
+  is safe. The controller retires pending gates, preserves answers, fences
+  further writes and queues a wake. A running stage must park or finish first.
+- **Recover run** uses `/recover` for `CREATED`, `RUNNING` or `WAITING`.
+  HTTP 202 acknowledges the request. The relay reuses the committed start
+  and its lease rules. It wakes a matching running listener or starts the
+  same instance ID if missing, failed or terminated. Pending starts stay
+  pending. Conflicting, suspended or completed instances need investigation.
+  Recovery preserves the cursor, credential, worker job, gate and attempt.
+- **Restart from a stage** uses `/rewind` for `WAITING`, `FAILED`,
+  `CANCELLED` or `SUCCEEDED`. Supply an executed `fromStageId` and optional
+  `guidance` up to 16 KiB. HTTP 202 returns `intent` and `steering`. The
+  caller needs decision access for every reached stage being replaced and
+  their own connected Copilot account. The transaction archives affected
+  stage records, artifacts and code, retires pending questions and targeted
+  guidance, and queues a new run with the original plan and pins. The worker
+  starts from the preceding retained stage's sealed workspace, or a clean
+  workspace at the first stage. New attempts require fresh checks and approvals.
+
+Recovery and rewind require the run's original application release hash
+in the API profile. Rewind also requires active admission. Drain blocks new
+runs while allowing existing listeners to recover. Deploy the API, dashboard,
+controller and credential broker together before enabling these controls.
+Older hosts assume attempt zero. Existing runs without a stored controller
+attempt still use zero. No additional database migration is required.
+
+### Hosted parallel lanes and multi-lane rewind
+
+The hosted dashboard accepts parallel sections with approved GitHub repositories
+or no repositories. Each plan needs one upstream producer of `unit-of-work-dependency`.
+The controller parses the current artifact from that attempt, saves the units
+and dependency waves in PostgreSQL and requires human validation. A changed
+plan invalidates the review. Workers cannot supply scheduling decisions.
+
+Each section starts with the walking skeleton unless pinned policy disables
+it. When work remains, a reviewer chooses gated waves or autonomous scheduling.
+Gated waves need approval before the next wave. Autonomous lanes can start
+once their own dependencies have merged. Both modes honor `maxParallelUnits`,
+stage checks and required approvals. A request for changes resets the reviewed
+units with new attempts and restores the preceding workspace. See
+[parallel review](#parallel-review) for the evidence and decision rules.
+
+Each worker has its own stage instance, callback, conversation and workspace.
+The controller binds the worker grant and credential redemption to the unit
+and section. It serializes integration, applying each lane's file changes
+from its original fork to the latest sealed workspace. Conflicts fail the
+run. Joined checkpoints omit CLI conversations. A retry uses the saved
+integration key and inputs. A dependent unit can start only after integration.
+
+The built-in dispatcher supports [GitHub.com integration](#hosted-github-integration-and-merge-recovery).
+A custom dispatcher using `schedule` without the hosted GitHub profile must
+return `ok: true` with `integrationResults` confirming every configured
+repository from `dispatchIntent.integrate`. Partial evidence blocks dependents.
+
+Lane questions and validations park independently. When every active lane is
+waiting for review or an answer and no work can advance, the dashboard exposes
+`hostedCopilot.lanesParked`. This also permits cancellation and rewind while
+the intent stays `RUNNING`. The first answer clears this permission. The
+controller checks the callbacks again under lock.
+
+A restart at a unit stage applies to **all units** in that section and resets
+later work. It returns to the first stage of the section if any lane has yet
+to pass an earlier stage or its checks. Otherwise it restores each retained
+prefix from its own fork, so discarded sibling edits stay out of the new
+workspace. A restart after a section reuses the joined checkpoint. Rewinding
+the producer archives the old unit plan and retires its lane identities.
+Returning units receive fresh attempts. Affected sections require fresh
+review decisions.
+
+Upgrade the API, dashboard, controller, credential broker, gateway and worker
+together before admitting parallel runs. The controller uses existing process
+records and Durable activity names. Earlier sequential runs keep their saved
+plans and callbacks. No additional migration is required.
+
+### Hosted GitHub integration and merge recovery
+
+**Opt in per project.** Repository-free runs need no GitHub settings.
+For repository-backed starts, configure the same `INTENT_GITHUB_REPOSITORIES`
+JSON array on the dashboard API and private intent controller. Each entry
+binds one project to one GitHub.com repository and base branch.
+
+```json
+[
+  {
+    "projectId": "example-project",
+    "repo": "example/service",
+    "repositoryId": 123,
+    "installationId": 456,
+    "baseBranch": "main"
+  }
+]
+```
+
+For a Terraform-managed release, set `github` within `intent_applications`.
+Use the same repository fields as above. For example,
+
+```hcl
+github = {
+  app_id     = "12345"
+  app_key_id = "https://example-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
+  repositories = [{
+    projectId = "example-project", repo = "example/service", repositoryId = 123,
+    installationId = 456, baseBranch = "main"
+  }]
+}
+```
+
+Terraform includes the controller settings in the approved route hash and
+shares the repository list with the managed dashboard API. Apply the
+`intent_github_api_settings` output to an independently managed API.
+Omit `github` to preserve an existing repository-free route. Drain before
+changing a binding and verify the new settings before activation. Keep the
+same repository bindings across a worker upgrade or rollback. Adding
+settings manually causes release verification to reject the site.
+
+Only the private controller needs `INTENT_GITHUB_APP_ID` and
+`INTENT_GITHUB_APP_KEY_ID`. The latter is the versioned Key Vault key URI
+for the GitHub App's RSA signing key. Keep it separate from the worker grant
+key. The controller needs signing access and HTTPS access to `api.github.com`.
+Install the App only on approved repositories with Contents and Pull requests read/write.
+The controller requests [installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+for a single numeric repository ID and the current operation. It checks the
+returned identity, permissions and expiry. Copilot consent remains separate.
+The profile adds no installation secrets to the dashboard, worker or SQL.
+App installation, key import, network configuration and live access checks
+are separate operational work.
+
+**Source and publication.** Startup rejects unmapped repositories, other
+providers, sparse checkout and PR-per-unit delivery. The controller pins the
+source commits before dispatch and verifies the recursive trees and blob IDs.
+The checkpoint bounds of 16 MiB and 10,000 entries apply across repositories.
+Truncated trees, submodules, symlinks, reserved paths, credential material and
+changes to GitHub workflow files are unsupported. A single repository occupies
+the workspace root. Multiple repositories use their `owner/repo` paths.
+Workers receive files without remotes or Git metadata. New ignored files are
+excluded, tracked files remain tracked and files outside repository roots
+stay local to the workspace. Sensors use conservative file coverage.
+
+**Editing the checkout.** New hosted Copilot plans with a code-generation
+stage (a workspace requirement or a `code-generation-plan` output) require
+a bound GitHub repository. Startup returns `UNSUPPORTED_INTENT_PLAN` without
+one. Artifact-only plans can still run without repositories. The controller
+pins `githubWorkspace: 1` on eligible plans. Previously pinned runs retain
+their original tool set, including on recovery. Drain workers and deploy
+the API, controller, gateway and worker together before admitting new runs.
+This needs no schema migration.
+
+Parked work stays in sealed checkpoints. After stage checks and approvals,
+the controller publishes sequential changes and integrates completed units
+on `aidlc/<intentId>-<orchestratorRunId>` in each repository. A changed unit
+gets a separate ref and a [two-parent commit](https://docs.github.com/en/rest/git/commits#create-a-commit)
+joining its changes to the current intent head. Unchanged repositories are
+verified too. Only generated branches are written. After workflow success,
+the controller [opens pull requests and tracks merges](#hosted-github-pull-requests-and-cleanup).
+
+**Interrupted merges.** PostgreSQL records the expected heads and prepared
+commits before any ref update, then each confirmed repository. The controller
+rechecks ownership and uses [non-forced updates](https://docs.github.com/en/rest/git/refs#update-a-reference).
+A lost response resumes by reading the exact ref. If a branch moved elsewhere,
+publication waits for reconciliation. The dashboard shows the pending operation
+and confirmed count. The listener retries on its reconciliation timer.
+**Recover run** wakes the same saved operation. Inspect unexpected branch
+changes before intervening. The controller checks the complete set of heads
+again before marking a unit merged or starting dependent work.
+
+Losing the starter's project write access or original membership generation
+fails the run. Rejoining cannot restore that authority. The controller keeps
+prepared commits and confirmed updates for inspection. An authorized user
+can cancel or restart an executed stage with their own connected account.
+
+Cancellation at a closed worker boundary preserves published branches.
+Rewind forks a new run branch from the retained verified commits or the
+original source pins. It leaves earlier branches and receipts intact.
+Upgrade the controller, API, dashboard and worker together before enabling
+the profile. No SQL migration is needed. Existing executions keep their
+original dispatch path.
+
+### Hosted GitHub pull requests and cleanup
+
+New GitHub runs pin delivery behavior when scheduled. Workflow success and
+the per-run delivery record commit together. Earlier plans keep their behavior,
+including on rewind. The private controller uses the existing worker timer
+to claim one due repository per tick. It polls again one minute after a pass.
+An open review leaves the workflow successful and frees the worker.
+
+**Review in GitHub.** Each changed repository gets a draft
+[pull request](https://docs.github.com/en/rest/pulls/pulls) from the run
+branch to its captured base. The controller can reuse a matching open PR.
+It checks both repository IDs, both branches and the exact published head.
+An unchanged tree needs no PR. The dashboard shows links and review states.
+Mark a draft ready for review and merge it in GitHub. A closed, unmerged
+request blocks cleanup. Reopen the same request in GitHub to continue.
+The controller never merges, reopens or retargets a request.
+
+**Recover delivery.** The controller stores a random marker before creation.
+Keep the hidden marker in the description so that a lost response can be
+reconciled even if someone closes the request immediately. After recording
+a PR number, the controller follows that exact request. Ambiguous ownership,
+a changed head or target, or a failed provider check prevents cleanup.
+Review the branch and request in GitHub. The controller retries from the
+saved record and rechecks the starter's access before mutations.
+An active delivery lease temporarily prevents rewind. A rewind stops
+reconciliation of the previous run and preserves its PR history.
+
+**Verify and clean up.** Cleanup waits for every changed repository.
+GitHub must confirm the merge and the original head or GitHub's merge
+result must be [reachable on the captured base](https://docs.github.com/en/rest/commits/commits#compare-two-commits).
+This covers merge commits, squash and rebase. The controller checks again
+before cleanup and considers only the run branch and recorded unit branches.
+A moved, protected or default branch, an open PR using the branch, or
+unverified ancestry keeps the repository's branches in place. An unchanged
+tree with unique commits also keeps its branches. Missing refs are safe
+to retry. GitHub checks the expected commit of every remaining branch
+in one [conditional update](https://docs.github.com/en/graphql/reference/git#updaterefs)
+per repository. The dashboard distinguishes retained branches from a
+failed cleanup that will retry.
+
+**Upgrade.** Grant the installed App Pull requests read/write alongside
+Contents read/write. Keep Git and PR writes on the private controller.
+Reapply `infra/azure/intent-drain.sql` in a drained maintenance window
+before enabling the updated API and controller. The view counts active
+delivery leases as jobs and excludes idle reviews. The existing record
+schema and Durable orchestration history stay compatible. Keep the same
+controller route, platform binding and repository bindings available for
+outstanding requests.
+
+### Hosted GitHub Issues
+
+**Opt in by repository.** The default GitHub profile has no tracker access.
+For selected entries in `INTENT_GITHUB_REPOSITORIES`, add a positive numeric
+`issueReaderInstallationId` alongside the existing controller `installationId`.
+Use the same project and repository bindings on both hosts. The repository
+must also belong to the space. Review who can see the issue before enabling
+this feature. Comments include the dashboard link, branch names and PR links
+for all changed repositories, including other repositories in the space.
+
+- Install a separate read-only GitHub App on the selected repositories.
+  Give it [Issues read access](https://docs.github.com/en/rest/issues/issues#list-repository-issues).
+  Set `INTENT_GITHUB_READER_APP_ID` and `INTENT_GITHUB_READER_KEY_ID` on the
+  dashboard API. The second setting is a versioned Key Vault RSA key URI.
+  Grant the API identity signing access only to the reader key for GitHub.
+  It needs HTTPS access to `api.github.com`. Use the API's exact HTTPS
+  `APPLICATION_ORIGIN` for links back to the intent.
+- Grant the private controller's existing GitHub App Issues read/write
+  on the approved repositories for [comments](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)
+  and [closure](https://docs.github.com/en/rest/issues/issues#update-an-issue).
+  Keep its signing key private to the controller. Each issue operation
+  requests an installation token restricted to Issues on one repository.
+  Worker sessions need no new permissions.
+
+**Import.** A space member with write access can use **Start from an issue**
+on a new intent to select an open issue. The existing picker imports the title,
+description and available discussion into an editable draft. Review the text
+before starting.
+The API verifies the issue, rejects PRs and saves its GitHub node identity
+separately from the public source link. Changing or clearing a draft source
+requires the current draft revision. A changed binding prevents startup
+until the source is configured again. Existing runs keep their saved plans.
+
+**Issue attachments.** Selecting an issue starts file import from its body
+and comments. The API verifies the source again for each download. It skips
+external links and limits legacy upload paths to the bound repository.
+Discovery stops with an error above 500 comments, 8 MiB of comment responses
+or 200 candidate files. Retry failed imports from the draft. Repeated imports
+skip files already attached from that issue. Changing the source keeps
+existing files. Review and remove unwanted files before starting.
+
+Imported files share [hosted attachment limits and storage](#hosted-intent-and-gate-attachments)
+with manual uploads and files attached to answers.
+
+Allow the dashboard API outbound HTTPS to `github.com`,
+`user-images.githubusercontent.com`, `private-user-images.githubusercontent.com`
+and `github-production-user-asset-6210df.s3.amazonaws.com` in addition to
+`api.github.com`. The API never forwards credentials on redirects. No new
+worker permissions, worker egress or database migration are needed. Drain
+active work and roll out the dashboard, API, gateway, controller and worker
+together before using the new file operations.
+
+**Synchronization.** The controller posts a delivery comment once every
+changed repository has a confirmed PR. No-change runs leave the issue alone.
+An unmerged or closed PR keeps the issue open. After all merges, the controller
+rechecks each target before posting the merge confirmation and before closing
+the issue. It checks the original issue identity and the starter's access
+before writing. A rewind leaves earlier comments in place. Each run has
+its own markers. Keep the hidden comments intact for recovery.
+
+The controller checks up to 500 discussion entries before retrying a comment.
+An incomplete scan prevents another post. A lost close response is reconciled
+by reading the issue state. Authorization or missing-resource responses can
+stop synchronization immediately. Other failures retry after a new delivery
+check, up to ten failed attempts per step. The dashboard shows retry or
+blocked status and the activity history records the outcome. A blocked issue
+update preserves workflow success and allows verified branch cleanup.
+Check the issue, App permissions and bindings before reconciling a blocked
+update manually. No separate webhook, SQL migration or timer is required.
+
+### Durable Functions intent orchestration
+
+The opt-in `intent-run-v1` host in `lambda/azure-api` runs sequential and parallel
+platform intents. The dashboard submits work through the PostgreSQL outbox.
+Only the private controller owns dispatch.
+
+**Schedule a pinned run.** Trusted code passes either `intentWorker` or
+a custom `dispatchIntent` and a dedicated `taskHub` with `name` and storage
+`account` to `registerIntentController`.
+Keep it separate from the Quorum host and its drain checks. The controller
+uses `intentRoute(taskHub)` from `intent-client.js` for the route. The
+private `controllerActivities.intentWorkflow` operations take the same
+scope throughout a run, with `projectId`, `intentId`, `orchestratorRunId`
+and `route`. The execution ID must equal the intent ID.
+
+- `schedule(scope)` requires an existing `CREATED` execution with the
+  captured run ID, pinned workflow version, runtime settings and release
+  or block pins. It uses the shared execution planner and the saved scope,
+  grid, settings and skips. It refuses invalid plans, native execution,
+  direct rewinds and unsupported unit plans before dispatch. Use the
+  separate rewind transaction for an existing run.
+- An execution lock protects the snapshot check. The ordered plan and
+  cursor in `INTENT#<run>` commit with one `intent-start` outbox entry.
+  Scheduling the same run again leaves its original plan in place.
+  Upgrade outbox readers and controllers together before scheduling intents.
+  Older readers lack route filtering. All PostgreSQL hosts now require
+  migration 021 even when intent dispatch is disabled.
+- `intent-signals` polls every 15 seconds. It claims only signals for the
+  bound platform, project, run and route. Only a start can create a Durable
+  instance. The client checks its name, instance ID and exact input before
+  sending an opaque wake. PostgreSQL supplies every decision.
+
+**Dispatch and return.** The activity claims the stage callback before
+calling `dispatchIntent`. The dispatcher receives the scope, planned stage,
+ownership, validation round, optional `resumeHumanTaskId` and an
+`idempotencyKey`. Return `{ accepted: true }` only after accepting
+responsibility for that key. A retried call must reconcile the same job.
+Check ownership before starting work. The built-in dispatcher commits its
+job and the dispatch acknowledgement under the execution lock.
+
+The worker writes its stage state using the existing signed grant. The
+custom dispatcher separately calls `completeStage(scope, result)` with
+`stageInstanceId`, `stageCallbackId` and the observed `state`, plus any
+`reviewVerdict`, `ensembleEvidence` or `changedInputs`. The state must match
+the stored `SUCCEEDED`, `FAILED` or `WAITING_FOR_HUMAN` row. One transaction
+closes further worker writes, saves the result and queues a wake. Exact
+duplicates are safe. A conflicting result or replaced callback cannot
+advance the plan.
+
+A parked question resumes with the saved conversation and a fresh
+callback. A requested revision keeps the attempt and increments the
+validation round. Required reviews use the existing approval, override
+and learning activities. Stages without a review still check their pinned
+preconditions. Missing sensor evidence on a closed callback fails the run.
+
+**Replay and cancellation.** Keep `intent-step-v1`, `intent-changed-v1`
+and the scheduling order stable. The orchestration records scope and
+progress only. The activity retries up to five attempts at 30-second
+intervals. A wait races an event against a five-minute reconciliation
+timer. After a timer or 32 steps the host continues with fresh history and
+reads the saved cursor again. Losing a wake across that boundary cannot
+lose a committed answer. An exhausted activity retry or a dispatched job
+without a completion requires investigation against the saved callback
+and dispatch key. An elapsed timer never authorizes a second job.
+
+`status(scope)` reads the execution lifecycle or reports `SUPERSEDED`.
+`cancel(scope)` preserves answered tasks, retires unanswered gates and
+queues a wake with the `CANCELLED` transition. This fences worker writes.
+The built-in dispatcher retires the grant and requests session shutdown
+on its next reconciliation.
+
+### Isolated intent workers
+
+**Upgrade and routing.** Migration `021-intent-jobs.sql` adds a partial
+index for live `INTENT_JOB#` records. Apply the reviewed migration in
+coordination with all PostgreSQL hosts. Startup checks the exact schema
+history. Keep earlier in-flight executions with their original dispatcher.
+There is no conversion from an existing callback to a managed job.
+
+For a dedicated intent host, pass `intentWorker` to `registerIntentController`.
+Supply a dedicated HTTPS `poolOrigin`, an explicit controller `credential`,
+a versioned Key Vault P-256 `keyId`, the fixed HTTPS `engineEndpoint`,
+`mcpEndpoint`, one of `modelEndpoint` (Codex) or `copilotEndpoint` (Copilot),
+and an immutable `runtimeVersion`.
+The controller pins these routes, key version, runtime, task hub and
+platform binding at first acceptance. A different profile cannot claim its
+work. Keep the original profile through parked gates and cleanup. Never
+share this pool or task hub with Quorum.
+
+**Run and reconcile.** Every ten seconds the `intent-workers` timer claims
+up to four due jobs with 90-second leases. Each callback reserves one
+session, grant and Blob ID. Only the controller obtains pool credentials.
+It checks the worker challenge, signs the operation and exact body, then
+rechecks ownership and commits the send decision immediately before POST.
+A lost response permits only signed polling of that session. Even a crash
+between committing the decision and sending the request cannot authorize
+a second start. The job fails closed on a rejected proof or after one hour.
+Cleanup retries grant retirement and session stop independently of stage
+advancement. The timer must remain active until cleanup finishes.
+
+**Worker contract.** `createIntentWorker` in `lambda/agentcore/intent-worker.js`
+accepts the matching endpoints and runtime version, a pinned P-256 public
+`verificationKey` and provider-specific configuration. For Codex, supply
+a trusted `prepareRuntime` callback. The callback
+receives the scoped stage grant, payload, private paths and abort signal.
+It must redeem a fresh user-bound model gateway `token` for the pinned
+binding, with `expiresAt` in epoch milliseconds within the grant lifetime.
+An optional `dispose` releases resources. List any additional sensitive
+values in `secrets` for checkpoint rejection. The runner uses the existing
+remote store, catalog, graph and stage command. Configure
+`RUNTIME_MCP_CREDENTIALS=gateway_only` in the worker. The pool must strip
+management credentials and deny worker identity and unrestricted egress.
+
+**Restore and verify.** Use full checkouts. A Codex resume requires the
+matching validated rollout. Copilot uses the conversation store described
+below. A different stage receives only the workspace. The versioned JSON
+manifest is limited to 16 MiB including base64 encoding and 10,000 entries.
+Regular files, executable bits, directories and a restricted set of Git
+metadata are supported. The hosted GitHub profile uses file snapshots.
+For earlier Git checkpoints, remotes are rebuilt from pinned repositories.
+Runtime directories, hooks, local Git configuration and credential homes
+are excluded. Links, unsafe paths, unsupported metadata, recognized
+credential material and unrelated conversation files fail closed.
+
+The controller pins the digest and size of the result and checkpoint
+before an immutable upload. A retry can recover that exact upload after
+worker loss. It verifies the scoped Blob version and content before closing
+the callback and again before starting a replacement session. Only the
+reference, validation evidence and routing metadata enter PostgreSQL.
+A plain completion cannot bypass a managed checkpoint. Loss of the worker
+before upload can leave no recoverable result. Never manually reset a sent
+job to queued.
+
+The local tests use PostgreSQL, Azurite, a loopback worker and a simulated
+pool. The API keeps startup disabled by default. The hosted profile below
+uses a dedicated pool and private Functions sites, with optional Terraform
+provisioning for both.
+
+### Hosted intent packages and private endpoints
+
+The hosted profile runs governed Copilot stages. It defaults off. Build its
+artifacts separately from the public API and Quorum release.
+
+1. Run `node scripts/package-intent-worker.mjs` to generate
+   `lambda/agentcore/.build/intent-worker`. Use only that context for the
+   Linux AMD64 image. The generated `runtime-version` hashes the Dockerfile,
+   bundles, prompts, CLI manifests, document helper and hashed Python lock.
+   Set `INTENT_RUNTIME_VERSION` on the controller to that lowercase SHA-256
+   value. Pin the finished image separately by its OCI digest.
+   The runtime version checks compatibility and cannot
+   attest to the running image. The image installs Python 3.13 and the
+   locked binary wheels at build time. Publish the gateway and worker as
+   one release. If either side lacks extraction support, the tool keeps
+   the earlier workspace-only response for documents. No data migration
+   is required.
+2. Run `node scripts/package-azure-functions.mjs --intent` for three independent
+   Functions ZIPs and `sha256.json` under `lambda/dist/intent`. Each ZIP loads
+   its own entry point. Give each site its own managed identity and host storage.
+   Keep public access disabled, HTTPS required and request bodies and authorization
+   headers out of telemetry. The controller registers only Durable functions
+   and timers. The gateway and broker authenticate each POST inside the handler.
+3. [Provision private intent sites](#managed-intent-functions-and-task-hub)
+   or use existing private apps named `<name>-intent-gateway` and
+   `<name>-intent-broker` in the platform resource group. Supply their
+   generated default hostnames as `gateway` and `broker` in the Terraform
+   input `intent_private_endpoints`. The plan adds two
+   site endpoints and shares the Functions private DNS zone with Quorum.
+   The endpoint checks require approval and matching private A records.
+   Use `intent_endpoint_settings` for `INTENT_GATEWAY_ORIGIN` and
+   `INTENT_BROKER_ORIGIN` on the hosts and worker. Use the HTTPS site origins
+   for TLS. The worker accepts only RFC 1918 IPv4 destinations on these
+   connections. Verify private DNS from the session network. The
+   [intent release](#private-intent-pool-and-release) adds the pool and a
+   separate controller endpoint. All sites stay stopped during provisioning.
+
+**Worker.** Configure the two origins and `INTENT_SESSION_PUBLIC_KEY`
+(base64 DER SubjectPublicKeyInfo for the pinned P-256 key). The image sets
+`RUNTIME_MCP_CREDENTIALS=gateway_only`. Keep identity endpoints, management
+credentials, signing keys, user tokens and provider overrides out of the
+container. It runs as the Node user on port 8080 with `GET /health`.
+Use a writable private `/tmp` for each single-use session.
+
+**Host settings.** Keep all three roles disabled during publication. At
+activation, enable only the matching flag on each dedicated site.
+Use the same platform binding and versioned `INTENT_SESSION_SIGNING_KEY_ID`.
+Set `PLATFORM_PROVIDER=azure`, `AZURE_WORKFLOW_VERSION`, `AZURE_RUNTIME_PROFILE`
+and each site's passwordless `AZURE_POSTGRES_URL`. Provide all three distinct
+`AZURE_INTENT_CONTROLLER_CLIENT_ID`, `AZURE_INTENT_GATEWAY_CLIENT_ID` and
+`AZURE_INTENT_BROKER_CLIENT_ID` values along with `AZURE_CONTROL_CLIENT_ID`
+and `AZURE_BROKER_CLIENT_ID` for separation checks. Each app uses only its
+own identity. The gateway and broker check `WEBSITE_DEFAULT_HOSTNAME` against
+their respective origins. The controller and gateway use `AZURE_BLOB_ENDPOINT`
+for the artifacts container and the platform's `ENTRA_TENANT_ID` and
+`ENTRA_BUSINESS_ROLE_MAPPINGS` when inherited business roles are configured.
+
+- `azure-intent-controller` uses `AZURE_INTENT_CONTROLLER_ENABLED=true`,
+  `INTENT_SESSION_POOL_ORIGIN` and the runtime version. Assign session execution,
+  signing, checkpoint and task hub access to this identity. Configure
+  `AzureFunctionsJobHost__extensions__durableTask__hubName` and
+  `AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName=IntentStorage`.
+  Set `IntentStorage__credential=managedidentity` and `IntentStorage__clientId`
+  to the controller client ID. Use `IntentStorage__blobServiceUri`,
+  `IntentStorage__queueServiceUri` and `IntentStorage__tableServiceUri` from
+  one dedicated storage account. Hub or profile changes require draining
+  the prior route first.
+- `azure-intent-gateway` uses `AZURE_INTENT_GATEWAY_ENABLED=true` and
+  `COPILOT_OAUTH_CLIENT_ID`. Give it public key read access, scoped SQL access
+  and access to the pinned library. It serves `POST /api/intent/engine`
+  and `POST /api/intent/mcp`. Engine requests check the current sent job,
+  callback, policy, starter authority and retirement. Before redemption only
+  stage and execution reads are available. A parked job can finish recording
+  the same turn while its lease is live.
+- `azure-intent-broker` uses `AZURE_INTENT_BROKER_ENABLED=true` and the
+  separate token vault settings below. Keep its token access off both
+  other identities. Existing standalone broker installations can continue
+  using their original settings until the two origins are configured.
+
+### Managed intent Functions and task hub
+
+For a new installation, the optional `intent_host` input in `infra/azure`
+creates three private Flex Consumption sites. Each gets a Linux FC1 plan, a
+user-assigned identity, a delegated subnet, private host storage and its
+own deployment container. The sites run Node 22 with HTTPS required,
+public access and basic publishing authentication disabled. Terraform
+keeps the sites stopped and their role flags set to `false`.
+
+**Existing sites.** Leave `intent_host` unset to retain externally managed
+sites, storage, identities and the existing release binding. Enabling it
+declares new resources with fixed names. It does not import existing sites
+or migrate a running hub. Review ownership and retention before any change.
+
+**First pass.** Configure only the host input for the new sites. Omit
+`intent_private_endpoints`, `intent_pool` and `intent_applications` until Azure
+returns the default hostnames. The image publisher can be configured
+independently. For example, a deployment with a primary `10.240.0.0/20` VNet
+could reserve the following additional range after checking connected networks.
+
+```hcl
+intent_host = {
+  integration_address_space = "10.241.0.0/24"
+  max_instances             = 8
+  partition_count           = 4
+}
+```
+
+The added private /24 keeps the original subnets in place. Three /26
+[integration subnets](https://learn.microsoft.com/en-us/azure/azure-functions/functions-networking-options)
+isolate the controller, gateway and broker. The instance limit
+applies to each site. The hub supports 1–16 partitions and defaults to
+four. Retain `intent_host_bootstrap` for the next pass. Its values contain
+only hostnames and the hub account name. Use the names and object IDs in
+`intent_database_principals` for separate PostgreSQL Entra provisioning
+and scoped grants. Terraform does not run migrations or grant SQL access.
+
+**Second pass.** Retain `intent_host`. Set `intent_private_endpoints` from
+the matching bootstrap field. Use the returned `controller_hostname` and
+`storage_account` in `intent_applications`. Supply the rest of the
+[release inputs](#private-intent-pool-and-release), including the approved
+pool, in this same pass. The site and SCM private records must resolve to
+the [approved endpoint IP](https://learn.microsoft.com/en-us/azure/app-service/overview-private-endpoint#kuduscm-endpoint)
+for each managed site. The release binding and
+the sites use the same settings. Publication rechecks each site's plan,
+subnet, identity and package container before sending ZIPs.
+
+The distinct `<name>ijobs` account provides private Blob, Queue and Table
+endpoints for `IntentStorage`. Only the controller receives contributor
+[roles on those services](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-configure-managed-identity).
+The Durable extension initializes hub data when
+the controller first runs. Changing a hub or its partitioning requires a
+coordinated migration. Preserve the original route and storage until
+running and parked work has been resolved. Terraform protects the managed
+storage accounts against destruction.
+
+The controller can write checkpoints in the artifacts container and the
+gateway can read the pinned library. Only the intent broker receives user
+token read access among the three hosts. It shares the private token vault
+with Quorum when both are present. The separate consent broker remains
+responsible for writing tokens. An intent-only installation still needs
+consent integration before live use. With restricted worker egress enabled,
+the Functions subnets receive separate HTTPS rules for Entra discovery
+and the extension bundle CDN. They receive no worker Copilot rule.
+
+### Private intent pool and release
+
+The manual **Intent Release** workflow prepares one immutable candidate and
+publishes it in two independently protected stages. Separate protected stages
+[manage hosted releases](#hosted-intent-drain-activation-and-rollback).
+The Terraform inputs default off. A stopped
+host alone does not prove that its durable work has drained. Before replacing a
+pool, key, route or runtime, finish or explicitly retire all running and parked
+work and verify session cleanup. Keep the original profile available until then.
+
+1. **Prepare.** On the default branch select `prepare`. This job has no
+   publication identity. It runs `npm run package:intent-release -- <new-directory>`,
+   builds the Linux AMD64 OCI layout and scans it with the pinned Trivy OS
+   vulnerability gate. Review `release.json`, its SHA-256, the Git revision,
+   worker digest, runtime version and three ZIP hashes. Retain the artifact
+   and receipt independently before the seven-day workflow retention expires.
+2. **Publish the image.** The foundation can supply `intent_worker_publication`
+   before any sites or pool exist. Set `intent_publication = true` and supply
+   the existing `quorum_worker_publisher` principal. This reuses the single
+   registry-wide image publisher. Keep it separate from all runtime and
+   deployment identities. Run `worker` with the prepare run ID. This checks
+   the private registry, uploads a missing `intent-worker` digest without a
+   tag and reads the approved manifest back.
+3. **Provision the private route.** For [managed hosts](#managed-intent-functions-and-task-hub),
+   complete the first pass and combine steps 3 and 4 in the second pass.
+   For external hosts supply the two `intent_private_endpoints` hostnames
+   and provide three user-assigned identities named `<name>-intent-<role>`
+   in the platform resource group. Pass the approved
+   `worker_digest` and `runtime_version` together in `intent_pool`, plus
+   `max_sessions` and optional `copilot_egress`. The last eighth of the primary VNet range
+   hosts a dedicated internal Container Apps environment with private DNS,
+   zero ready sessions and a 600-second cooldown. The registry pull identity
+   has lifecycle `None`. Among runtime roles, only the controller gets session execution and
+   cryptographic use of the dedicated key. Peers get key read access.
+4. **Bind the stopped hosts.** Supply `intent_applications` with
+   `controller_hostname`, `hub_name`, `storage_account`, `workflow_version`,
+   `runtime_profile` and `oauth_client_id`. This adds the controller private
+   endpoint, the private versioned `intent-releases` container and a
+   deployer grant for reading and writing journal blobs. Terraform configures
+   managed sites directly. For external hosts apply the corresponding
+   `intent_deployment.settings` entries, including disabled role flags, and
+   provide private networking, host and hub storage, per-site identities,
+   artifact permissions and the token vault. Both paths require SQL grants.
+5. **Publish ZIPs.** Select `applications` with the same prepare run ID.
+   The deployer needs registry read, pool and site inspection, app settings
+   read, private SCM publication and operation status access. It verifies
+   the existing image, live pool, stopped sites and pinned settings before
+   uploading the broker, gateway and controller in order. Save the receipt.
+   A repeat of the same approved attempt checks all recorded operations,
+   skips successes and can retry a confirmed failed tail. A missing operation
+   ID, conflicting source, configuration drift or changed history halts the
+   release. Reconcile ambiguous submissions independently before any further
+   publication. For managed maintenance, install the admission guard and
+   configure the verifier before publishing.
+
+**Workflow controls.** Set repository variable `INTENT_RELEASES_ENABLED=true`
+only after configuring the private `intent-release` runner and environment-bound
+OIDC federation. Publication requires a successful run of the same workflow,
+repository, default branch and current revision. It selects the artifact for
+that run attempt. Protect `intent-worker` and `intent-applications` separately.
+In each environment set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
+`AZURE_CLIENT_ID`, `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_BINDING`.
+Use the JSON output `intent_worker_publication` or `intent_deployment`,
+respectively. For applications also set `INTENT_RELEASE_FROM` to `initial`
+or the previous verified manifest hash. Retain the last trusted
+`journal_anchor` independently and pin its JSON as `INTENT_JOURNAL_ANCHOR`
+to check the linked history on later runs. Never put credentials in a binding.
+
+**Outbound traffic.** The default `disabled` profile blocks worker egress,
+including the private calls needed for execution. For governed Copilot choose
+one of the [restricted plans](#restricted-quorum-egress). The two pools can
+share a billable firewall. Each subnet gets its own Copilot and infrastructure
+allowlist. The intent security group permits same-subnet traffic and private
+HTTPS to the registry, gateway and broker. It denies metadata, the controller
+and other private services. Qualify DNS, routing, isolation, token redemption,
+provider traffic and denied destinations in a disposable session before
+activation. The release checks the pool's egress switch. Live firewall
+behavior requires a separate network check.
+
+### Hosted intent drain, activation and rollback
+
+The manually dispatched **Intent Release** workflow can manage a dedicated
+[managed host](#managed-intent-functions-and-task-hub). All stages run the
+current default-branch tooling. Lifecycle stages can select an earlier
+successful prepare run from the same workflow, repository and branch. Supply
+only the stage and prepare run ID at dispatch. Keep release data and approvals
+in protected environments. The workflow never applies Terraform.
+
+**Provisioning and upgrade prerequisites**
+
+1. Use the managed binding pass to set `intent_drain_verifier` to a separate
+   Entra service principal's `client_id` and `object_id`. Preserve the new
+   `intent_deployment` and `intent_drain` outputs. Terraform creates and
+   protects the [Durable storage](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-azure-storage-provider)
+   Instances table, work-item queue and one control queue per partition
+   before initial activation. For an existing hub verify the entire inventory
+   and import owned resources first. Never replace missing history or queues
+   with empty resources to pass verification.
+2. In a drained maintenance window, after the ordinary schema migrations,
+   have the schema owner run `infra/azure/intent-drain.sql` on the dedicated
+   database. This optional install is separate from ZIP migrations. It starts
+   closed and preserves admission on repeat installation. Map the verifier
+   principal to the exact `intent_drain.database_user` with database connect,
+   schema usage, SELECT on `aidlc_schema`, `intent_admission` and
+   `intent_drain_status`, and UPDATE on only `intent_admission.active_sha256`
+   and `intent_admission.initialized`. Keep application table access and
+   trigger ownership away from this role. The opt-in dashboard API needs
+   SELECT on the active hash as described in [hosted startup](#creating-and-starting-hosted-intents).
+   Workers need no admission privileges. The guard covers all new runs in this database.
+3. Give the private runner connectivity to PostgreSQL, hub storage and both
+   pools in addition to the publication endpoints. Terraform grants the
+   verifier table read, queue service Reader and Session Executor on retained
+   pools. The last role can also execute sessions. Restrict federation for
+   both the verifier and the deployer to their protected jobs. Use one
+   exclusive deployment path. Recorded successful OneDeploy operations
+   cannot rule out a later out-of-band upload. The deployer also needs site
+   start/stop, function inventory and app settings read/write. The workflow
+   rejects unmanaged settings before replacing a site's settings map.
+4. In `intent-applications` and the three environments below, use the
+   deployer's Azure IDs, `INTENT_RELEASE_BINDING` from `intent_deployment`
+   and `INTENT_DRAIN_BINDING` from `intent_drain`. Protect the approved
+   manifest hash and retain the verified journal anchor independently.
+   Pin `INTENT_JOURNAL_ANCHOR` for all lifecycle stages and subsequent
+   managed updates. Keep the current and predecessor candidates available
+   for the recovery window. Only drain can proceed after artifact expiry,
+   using the prepare run metadata, protected binding and anchored journal.
+
+**Stage selection**
+
+| Stage                | Protected environment | Approved candidate and source                                                                                                                                                                               |
+| -------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readiness`, `drain` | `intent-maintenance`  | Current committed release. Set both `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_FROM` to its manifest hash.                                                                                                |
+| `activate`           | `intent-activation`   | Same current-release pins. Requires repository switch `INTENT_ACTIVATION_ENABLED=true` and restricted worker egress.                                                                                        |
+| `rollback`           | `intent-rollback`     | Requires `INTENT_ROLLBACK_ENABLED=true`. Approve the previous candidate's hash, binding and prepare run. Set `INTENT_RELEASE_FROM` and `INTENT_SOURCE_BINDING` to the outgoing hash and deployment binding. |
+
+The verifier holds a PostgreSQL advisory lock across the operation.
+New starts during the lock or while admission is closed receive
+`INTENT_DRAINING` (503). Existing runs can advance and deliver signals.
+Checks cover nonterminal runs including parked questions, undelivered
+signals and unfinished worker jobs before and after inspecting all instance
+pages, queue inventory and depths, and source and target sessions. Unknown
+status, incomplete evidence or outstanding work blocks the change. Queue
+depths are approximate. Keep other producers and administrative writers out
+of the maintenance window.
+
+- **Check and activate.** `readiness` verifies an idle current release
+  without changing persistent admission or site state. `activate` verifies
+  the release again, starts broker, gateway and controller in order and
+  checks [registered functions](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/list-functions?view=rest-appservice-2025-05-01)
+  before admitting new work. A failed start attempts shutdown while admission
+  is closed. Retry the same approval after an interrupted transition.
+- **Drain and upgrade.** `drain` closes admission persistently. Busy hosts
+  stay running for cleanup. Resolve outstanding work and repeat the stage.
+  Once idle, it stops and disables controller, gateway and broker in order.
+  Drain before applying any Terraform changes to active sites. Terraform
+  declares a stopped baseline. Keep `intent_pool.worker_digest` stable,
+  add each new digest to `intent_pool.additional_workers` with its
+  `runtime_version` and `max_sessions`, and select `active_worker_digest`.
+  For a worker change supply the former deployment binding as
+  `INTENT_SOURCE_BINDING` in `applications`. Keep the hub, database, key,
+  peer routes and egress policy fixed. Repeat drain checks before each upload.
+- **Rollback.** The stage drains both pools and stops the hosts, switches
+  the stopped controller to the retained pool and runtime, and uploads
+  the verified predecessor ZIPs. For a partial forward deployment use
+  the pending release as source and the last completed one as destination.
+  Repeating the same approval verifies recorded IDs and skips successful
+  uploads. An unknown operation ID requires independent reconciliation.
+  Save the new journal anchor, align Terraform's selected worker with the
+  restored binding while stopped, then use a separate `activate` approval.
+
+### Governed Copilot intent stages
+
+**Pin the starter and provider.** On a new hosted execution, set
+`agentCli` to `copilot`, `cliModels.copilot` to one explicit model and
+`startedBy` to the application user who owns the consent. Trusted creation
+code supplies the corresponding public `credentialBinding` from
+`connectedCopilotBinding`. Scheduling checks current write access and
+captures the membership generation, binding and model. An answer from
+another reviewer never changes the account. Reauthorization can rotate
+the same account's token. Removal and rejoining, disconnecting or changing
+the account or OAuth client invalidate the captured authority.
+
+**Separate the hosts.** Supply the same fixed HTTPS `copilotEndpoint`
+ending in `/api/intent/copilot` to the dispatcher and worker. Omit
+`modelEndpoint` and `prepareRuntime` for this profile. Supply an absolute
+`copilotCommand` for the reviewed native CLI in the isolated worker.
+Keep `engineEndpoint` and `mcpEndpoint` private. Use a dedicated worker
+profile and retain each previous profile until its runs and cleanup finish.
+
+- Build the private Functions package locally with
+  `node scripts/package-azure-functions.mjs --intent-broker`. The
+  `azure-intent-broker` ZIP is separate from the three Quorum packages.
+  Registration defaults off. The only route is `POST /api/intent/copilot`.
+  Exclude it from browser routing, public ingress and request/response logging.
+- The opt-in host reads `AZURE_INTENT_BROKER_ENABLED=true`,
+  `AZURE_INTENT_BROKER_CLIENT_ID`, `AZURE_CONTROL_CLIENT_ID`,
+  `AZURE_BROKER_CLIENT_ID`, `INTENT_SESSION_SIGNING_KEY_ID`,
+  `COPILOT_OAUTH_CLIENT_ID`, `AZURE_COPILOT_TOKEN_VAULT_URL` and
+  `AZURE_KEY_VAULT_URL`. Set `PLATFORM_PROVIDER=azure`, `AZURE_POSTGRES_URL`,
+  `AZURE_WORKFLOW_VERSION` and `AZURE_RUNTIME_PROFILE` to match the execution
+  binding. Give the distinct broker identity access to verify the pinned
+  public key, read the user-token vault and check and consume SQL jobs.
+  Keep the signing key vault and consent vault separate from user tokens.
+  The consent service must use the same user-token vault.
+- Serve `createIntentMcpHttp` from `lambda/shared/platform/intent-mcp-http.js`
+  at the private `mcpEndpoint`. Inject the PostgreSQL pool, platform binding,
+  execution and knowledge repositories, OAuth client ID and pinned
+  `publicKeyFor`. This handler needs no Key Vault secrets. The trusted
+  proxy serves stdio locally and forwards individual tool calls over HTTPS.
+  The separate engine-data handler serves the existing stage, catalog and
+  graph operations. The public API registers neither private handler.
+
+**Redeem once.** The controller signs an independent random claim into
+the start body and stores its SHA-256 digest in the job. The worker posts
+only the stage grant and claim. The broker checks the active callback,
+job, policy, account, access generation and retirement records before
+and after reading the versioned token. The second check consumes the
+claim under lock. The job retains a redemption timestamp and lease
+deadline. A lost response fails that worker without retrying redemption.
+The CLI receives the GitHub user token only in its private process environment.
+The nonrenewing lease lasts at most five minutes and cannot extend the stage
+or connection deadline. This bounds local use. Upstream token validity is
+controlled by GitHub.
+
+**Tool and recovery limits.** The gateway intersects the stage role and
+policy with `ask_question`, `send_output` and `create_artifact`. Each call
+requires a live redeemed job and matching session, model and grant. A
+question parks immediately. Artifact writes use canonical Markdown with
+stage ownership and provenance. Extra properties, explicit links, direct
+MCP servers and built-in shell, file and URL tools stay disabled.
+
+During code generation, the author who owns the stage checkpoint can use
+`list_workspace`, `read_workspace_file`, `write_workspace_file` and
+`delete_workspace_file` on the pinned checkout. The proxy sends each operation
+name to the gateway for authorization and performs it locally. Specify paths
+relative to the repository. With several repositories, list without arguments to discover
+the available `repo` values, then specify one on each call. Directory pages
+contain up to 100 entries. Reads and full-file writes support UTF-8 text up to
+256 KiB per file. Deletion removes one regular file. Links, credential files,
+engine directories and GitHub workflow paths remain off limits. Only the
+controller can publish changes.
+
+If the pinned stage requires plan approval, the author must call
+`request_plan_approval`. Reading is available before approval. Writes and
+deletions require the latest human approval to have been consumed and its
+receipt to match the current stage attempt and revision. This checkpoint
+does not replace final review or sensor checks.
+
+For jobs with pinned files, authors also get `read_attachment`
+through the private gateway. It takes a manifest ID and optional offset.
+It returns untrusted text in pages of up to 8,000 UTF-16 code units.
+Pass `nextOffset` as `offset` until it is null. HTML and SVG stay text.
+PNG, JPEG and WebP images up to 1 MiB can be viewed directly. Larger images
+stay in the workspace. Required gates and sensors still apply.
+
+For PDF, DOCX and XLSX, the trusted proxy requests a private descriptor
+with `x-aidlc-markitdown: 1`. The gateway checks the active job and reads
+the pinned Blob on every request. The proxy verifies the local file against
+the returned ID, type, size and SHA-256. It pipes the bytes to a fixed
+converter with a minimal environment and rechecks authorization and the
+descriptor after conversion. Only the paged Markdown reaches the model.
+The proxy caches one result in memory and still checks access on every page.
+
+Read documents one at a time. Extraction stops after 15 seconds or 10 CPU
+seconds. The worker rejects empty output, output over 1 MiB and text
+that matches the credential checks. Office archives may contain up to
+1,024 entries and expand to 32 MiB. Conversion errors hide parser details.
+The helper uses specific stream converters,
+Python I/O guards and process resource limits. Keep worker network isolation
+and session boundaries in place.
+
+A resume restores only the matching session's event stream and usage
+baseline in a fresh CLI home. The portable conversation is limited to
+10 MiB inside the existing 16 MiB checkpoint. It may contain sensitive
+prompts and outputs. Protect the checkpoint store accordingly. CLI logs,
+credential files and workspace metadata from the old home are excluded.
+Each new callback requires a fresh claim and lease.
+
+Run `node --test scripts/test/intent-copilot-offline.mjs` with the pinned
+native CLI installed to verify tool selection and cold resume against a
+loopback provider. The platform dispatch test uses OpenSSL for a disposable
+loopback certificate and exercises the real worker and proxy with a
+deterministic substitute executable. These tests do not exercise Azure
+routing, managed identity permissions, GitHub entitlement or live inference.
+
+To exercise the real converters locally, use a Python 3.13 virtual environment
+with `python -m pip install --only-binary=:all: --require-hashes -r lambda/agentcore/intent-documents.txt`.
+Run `python -B lambda/agentcore/test/intent-document.py` for generated
+PDF, DOCX and XLSX inputs and refusal cases. The lock refresh command is in
+`lambda/agentcore/intent-documents.in`.
+
+### Parallel review
+
+For a stage review inside a lane, pass `laneGate: true`, `unitSlug` and the
+planner’s `parallelSection` value as `sectionIndex` to `openEngineGate` alongside `validation`. Repeat
+the unit and section on `resumeHumanTask` alongside the captured attempt. The
+controller verifies the stage attempt, callback and exact lane at each step.
+A sibling's output cannot fill a missing deliverable or invalidate the
+reviewed snapshots. Receipts and events identify the lane even when it
+produced no documents. The execution-wide wait stays untouched. Loop-back
+and the once-per-workflow learning prompt stay outside these lane gates.
+
+The trusted host can open three types of section review with `kind: 'approval'`. Each
+one parks the execution. Capture the promoted `unitPlan` and pass the
+same `sectionIndex` as the planner. Use the pinned stages for this section as
+`sectionStages`. Resume with the same section and, for a solo review, the
+same unit.
+
+1. For the walking skeleton, supply `unitSlug` and
+   `skeleton: { unitPlan, sectionStages, revision }`. The selected unit must be
+   the plan's dependency-free skeleton and have complete repository integration.
+   Its siblings may still be pending. A pinned `skeleton: off` skips this review.
+2. For the remaining lanes, supply
+   `ladder: { unitPlan, sectionStages, skeletonTaskId }`. Reference the consumed
+   skeleton approval unless the ceremony is disabled, in which case omit the ID.
+   The reviewer must explicitly choose `gated` or `autonomous`. A raw choice or
+   a matching `mode`, `decision` or `choice` is accepted. Free text alone and
+   contradictory fields are refused. Consumption rechecks the plan and solo
+   review, then writes the mode to the unit plan and execution with one audit
+   event. This decision controls parallel batch reviews only. It cannot waive a
+   required stage, failure or sensor check.
+3. In gated mode, read the updated plan before scheduling the batch review.
+   Keep the original wave index. Omit waves with no remaining lanes. The
+   controller excludes the already reviewed skeleton from that section's
+   revision list while retaining its integration evidence.
+
+For one review per parallel wave, open an `approval` gate with `sectionIndex`
+and `batch: { unitPlan, batchIndex, revision }`. Supply the captured promoted
+plan and zero-based batch index. Revision defaults to zero. The controller
+checks the saved plan, repository integration and current document heads
+through that wave. A human or Quorum edit to the reviewed output invalidates
+the offer. An edit in another section or a later wave leaves it intact.
+A partial merge, missing repository result or changed plan prevents approval.
+A previously recorded omission must match the plan. Solo and batch reviews
+offer `accept-as-is` after three revisions. This option cannot waive incomplete
+integration.
+
+On resume the controller rechecks the evidence and records one decision
+event in the transaction that clears the wait. The [hosted scheduler](#hosted-parallel-lanes-and-multi-lane-rewind)
+handles retries, checkpoint publication and section advancement.
+A batch decision never creates a stage receipt or updates a unit to merged.
+
+### Local gate and Quorum HTTP contracts
+
+The API factory accepts an injected `workflow.signal` listener. Without a
+listener or hosted startup profile, the three POST routes below return 501
+and create no pending work. The
+[Quorum listener](#durable-functions-listener-for-quorum) enables only the two
+edit routes. The [intent listener](#durable-functions-intent-orchestration)
+accepts the current run's worker questions and sequential validations.
+Question responses carry no authority to override or grant autonomy.
+The hosted startup profile also accepts gate answers for its route and
+commits the wake to the private controller’s outbox. Tests exercise the authenticated routes
+under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
+
+- `gates/{humanTaskId}/answer` accepts worker questions, evaluated validations, solo reviews,
+  section mode choices and batches.
+  It checks current membership, pinned stage permissions and the offered
+  choice. Only space owners can override, with a nonempty reason of at most
+  300 characters. Optional steering commits with the answer and its signal.
+  [Files on answers](#hosted-intent-and-gate-attachments) require the hosted
+  startup profile and a compatible run. The separate draft PUT accepts
+  [structured answers](#hosted-question-drafts-and-answer-recovery) and
+  [review feedback](#hosted-review-feedback).
+- `artifacts/{artifactId}/quorum-edit` accepts a change description for a
+  current document while the execution is parked or inactive. The request
+  captures the logical key, document versions and downstream closure.
+  Competing edits and a pending gate resume block a new request.
+- `quorum-edits/{editId}/decision` accepts approval or rejection once.
+  Approval may narrow the downstream selection. The server checks decision
+  rights on the source and each selected document. Unknown IDs grant no rights.
+
+Requests and decisions commit with durable signals. Immediate delivery is
+best effort. The host must retry unacknowledged messages through
+`deliverWorkflowSignals` and deduplicate message IDs. A Quorum edit gets a
+dedicated workflow run, even for a finished intent. Its two signals,
+`quorum-edit-requested` and `quorum-edit-decided`, carry only `projectId`,
+`intentId`, `editId` and `runId`. Use those captured fields for the trusted
+controller activities below. Neither the browser nor the worker can invoke them.
+
+1. Read the saved request with `readQuorumEdit`. Pass the proposed `plan`
+   to `recordQuorumPlan`. The shared sanitizer limits the proposal to the
+   actual closure and surfaces omitted documents for review.
+2. After a decision, read the committed edit again. Only `APPLYING` permits
+   `applyQuorumEdit` with `rewrites`, an array of `{ artifactId, content }`
+   using logical keys. Include the source and only approved update targets.
+   The activity rechecks the reviewer, execution and document versions.
+3. An invalid source rewrite leaves the session open for retry or failure.
+   The write transaction preserves immutable history, rotates collaboration
+   epochs, rebuilds deterministic projections and records the outcome.
+   Unselected and failed downstream updates stay stale. Approved verification
+   items keep their content. A parked run receives one steering record.
+4. For planning or application failure, or a review timeout, call
+   `closeQuorumEdit` with the captured `fromState`. A delayed timeout cannot
+   cancel an approval. While the edit is active, ordinary edits, gate answers,
+   consumption and execution restart are blocked under the execution lock.
+
+### Quorum dispatch and timeout recovery
+
+Use `createQuorumSignalHandler({ activities, oneShot })` from
+`lambda/shared/platform/quorum-workflow.js` for the two Quorum signals. Supply
+the trusted controller activities and an explicit dispatcher. Other signals
+still need their own listener. The handler uses `readQuorumWork` to recheck the requester
+or reviewer and the captured document versions before preparing inputs. Plans
+use bounded excerpts. Rewrites get complete source and approved update
+documents only. Oversized originals are never truncated for rewriting.
+
+The dispatcher receives the captured `scope`, prompt, CLI and effective Quorum
+models, a timeout and an `idempotencyKey` per phase, document and attempt. It must
+deduplicate that key across restarts. Concurrent deliveries to the same
+handler share work. With direct delivery, a thrown error leaves the signal
+pending. With Durable Functions, the outbox tracks delivery to the workflow
+and the workflow retries failed work through `createQuorumPhaseHandler`.
+Return `{ ok: true, text }` on success or `{ ok: false }` for a permanent failure.
+An invalid structure gets one corrective retry. A failed source rewrite
+closes the edit without publishing changes. Downstream failures leave the
+affected documents stale. No model calls run inside a database transaction.
+
+The planning, review and application windows are one hour, 72 hours and four
+hours respectively. Each starts at the persisted phase transition. Call
+`checkQuorumDeadline` with the four captured signal fields to obtain the
+current `deadlineAt` or expire a due phase. Recheck on every timer wake-up.
+After a missed timer, `expireDueQuorumEdits({ projectId, limit })` checks up to
+100 candidates on the current platform binding, defaulting to 20 across all
+projects. The execution lock protects the final check. Late work cannot
+publish a plan, approve a change or overwrite documents. Expiry releases
+the edit lock and leaves any human gate waiting for its own answer.
+
+### Durable Functions listener for Quorum
+
+`registerPlatformApi({ platform, origin, oneShot })` in
+`lambda/azure-api/functions.js` registers the Quorum listener when trusted
+host code supplies the dispatcher. With `AZURE_QUORUM_ENABLED` unset or
+`false`, the API requires no Durable client binding and schedules no Quorum work.
+Tests use simulated model responses, the Node Durable Functions SDK and local
+PostgreSQL.
+
+- Immediate delivery and the `quorum-signals` timer use the same outbox leases.
+  Every 15 seconds the timer retries eligible messages for the pinned platform
+  binding. It skips human gate answers and historical executions. The separate
+  `quorum-deadlines` timer checks up to 20 overdue edits every minute, including
+  edits whose start was never delivered.
+- `quorum-edit-v1` uses a deterministic instance ID derived from the four
+  captured identifiers. A retry verifies the instance name and input. An early
+  decision can start a missing instance from the committed phase. A decision
+  event carries only a message ID. The listener checks for a stopped instance
+  after sending an active decision because the SDK also resolves HTTP 410.
+  A stopped or suspended instance with active work retains its unacknowledged
+  decision for retry. The relay never replaces that instance.
+- `quorum-check-v1` reads or expires the current phase. The orchestration races
+  `quorum-work-v1` or an external decision event against the saved deadline.
+  It cancels unused timers and reads the phase again after each wake. A failed
+  work activity waits up to 30 seconds before the next check. The check has
+  five attempts. If those fail, the independent sweep can still expire the edit.
+- Only trusted activities read document content and invoke the dispatcher.
+  The dispatcher must honor `timeoutMs` and replay completed results by key.
+  A work invocation allows four minutes for dispatch within the five-minute
+  function limit. A later invocation can resume a multi-document rewrite by
+  reusing earlier results. Prompts, candidates and raw provider errors stay
+  outside orchestration history.
+
+Keep the v1 activity names and scheduling order stable for replay. Worker
+grants are unchanged. The [intent listener](#durable-functions-intent-orchestration)
+uses a separate task hub.
+
+### Quorum model dispatch and task hub
+
+Hosted execution stays disabled. The following describes the opt-in code
+contract. No task hub, application identity or isolated runner is provisioned
+by a build.
+
+**Storage and upgrade.** Migration 020 adds `quorum_dispatches`. Review it
+before a coordinated database and host upgrade. All PostgreSQL hosts verify
+the full migration history at startup. Drain older listeners and active edits
+under their original bindings before changing the route. A changed hub, storage
+account, model endpoint, application identity, OAuth client or platform binding
+cannot adopt an existing edit. Keep the original host available for its timers
+and recovery. Historical imports omit the private dispatch table.
+
+**Identity and dispatch.** An execution must select `copilot` and a specific
+model in its captured settings. The Quorum tier wins over the flat selection
+and fallback tier. Automatic selection and other providers are rejected.
+Planning uses the requester’s personal consent. Approval checks and pins the
+reviewer’s own consent. Rejection needs no model access. Token rotation for
+the same account and binding generation is allowed. A disconnect invalidates
+that binding. Each call rechecks the editor, document evidence, phase and
+deadline under the execution lock.
+
+The controller reserves a per-document attempt in PostgreSQL and sends the
+prompt and single-use claim over HTTPS. No user token crosses this interface.
+The private handler verifies the control identity, obtains the user lease
+and consumes the claim before invoking the isolated runner. It persists a
+bounded result before returning HTTP 204. The controller always reads the
+committed receipt, including after a lost response. Unused claims can expire
+and be reclaimed. A started attempt with no result at expiry fails closed
+to avoid duplicate billing. Phase transitions discard receipts and candidate
+content. Prompts and credentials are never stored in the receipt table.
+
+**API host.** The opt-in code path requires `AZURE_QUORUM_ENABLED=true` and
+the normal Azure platform settings. Use the Functions
+[host overrides](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json#override-hostjson-values)
+and [identity-based storage settings](https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-azure-storage-provider)
+for the same dedicated hub and account.
+
+| Setting                                                                                             | Required value                                                               |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `AzureFunctionsJobHost__extensions__durableTask__hubName`                                           | 3–45 alphanumeric characters, starting with a letter                         |
+| `AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName`                   | `QuorumStorage`                                                              |
+| `QuorumStorage__credential`, `QuorumStorage__clientId`                                              | `managedidentity` and the control identity client ID                         |
+| `QuorumStorage__blobServiceUri`, `QuorumStorage__queueServiceUri`, `QuorumStorage__tableServiceUri` | HTTPS endpoints of one Azure public cloud storage account                    |
+| `QUORUM_MODEL_ORIGIN`, `QUORUM_MODEL_AUDIENCE`                                                      | Private HTTPS origin and distinct Entra application ID for the model service |
+| `COPILOT_OAUTH_CLIENT_ID`                                                                           | The consent broker’s application-owned OAuth client ID                       |
+
+**Private host.** The separate `build:quorum` package under
+`lambda/azure-broker/.build-quorum` uses `host.js` as the Functions entry.
+It registers nothing when `AZURE_QUORUM_ENABLED` is absent or `false`.
+The enabled path requires the session pool, separate control, broker and
+model identities, and a dedicated token vault. The host derives its origin
+from the [platform default hostname](https://learn.microsoft.com/en-us/azure/app-service/reference-app-settings)
+and rejects a conflicting configured origin. The library in `index.js`
+continues to export `registerQuorumModelHost` for previously injected
+runners. The browser consent package has no model route.
+
+The private app uses `AZURE_QUORUM_CLIENT_ID` to access PostgreSQL,
+artifacts, the user-token vault, its own signing key and the pool.
+`QUORUM_HUB_NAME` and `QUORUM_STORAGE_ACCOUNT` identify the controller's
+route without granting access to its task hub.
+
+Only `POST /api/quorum/invoke` accepts the control identity’s app-only
+Entra v2 token for the private audience. Require the
+[`idtyp` claim](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)
+with value `app`, the configured tenant and caller, and the `Quorum.Invoke`
+application role. The controller keeps the dispatch key and claim in the
+trusted services. Cancellation propagates when the host exposes a disconnect
+signal. The lease deadline applies on every host.
+
+### Isolated Copilot runner for Quorum
+
+Hosted execution remains disabled. The private bootstrap can select
+`registerQuorumModelHost({ useSessionPool: true })` only with a matching
+[custom container session pool](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container).
+The API and private host both pin the following settings into the dispatch
+route. Existing injected runners omit both settings and preserve their
+original route hash. Drain those edits before switching pools or key versions.
+
+- `QUORUM_SESSION_POOL_ORIGIN` is the exact HTTPS management origin
+  `https://<pool>.<environment>.<region>.azurecontainerapps.io`. Only the
+  private identity needs the
+  [session executor role](https://learn.microsoft.com/en-us/azure/container-apps/sessions-usage)
+  on that dedicated pool.
+- `QUORUM_SESSION_SIGNING_KEY_ID` is a versioned Key Vault P-256 key URL.
+  Give the private identity signing access only to this separate key.
+  The workflow grant signing key stays with the control identity.
+- Only the worker takes `QUORUM_SESSION_PUBLIC_KEY`, the matching public key
+  encoded as base64 SPKI DER. It listens on port 8080 with `GET /health`.
+  It rejects known managed identity endpoints and ambient Azure or GitHub
+  credentials at startup. Keep the worker free of identities, persistent
+  volumes, repository mounts and platform secrets.
+
+For each consumed claim the host creates a random session identifier. It
+first sends an empty `POST /quorum/challenge`. The worker refuses forwarded
+authorization headers. The host signs a proof covering the fresh challenge
+and a digest of the exact request body. Only `POST /quorum/run` carries the
+user lease, model and prompt. The worker consumes its single opportunity
+before reading the body and verifies the proof before parsing. A restarted
+worker has a different challenge. The host never retries a turn. It attempts
+[session termination](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#stop-a-session)
+even after a lost response, with a separate five-second timeout. Failed
+teardown discards the answer. Configure pool expiry as a backstop.
+
+The worker starts the pinned CLI in an empty directory with a fresh home
+and passes the prompt over stdin. The CLI receives the user's GitHub token
+only in its child environment. Expiry bounds local use of the token,
+without revoking it upstream. The worker kills the process group on expiry,
+cancellation, overflow or exit and removes the temporary home. It accepts
+one complete assistant message with a successful result and process exit.
+The prompt limit is 2 MiB, the CLI output limit is 8 MiB and the answer
+limit is 256 KiB. Tool events, active MCP servers and provider errors fail
+the turn. The credit setting is a soft limit.
+
+**Local checks.** `node scripts/package-quorum-worker.mjs` creates a
+Linux x64 build context in `lambda/agentcore/.build/quorum-worker` with
+a non-root Dockerfile and the native CLI pinned by the root lockfile.
+The command builds no image. Run the package test and the explicit
+offline CLI check from the repository root on macOS or glibc Linux.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/quorum-worker-package.test.mjs scripts/test/quorum-copilot-offline.mjs
+```
+
+The second test uses the installed CLI, an empty login home, offline mode
+and a loopback server returning fixed JSON. On the pinned version an empty
+[`--available-tools` list](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+restores the default tools. The worker restricts the list to `ask_user`
+and disables that tool independently. Recheck the actual request after CLI
+upgrades.
+
+**Qualification still required.** The probe detects some forwarding errors
+but cannot establish that pool credentials are inaccessible. Keep hosted
+execution disabled until a separately authorized test verifies header
+stripping, metadata isolation, restricted Copilot egress, log redaction,
+session termination, the Linux image and per-user entitlement.
+
+### Quorum pool and hosted bootstrap
+
+The optional Terraform in `infra/azure/quorum*.tf` describes a private
+qualification environment. The inputs `quorum`, `quorum_host`,
+`quorum_applications`, `quorum_worker_publisher` and `quorum_drain_verifier`
+default to null.
+The base foundation creates no Quorum resources. All configured
+Function Apps stay stopped. The controller
+and model have `AZURE_QUORUM_ENABLED=false`. Egress defaults to disabled.
+Terraform does not publish code or start inference.
+
+**Pool.** The `quorum` input takes an immutable `worker_digest` in
+`sha256:<64 lowercase hex digits>` form and a positive integer
+`max_sessions`. The private registry repository is `quorum-worker`.
+A digest change selects a new pool name and dispatch origin. The pinned
+AzureRM provider uses an incremental ARM deployment for
+[`Microsoft.App/sessionPools`](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps-session-pools/create-or-update?view=rest-resource-manager-containerapps-2026-01-01).
+The endpoint must match the pool name and the internal environment's DNS
+domain. The pool has zero prewarmed instances, a ten-minute idle timeout,
+one CPU and 2 GiB per worker. Its registry identity has only pull access
+and lifecycle `None`. The worker receives only the signing public key as
+application configuration. The model identity holds the pool executor role
+and signing rights on `quorum-sessions`.
+
+**Retain a rollback pool.** Keep the first `quorum.worker_digest` and
+`max_sessions` in place. Add each new worker to `quorum.additional_workers`,
+a map from immutable image digest to positive session limit. Select a
+configured digest with `quorum.active_worker_digest`. Omitting the selector
+uses the first pool. The original Terraform addresses stay unchanged.
+Both hosts receive the selected origin. The model identity has a scoped
+executor grant on each retained pool. Workers share one environment,
+egress policy, signing key and pull identity. Account for extra pool
+capacity, quotas and cost. Cleanup requires separate review.
+
+**Host.** The additional `quorum_host` input requires a pool, `hub_name`,
+`model_audience`, `api_audience`, `api_scope`, `admin_role`,
+`oauth_client_id`, `workflow_version`, `runtime_profile` and
+`max_instances`. The model service uses a private Linux Node 22
+[Flex Consumption Function App](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan),
+a dedicated integration subnet, private endpoints and
+[identity-based host storage](https://learn.microsoft.com/en-us/azure/azure-functions/manage-connections).
+The controller uses separate Blob, Queue and Table storage. The model
+identity has read access to the artifact container and user tokens. Only
+the broker writes user tokens.
+
+| Terraform output             | Intended consumer                                                           |
+| ---------------------------- | --------------------------------------------------------------------------- |
+| `quorum_controller_settings` | API host settings for the same runtime binding, model route and Durable hub |
+| `quorum_consent_settings`    | Consent broker settings for the dedicated token vault and OAuth client      |
+| `quorum_database_principal`  | Name and object ID for explicit Entra database bootstrap                    |
+
+**API and consent.** The optional `quorum_applications` input requires
+`quorum_host`, a bare HTTPS `application_origin`, `oauth_secret_name` and
+a pinned Key Vault `oauth_secret_version`. Supply no secret value. The
+broker uses the frontend's `/auth/copilot/callback` page. Each app has
+a private endpoint, integration subnet, Flex plan, deployment container
+and host account. The API runs as control and the consent app as broker.
+They consume the same settings as the outputs above. The additional
+`quorum_deployment` output identifies the tenant, subscription, deployment
+client, prefix, registry, worker digest, pool origin and three site resource
+IDs. It is null for model-only plans.
+
+### Restricted Quorum egress
+
+The [session setting](https://learn.microsoft.com/en-us/azure/container-apps/session-pool)
+is binary. The default `quorum.copilot_egress = "disabled"` retains
+`EgressDisabled` and the original digest-based pool name. Any other supported
+selection uses the billable Standard Azure Firewall and static
+outbound IP shared with any enabled intent egress. The session template depends on the pool subnet's security
+group and [firewall route](https://learn.microsoft.com/en-us/azure/container-apps/use-azure-firewall).
+The image and destination sets determine the new pool origin. There is no
+arbitrary URL input or unrestricted profile.
+
+| Selection    | Copilot HTTPS destination          |
+| ------------ | ---------------------------------- |
+| `standard`   | `api.githubcopilot.com`            |
+| `business`   | `api.business.githubcopilot.com`   |
+| `enterprise` | `api.enterprise.githubcopilot.com` |
+| `individual` | `api.individual.githubcopilot.com` |
+
+Each selection also permits `api.github.com` for the user and token
+exchange. Compare the pinned CLI and entitlement with the
+[GitHub allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)
+during qualification. An unexpected endpoint should fail closed.
+
+The pool and its managed infrastructure share a subnet. Its HTTPS rules
+also permit the Microsoft registry, AKS and identity endpoints listed in
+`quorum-egress.tf`. The security group denies IMDS and other private
+destinations except same-subnet traffic and the private registry's HTTPS
+addresses. The default route uses the firewall with BGP propagation off.
+Each configured Functions subnet gets the same route with separate rules
+for Entra discovery and the Functions extension CDN. Only the consent
+subnet gets both `github.com` and `api.github.com` for OAuth.
+
+This policy filters hostnames. It cannot restrict paths on `api.github.com`
+or distinguish infrastructure from session traffic on the same subnet.
+Before any use, prove that the target region actually routes custom sessions
+through the appliance. Check denied external destinations, DNS, private
+services, metadata, image pulls and CLI traffic inside a disposable session.
+Leave dispatch disabled if any bypass or unexpected fallback is possible.
+
+### Quorum Functions packages and deployment
+
+`npm run package:azure-functions` builds three
+[Flex Consumption packages](https://learn.microsoft.com/en-us/azure/azure-functions/deployment-zip-push)
+in fresh directories. It installs only the selected runtime graph from
+the root lockfile with lifecycle scripts disabled. Each of `azure-quorum`,
+`azure-broker` and `azure-api` gets a `released-package.zip` under
+`lambda/dist/quorum/`. The sibling `sha256.json` lists the package digests.
+Keep the independently approved copy of the digest list separate from
+the candidate packages. Building or testing never publishes a ZIP.
+
+Use `npm run test:azure-infra` for a temporary local backend and mock plans.
+It parses the planned public key, checks target identities and evaluates
+the application settings with the JavaScript configuration parsers.
+The local package and release checks require Node 22, npm and unzip.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/azure-functions-package.test.mjs scripts/test/azure-functions-deployment.test.mjs
+```
+
+**Separate deployment boundary.** Only a separately authorized private
+runner with SCM DNS and network access can use
+`scripts/deploy-azure-functions.mjs`. The explicit `--publish-stopped` mode
+takes the JSON value of `quorum_deployment` and the approved digest list
+as file arguments, in that order. The runner must set
+`AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+`AZURE_FEDERATED_TOKEN_FILE`. It needs site and deployment status read
+access and permission to publish to the three apps.
+
+The command verifies all three ZIPs before authentication and checks
+the private, stopped sites and identities before publishing. It sends
+the verified bytes to each site's OneDeploy endpoint with remote builds
+off, in model, consent and API order. It checks the
+[exact operation](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/get-production-site-deployment-status?view=rest-appservice-2025-05-01)
+and verifies that the site remains stopped. A partial or ambiguous release
+halts. Reconcile submitted operation IDs before retrying. There is no
+automatic rollback, activation or database migration.
+
+**Outstanding work.** Tenant app roles, database grants, private DNS
+and networking, stopped-site OneDeploy behavior and session isolation
+need separate setup or live qualification.
+Drain active edits under the original route before changing the worker
+digest, egress profile, key version, hub or token vault. Preserve the old
+services and network policy until recovery is complete. Quorum uses migration
+020 and the shared PostgreSQL adapter also requires migration 021.
+
+### Quorum worker publication and release automation
+
+The manual `.github/workflows/quorum-release.yml` workflow builds one
+candidate for the worker and three Functions packages. It defaults to
+`prepare`. No push, pull request, scheduled job or AWS release triggers
+publication. Each publication stage requires its own dispatch. Only the
+separately gated `restore` stage can apply a Terraform plan. The workflow
+never migrates a database, enables dispatch or starts a site.
+
+**Prepare.** On the default branch, the unprivileged job uses a clean Git
+checkout and runs `npm run package:quorum-release -- <new-directory>`.
+The directory must be new. The local equivalent needs Docker Buildx with
+an [OCI exporter](https://docs.docker.com/build/exporters/oci-docker/).
+It builds the generated worker context for Linux AMD64 and checks the
+image revision, entry point and non-root user. The pinned
+[Trivy scanner](https://trivy.dev/docs/latest/target/container_image/)
+scans the exact local manifest. Fixable HIGH and CRITICAL OS findings
+block the build. This gate does not cover application vulnerabilities or
+replace cloud scan qualification.
+
+The artifact contains the OCI layout in `worker/`, the three ZIPs and
+`release.json`. The latter records the source commit, worker manifest
+digest and each ZIP hash. The job summary shows the prepare run ID and
+the SHA-256 of the release file. Review those bytes independently. The
+workflow keeps the artifact for seven days. Retain the original bytes,
+prepare run ID, attempt, revision and approval for the entire rollback
+window. Both `worker` and `applications` require the preparation commit
+to match the dispatch commit on the default branch. Only `recover`,
+`rollback`, `history`, `reconcile`, `readiness` and `restore` accept an earlier
+preparation from that branch. The runner always executes release tooling
+from the dispatch commit.
+
+**Separate identities.** The optional Terraform input
+`quorum_worker_publisher` takes the federated application `client_id`
+and service principal `object_id`. It can be configured before a pool
+exists. Use a dedicated identity separate from the deployer and runtime
+identities. It gets Reader and AcrPush on the private registry. The
+foundation uses [legacy registry RBAC](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-container-registry/troubleshoot-push-error-operation-disallowed-timeout).
+AcrPush grants registry-wide push and pull even though the publisher
+uses only `quorum-worker`. Use a dedicated registry for this trust
+boundary. The pool keeps its pull-only identity. With applications and
+a publisher configured, the deployment principal receives AcrPull to
+verify the image and also needs ARM read access to the registry and pool.
+
+**Protected runner.** Keep `QUORUM_RELEASES_ENABLED` unset until a
+separate authorization. Publication requires that repository variable
+to equal `true` and a dedicated, ephemeral Linux x64 runner labelled
+`quorum-release` with private ACR, Blob and SCM connectivity. Restrict runner
+access to the trusted workflow. Protect all release environments with
+default-branch restrictions and independent reviewers. Bind each Entra
+federated identity to the approved repository and environments. Configure these
+environment variables through GitHub Actions configuration variables.
+
+| Variable                                                      | Value                                                                                  |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                   |
+| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                      |
+| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file |
+| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` |
+
+**Publish in order.** Set `candidate_run_id` to the original prepare run
+ID for both dispatches. The GitHub path requests an Entra OIDC assertion
+in memory only after verifying the approved candidate. The standalone
+`scripts/publish-quorum-release.mjs` entry takes a stage and a candidate
+directory and uses the same variables plus `AZURE_FEDERATED_TOKEN_FILE`.
+
+1. The `worker` stage uses environment `quorum-worker` and Terraform
+   output `quorum_worker_publication`. It checks the private registry
+   and disabled admin and anonymous access. The
+   [Azure registry client](https://learn.microsoft.com/en-us/javascript/api/overview/azure/container-registry-readme)
+   publishes missing content by digest and reads back the manifest bytes.
+   The receipt includes `worker_digest`. Retain that untagged manifest
+   while any pool or recovery route depends on it. Retrying a matching
+   publication only verifies the existing bytes.
+2. A separately approved infrastructure change must pin and select that
+   digest. Use `quorum.worker_digest` for the original pool. For subsequent
+   workers, retain the old pool and select the additional digest. Preserve
+   egress policy, drain older routes and refresh `quorum_deployment`.
+3. The `applications` stage uses environment `quorum-applications` and
+   output `quorum_deployment`. It verifies the registry without writing
+   and checks the live session pool's environment, origin and image before
+   and after the stopped-site deployment. A missing image, wrong pool
+   or failed operation halts the release. For a new candidate, set
+   `QUORUM_RELEASE_FROM` to the current verified release hash.
+
+### Quorum release recovery and rollback
+
+**Establish the baseline.** Refresh `quorum_deployment` after the separately
+approved infrastructure update. It now includes `journal_url`. Only the
+application deployer receives a grant on the private `quorum-releases`
+container. Its versioned `applications.json` blob records the current
+verified release, the previous verified release and any pending attempt.
+Each record binds the release hash to its source, commit, worker digest,
+pool origin and ordered OneDeploy IDs. The runner uses
+[conditional Blob writes](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage)
+before and after each submission. A conflicting write halts that runner.
+The final receipt requires all three successful operations, stopped sites
+and a matching live pool.
+
+Use `initial` only for a reviewed first publication with no prior journal.
+Older ZIP-only deployments have no verified rollback record. Reconcile any
+outstanding operations before establishing the first baseline. Preserve
+the container and its versions during infrastructure changes. If history
+is unexpectedly missing, investigate and restore it under change control.
+The standalone `--publish-stopped` command bypasses this history. Keep it
+off journal-managed sites.
+
+**Retain the journal.** Before upgrading an existing foundation, review
+the custom [Azure role](https://learn.microsoft.com/en-us/azure/role-based-access-control/custom-roles)
+and the replacement of the old Storage Blob Data Contributor assignment.
+The infrastructure principal needs role definition and assignment authority
+at the resource group. The new assignment grants only Blob read and write
+on the journal container. Remove conflicting inherited grants separately.
+Finish that change before running a pool restore, which rejects unrelated
+Terraform changes.
+
+Terraform guards the journal container with `prevent_destroy`. Disabling
+applications or replacing the account requires an explicit preservation
+plan. Keep versioning and [soft delete](https://learn.microsoft.com/en-us/azure/storage/blobs/soft-delete-blob-overview)
+enabled. The shared account uses `backup_retention_days` for deleted blobs
+and containers and disables permanent deletion during Blob soft retention.
+This recovery window is distinct from the lifetime of the active history.
+Keep all journal versions and exclude them from expiry rules. These
+controls do not provide locked immutable storage.
+
+**Verify checkpoint integrity.** Deploy the updated tools together. Every
+application journal operation now needs version listing with metadata.
+The runner checks the exact blob, rejects deleted versions and limits
+listing to 64 pages of at most 256 entries. A missing live blob with
+retained versions blocks even an `initial` release. Each checkpoint stores
+two metadata fields in the same conditional write as its version 1 JSON.
+
+- `quorumsha256` is the SHA-256 of the exact body bytes.
+- `quorumparent` commits to the deployment scope and all earlier version
+  IDs and content hashes in chronological order. The service supplies
+  the new version ID after each write.
+
+The runner verifies the chain from the listing, checks the bytes and
+metadata of downloaded versions, and rechecks the inventory before ZIP
+uploads and receipts. Older versions contribute their IDs only. The first
+new write starts linking without rewriting them. After that point, a
+writer that omits these fields breaks verification. Do not roll back the
+release tooling with the application ZIPs.
+
+**Keep an independent anchor.** Retain the `journal_anchor` object from a
+successful linked release or repair receipt outside the storage account.
+Set the optional protected `QUORUM_JOURNAL_ANCHOR` variable to that exact
+JSON object (`version` and `chain_sha256`) in each application, ZIP
+recovery and pool restoration environment. The standalone publisher
+accepts the same variable. Later releases can extend that prefix. A
+missing version or changed prefix stops the runner before deployment.
+Advance the anchor after independently reviewing the new receipt.
+Unlinked legacy receipts have no anchor.
+
+The chain detects missing or inconsistent links. It does not authenticate
+the writer. Without an independent anchor, an older intact prefix or a
+complete replacement can look valid. With one, changes wholly after the
+anchor still need review. On any integrity failure, retain all evidence
+and investigate before resuming. Never clear the anchor to retry.
+
+**Choose the source and target.** Keep the apps stopped and dispatch
+disabled. Review both hashes in the protected environment for that stage.
+Use `quorum-applications` for `applications` and `quorum-zip-recovery` for
+`rollback`, `history`, `reconcile` and `recover`. Hashes below are SHA-256 values
+of the original `release.json` files. Supply the target's original prepare run as
+`candidate_run_id`.
+
+| Situation                             | Stage          | `QUORUM_RELEASE_FROM` | `QUORUM_APPROVED_SHA256` |
+| ------------------------------------- | -------------- | --------------------- | ------------------------ |
+| First publication of A                | `applications` | `initial`             | A                        |
+| Resume first publication of A         | `recover`      | `initial`             | A                        |
+| Update A to B                         | `applications` | A                     | B                        |
+| Resume interrupted update to B        | `recover`      | A                     | B                        |
+| Restore A after partial or complete B | `rollback`     | B                     | A                        |
+| Identify B's final pending version    | `history`      | B                     | A                        |
+| Repair B's missing worker details     | `reconcile`    | B                     | A                        |
+| Resume interrupted rollback to A      | `recover`      | B                     | A                        |
+
+**ZIP-only verification.** Configure `quorum-zip-recovery` with independent
+review and default-branch restrictions. Authorize its OIDC subject for the
+application deployer and the dedicated verifier. Complete the
+[verifier bootstrap](#quorum-drain-verification-and-rollback-readiness)
+first. Use the application deployer for `AZURE_CLIENT_ID`, the destination's
+`quorum_deployment` output for `QUORUM_RELEASE_BINDING` and that foundation's
+`quorum_drain` output for `QUORUM_DRAIN_BINDING`. The standalone publisher
+requires the same approvals and a federated token file. These stages use
+`QUORUM_RELEASES_ENABLED` and have no Terraform step or pool restore opt-in.
+
+The journal identifies the outgoing worker by `QUORUM_RELEASE_FROM`.
+Keep it and the destination pool available for ARM checks and session
+listings. The initial release has only one pool. Each distinct pool must
+be empty. When the source record and destination binding have
+`pool_settings`, their runtime route fingerprints must agree, including
+on replay of an older receipt. The stopped API and model must already point to
+the destination. The runner holds the PostgreSQL admission lock, checks
+the database, task hub instances, queues, sessions and stopped routes
+before each new ZIP submission and verifies them again before the final
+receipt. Recovery with all uploads complete and read-only receipt replay
+also require fresh evidence. Failure before a submission preserves the
+prior checkpoint and all accepted operation IDs.
+
+**Recover.** Inspect the journal and the runner's operation IDs first.
+An interrupted worker publication can repeat the digest check in the
+`worker` stage for the same approved revision. For applications, repeat
+the original stage if it stopped before the first checkpoint. Once an
+attempt is pending, `recover` checks the exact recorded operations and
+skips successful uploads. Only a confirmed `BuildFailed`, `BuildAborted`
+or `RuntimeFailed` on the last operation permits another submission for
+that site. A lost final receipt can be verified again without writes.
+Use `restore` to resume or recheck a Terraform pool restoration.
+
+A null operation ID means the runner checkpointed a submission but could
+not durably confirm its result. Missing, mismatched, timed-out or unknown
+statuses also halt automation. Keep the sites stopped, preserve journal
+versions and reconcile with the provider's deployment history and
+independent release evidence. Never infer an ID from the latest operation,
+reset the baseline or blindly repeat a POST. Ambiguous submissions need
+separate operator review before any repair.
+
+**Roll back.** After a partial update, the only destination is the last
+complete release. After a complete update, it is the previous verified
+release. Drain work on the original route first. For the ZIP-only
+`rollback` stage, separately restore the target's approved worker digest,
+egress policy and pool origin and refresh the binding. Retain the untagged
+manifest in ACR. The release verifies that manifest and both live pools,
+reconciles any pending operation and republishes all three original ZIPs
+in order. It never changes the pool, starts sites, rewinds data or transfers
+running histories to AWS. Keep the original hub and provider available
+for existing work.
+
+**Journal compatibility.** A ZIP rollback that replaces a partial update
+preserves the displaced worker in `zip_source` on the pending attempt and
+receipt. This contains the source hash, worker digest, pool origin and any
+recorded pool settings. Use the updated release tools together because
+older journal readers reject the extra field. Records predating
+`pool_settings` can still use ZIP recovery if the required workers can be
+identified and verified. If a rollback lost the displaced worker,
+[reconcile the legacy journal](#reconcile-a-legacy-quorum-zip-rollback)
+before retrying. Never substitute an arbitrary pool URL.
+
+If the Actions artifact has expired, the standalone publisher can use an
+independently retained candidate directory. Set `QUORUM_CANDIDATE_REVISION`
+to its full 40-character source commit for `recover`, `rollback`, `history`,
+`reconcile`, `readiness` or `restore`. Rebuilding with different bytes
+invalidates the approval.
+
+### Reconcile a legacy Quorum ZIP rollback
+
+Use `reconcile` only when an older ZIP rollback to A replaced a partial B
+and lost B's worker details. The pending rollback or completed receipt
+must still identify B by its release hash. If B is already retained or
+`zip_source` is present, use normal recovery.
+
+**Select the source.** Keep all sites stopped and dispatch disabled.
+Retain A's candidate, both pools and the [version history](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
+of `quorum-releases/applications.json`. Dispatch `history` with A's original
+prepare run, destination binding and release hash, B's release hash for
+`QUORUM_RELEASE_FROM` and the same drain verifier as for `recover`. This
+stage is read-only. It ignores any existing repair approval.
+
+The application deployer [lists versions](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs)
+in its existing private container, including soft-deleted entries. Only the
+exact journal name counts. It orders the version IDs and [reads each version](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+back to the last complete baseline. The runner pairs each submission
+marker with its accepted ID and checks the order of sites, successful
+prefixes, worker details and retained receipts. A replaced ID must have
+a confirmed failure at that site. The source is the final pending B
+immediately before the first rollback marker. A later unresolved marker
+blocks selection even if an older B looks valid.
+
+The runner verifies OneDeploy statuses, live pools, stopped routes and
+drain evidence, then repeats the inventory and checks the live ETag.
+It stops if the listing exceeds 64 pages of up to 256 entries or the
+rollback needs more than 64 versions including its baseline. Keep every
+version through recovery. The listing cannot prove the absence of
+permanently deleted writes. Investigate any known loss of history before
+using these results.
+
+**Approve the repair.** Review the `history` receipt, including
+`versionsChecked`, the release hashes and the `reconciliation` object.
+After independent approval, set `QUORUM_JOURNAL_RECONCILIATION` in
+`quorum-zip-recovery` to that object alone. Its five string fields use
+UTC version IDs with seven fractional digits and lowercase SHA-256 hashes.
+Four-field approvals are no longer accepted. For an outstanding repair,
+rerun `history` and approve the new result. If a previous repair may
+already have succeeded, verify the live journal and receipt first.
+`history` only selects a rollback that still lacks `zip_source`.
+
+| Field             | Value                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------- |
+| `source_version`  | Last pending B immediately before rollback                                             |
+| `source_sha256`   | Hash of that entire journal version                                                    |
+| `journal_version` | Current Blob version with the missing worker                                           |
+| `journal_sha256`  | Hash of that entire legacy journal version                                             |
+| `history_sha256`  | Hash of the scoped, ordered version IDs and byte hashes from baseline through rollback |
+
+**Repair the journal.** Dispatch `reconcile`. It repeats selection and
+verification and requires an exact match to the approved values. Removing
+even an entire retry pair after review changes the history digest. The
+conditional write adds `zip_source` to the JSON and links the new version
+in metadata, preserving operation IDs, previous receipts and pending status.
+Neither stage submits ZIPs, publishes images or runs Terraform. If the
+write response is lost, retry
+`reconcile` with the same approvals. Only an exact repair immediately
+following the approved journal version can replay without another write.
+
+**Resume.** Clear the reconciliation variable after verification. Use `recover`
+with the same release approvals to resume or verify the rollback. Missing
+history, stale approvals, unresolved operations or conflicting IDs require
+separate investigation. This stage cannot repair an unknown submission
+or a pool restoration.
+
+### Quorum worker pool restoration
+
+The manual `restore` stage switches both stopped hosts to a retained
+worker and rolls back the three ZIPs in one dispatch. It requires two
+different workers with matching egress, runtime settings and signing key.
+Each release must have a journal record with `pool_settings`, including
+its session limit and the fingerprints of the runtime and public key.
+Earlier records may qualify for ZIP-only recovery as described above.
+Missing pools, a changed hub or network policy, and unjournaled releases
+need a separately reviewed infrastructure change. Restore cannot create
+or delete a pool, change roles or disable the foundation lock.
+
+### Quorum drain verification and rollback readiness
+
+Use `readiness` to check whether a retained worker and its three ZIPs can
+be restored with a Terraform switch. Both `readiness` and `restore` run
+the same checks. The [ZIP-only stages](#quorum-release-recovery-and-rollback)
+use the same drain evidence on an already configured destination. None of
+these stages stops sites, finishes edits, cancels sessions or clears queues.
+Let work finish on the original route, then keep all three sites stopped
+and dispatch disabled.
+
+**Verifier bootstrap.** Before a guarded dispatch, arrange a reviewed
+infrastructure update with the dedicated hub already initialized. These
+steps are independent of the release workflow.
+
+Keep the jobs account's queue service dedicated to this Quorum hub.
+`quorum_host.partition_count` accepts 1–16 control partitions. The
+default of four preserves the existing controller settings and journal
+fingerprints. Terraform sets the Functions
+[partition count](https://learn.microsoft.com/en-us/azure/azure-functions/durable-functions/durable-functions-host-json-settings)
+override for other counts. Choose the count when creating the hub.
+Changing it requires a new hub and a separately planned migration.
+
+1. Configure `quorum_drain_verifier` with a dedicated federated application
+   `client_id` and service principal `object_id`. Terraform grants Storage
+   Table Data Reader on the hub's Instances table and Reader on the jobs
+   account's `queueServices/default` resource. This supplies
+   [queue metadata access](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)
+   without message permissions. The verifier also gets Azure ContainerApps
+   Session Executor on each configured pool. That role can operate sessions.
+   Restrict this identity to the protected runner. Verification only
+   [lists sessions](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#list-all-sessions-in-a-pool).
+2. In the dedicated `aidlc` database, have the schema owner install
+   `infra/azure/quorum-drain.sql` after migration 020. Map the verifier's
+   Entra principal to the `database_user` in the `quorum_drain` output.
+   Give it database connect, schema `public` usage and SELECT on
+   `public.aidlc_schema` and `public.quorum_drain_status` only. The view
+   exposes three counts. Keeping it outside the migration history preserves
+   the checksums and version count expected by retained ZIPs.
+3. Protect `quorum-pool-restore` for the Terraform stages and
+   `quorum-zip-recovery` for ZIP-only operations. Require independent
+   review and authorize the OIDC subject of each environment in use for
+   both the application deployer and verifier. Keep
+   `AZURE_CLIENT_ID` set to the deployer. The ephemeral runner needs private
+   access to PostgreSQL, Table and Queue Storage, both pools, the existing
+   [Azure state backend](https://developer.hashicorp.com/terraform/language/backend/azurerm),
+   provider resources and application settings. Keep state, plans, settings
+   and credentials out of logs and artifacts.
+
+For an existing verifier, review the queue service assignment and refresh
+`QUORUM_DRAIN_BINDING` from the updated `quorum_drain` output before
+running any of these stages. Older bindings lack `partition_count` and
+fail verification. For `readiness` and `restore`, the protected Terraform
+inputs must identify the same hub, partition count and verifier client.
+Separate tracking stores are unsupported.
+
+**Approved inputs.** Keep both repository switches unset until authorized.
+`readiness` requires `QUORUM_RELEASES_ENABLED=true`. Only `restore` also
+requires `QUORUM_POOL_RESTORE_ENABLED=true`. The earlier operator
+acknowledgement `QUORUM_DRAINED_SHA256` is ignored.
+
+For an update from A to B, including a partial B with a recorded operation,
+drain B, keep the sites stopped and dispatch disabled, and select A's
+original prepare run. Set the protected environment variables below along
+with the existing Azure identity settings.
+
+| Variable                 | Approved value                                                                                                                   |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `QUORUM_RELEASE_FROM`    | B's release hash                                                                                                                 |
+| `QUORUM_DRAIN_BINDING`   | Approved `quorum_drain` JSON for the same deployment                                                                             |
+| `QUORUM_APPROVED_SHA256` | A's release hash                                                                                                                 |
+| `QUORUM_RELEASE_BINDING` | Original source B's `quorum_deployment` JSON, including `pool_settings`                                                          |
+| `QUORUM_RESTORE_BACKEND` | JSON object containing only `storage_account_name`, `container_name` and `key` for this foundation's default Terraform workspace |
+| `QUORUM_RESTORE_TFVARS`  | Complete, nonsecret foundation variable JSON with both pools configured and their approved session limits                        |
+
+**Preview.** Dispatch `readiness`. The runner verifies the exact approved
+artifact and registry manifest, release history, live pools, stopped host
+identities, routes and prior OneDeploy IDs. An outstanding or ambiguous
+submission blocks readiness. The runner checks the API's actual Durable
+storage configuration and both hosts' database and hub settings against
+the verifier binding. It holds a PostgreSQL advisory lock on one connection
+through verification. Updated API hosts reject competing edit creation with
+`QUORUM_DRAINING` (503). Older packages lack this guard, so site isolation
+remains necessary.
+
+The following evidence must be clear before and after planning.
+
+- PostgreSQL has no nonterminal Quorum edits across the database, including
+  parked or overdue edits. Explicitly historical imports are excluded.
+  Undelivered request or decision signals and any dispatch rows block the
+  release, including leased signals and expired claims.
+- Every row in the [Durable Instances table](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-azure-storage-provider)
+  has status `Completed`, `Failed`, `Canceled` or `Terminated`. The scan
+  requests only `RuntimeStatus` and follows continuation keys for up to
+  100 pages. Keep the hub dedicated to Quorum.
+- The [queue inventory](https://learn.microsoft.com/en-us/rest/api/storagerp/queue/list?view=rest-storagerp-2025-06-01)
+  must contain one `<hub>-workitems` queue and one `<hub>-control-NN`
+  queue per partition. The hub name is lowercase and numbering starts
+  at `00`. Missing, duplicate, extra or foreign queues and incomplete
+  inventories block the run.
+  The verifier reads [queue metadata](https://learn.microsoft.com/en-us/rest/api/storageservices/get-queue-metadata)
+  with `HEAD` before and after the instance and session scans. Each
+  `x-ms-approximate-messages-count` must be zero. A positive count can
+  overstate work. Wait for the original route to drain and retry. Never
+  peek, dequeue or clear messages to make a release pass.
+- Both source and destination session listings confirm zero sessions.
+  Unavailable, unauthorized or incomplete evidence blocks the run. The
+  checks report aggregate counts and occupancy flags without payloads or
+  session identifiers.
+
+The runner stages the repository's Terraform modules and lockfile in a
+temporary directory and changes only the selected digest in the supplied
+variables. The [saved plan](https://developer.hashicorp.com/terraform/cli/commands/apply)
+must preserve the verifier, show the expected deployment binding and
+change only the pool origin on the stopped model and API sites. Drift
+or unrelated writes halt the run. The preview checks the journal ETag
+again and returns `ready`, both hashes, the destination, `switchRequired`
+and drain evidence. It never applies the plan, reserves the journal or
+uploads packages. The drain evidence includes `queuesChecked` and `queued`.
+With the default hub, a successful check reports five queues and zero
+messages. This is a point-in-time observation across independent services.
+Keep the sites stopped and exclude competing infrastructure changes.
+
+**Restore.** A preview grants no authority to apply. Dispatch `restore`
+with the same protected inputs for fresh verification. The runner reserves
+the rollback and rechecks the drain, stopped hosts, routes and journal
+version before applying the inspected plan. It verifies the deployment
+and drain outputs, then checks both pools, drain evidence and live routes
+before each ZIP submission and the final receipt. Accepted operation IDs
+are checkpointed immediately. A failed check after reservation leaves a
+pending restoration. A failed pre-submission check creates no ambiguous
+operation marker.
+
+**Retry the same `restore` dispatch** with the same source binding and
+approvals after interruption. A pending restoration with an empty operation
+list means the switch was reserved before the first ZIP. A retry can
+finish a partial switch or verify an already restored configuration.
+Each host's starting pool must match its own entry in the saved plan
+and stay unchanged through the pre-apply checks.
+An ambiguous ZIP submission still requires operator reconciliation.
+After success, persist A's `quorum.active_worker_digest` in the authoritative
+deployment inputs and refresh the application environment's binding before
+the next release. The workflow updates Terraform state and leaves the
+independent configuration store untouched.
+
+Local checks use fixture OCI files, the registry and Blob SDKs with
+in-memory transports, disposable PostgreSQL, mocked ARM, Table, Queue,
+session and SCM requests, Terraform mock plans and a simulated restore
+executor. Live state access, provider updates, queue permissions, image
+builds, scans, OIDC trust, private registry publication, pool image pulls
+and deployment behavior still need qualification.
+
+```bash
+node scripts/run-tooling-tests.mjs scripts/test/quorum-release-*.test.mjs scripts/test/azure-functions-*.test.mjs scripts/test/quorum-worker-package.test.mjs
+npm run test:azure-infra
+```
+
 ### Offline index backfill
 
 After explicitly migrating the local PostgreSQL schema, an operator can fill
@@ -867,10 +3105,12 @@ reads refuse more than 10,000 records or 32 MiB. Detail, audit and composer
 responses are bounded to 4 MiB; use `artifactContent=separate` to page document
 bodies without substituting empty content.
 
-Intent creation/list/update/detail responses explicitly report
-`executionEnabled: false`. Imported or foreign-host records additionally
-report `readOnly: true`. The existing dashboard disables execution, recovery,
-gate decisions and Quorum controls, including owner-only overrides.
+Intent creation, list, update and detail responses report `executionEnabled`
+for the individual record. The hosted API marks eligible drafts and runs
+with `hostedCopilot.model` and includes `hostedCopilot.runVersion` for
+[run controls](#hosted-cancellation-listener-recovery-and-rewind).
+Imported or foreign-host records report `readOnly: true` and
+`executionEnabled: false`. Quorum edits stay disabled for hosted Copilot runs.
 Ordinary current-platform draft/document collaboration remains separate;
 reading history does not approve, resume or start work. The graph cache is
 cleared on authenticated-session end, and the audit uses the application's
@@ -878,11 +3118,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting and the separate Terraform foundation                                                                                                                                                                                                      |
-| Missing implementation, not merely an unrun cloud check          | Azure Durable execution and isolated hosted-worker integration; runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; gate/Quorum mutations and outbound notifications; managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore        |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind, GitHub branch integration, PR delivery, merge tracking, cleanup and GitHub Issues synchronization, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, GitHub App permissions, issue import and delivery, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
@@ -991,11 +3231,10 @@ reading release bytes. A new workflow version stores only the rule reference,
 not copied rule definitions; existing workflow versions and captured intent pins
 remain unchanged.
 
-The channels response reports `executionEnabled: false`,
-`pinningEnabled: false` and `publicationMode: operator-bundle`. The existing
-dashboard keeps hosted test actions disabled and shows provider-appropriate
-publication guidance instead of AWS Lambda commands. Stored channel changes
-do not activate new-intent auto-pinning or hosted execution.
+The channels response reports `publicationMode: operator-bundle`. Its
+`pinningEnabled` and `executionEnabled` flags follow the hosted startup
+profile. Changing a channel alone never enables execution. The release list
+keeps hosted test actions disabled.
 
 Upstream fetching, bundle construction and hosted seeding are not automated by
 this provider. The storage boundary

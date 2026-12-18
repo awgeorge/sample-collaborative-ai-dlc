@@ -21,7 +21,7 @@ import { NativeExportSetupDialog } from '@/components/intent/NativeExportSetupDi
 import { nativeExportErrorMessage } from '@/components/intent/nativeExportError';
 import { useReturnFocus } from '@/components/intent/useReturnFocus';
 import { useSpacePermissions } from '@/contexts/SpacePermissionsContext';
-import { VIEW_ONLY_REASON } from '@/lib/intentActions';
+import { VIEW_ONLY_REASON, HOSTED_ACTION_UNAVAILABLE } from '@/lib/intentActions';
 import {
   intentsService,
   type Intent,
@@ -42,7 +42,7 @@ const EXPORT_HARNESSES: Array<{ value: NativeExportHarness; label: string }> = [
 export interface UseWorkspaceExportOptions {
   projectId: string;
   intentId: string;
-  intent: Pick<Intent, 'status' | 'agentCli'>;
+  intent: Pick<Intent, 'status' | 'agentCli' | 'hostedCopilot'>;
   projectName?: string | null;
   onError: (message: string) => void;
 }
@@ -65,16 +65,20 @@ export function useWorkspaceExport({
   const [harness, setHarness] = useState<NativeExportHarness | undefined>();
   const [result, setResult] = useState<NativeWorkflowExport | null>(null);
   const returnFocus = useReturnFocus(confirming);
-  const activeHarness = harness ?? intent.agentCli ?? undefined;
+  const hosted = intent.agentCli === 'copilot' || !!intent.hostedCopilot;
+  const activeHarness =
+    harness ?? (intent.agentCli === 'copilot' ? undefined : (intent.agentCli ?? undefined));
 
   const { readOnly } = useSpacePermissions();
   const disabledReason = readOnly
     ? VIEW_ONLY_REASON
-    : NON_EXPORTABLE_STATUSES.has(intent.status)
-      ? EXPORT_UNAVAILABLE_REASON
-      : exporting
-        ? 'Preparing workspace…'
-        : undefined;
+    : hosted
+      ? HOSTED_ACTION_UNAVAILABLE
+      : NON_EXPORTABLE_STATUSES.has(intent.status)
+        ? EXPORT_UNAVAILABLE_REASON
+        : exporting
+          ? 'Preparing workspace…'
+          : undefined;
 
   const run = async () => {
     setConfirming(false);

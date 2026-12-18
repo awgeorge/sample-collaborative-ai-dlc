@@ -117,19 +117,7 @@ const fallbackModelFor = ({ tierModels, cli }) => {
   return value ? String(value).trim() : undefined;
 };
 
-// The effective per-CLI map for the Quorum one-shot surfaces (discussion
-// assist, Quorum edit planning/apply): the dedicated quorum row wins, then the
-// legacy flat selection, then the fallback row. Shaped exactly like cliModels
-// so runOneShotPrompt consumes it unchanged (agent blocks play no part in
-// one-shot calls — there is no persona, so there is no tier).
-export const quorumCliModels = ({ cliModels = null, tierModels = null } = {}) => {
-  const merged = {
-    ...tierModels?.fallback,
-    ...cliModels,
-    ...tierModels?.quorum,
-  };
-  return Object.keys(merged).length > 0 ? merged : null;
-};
+export { quorumCliModels } from '../shared/quorum-models.js';
 
 // The effective per-CLI map for non-conversational machine one-shots (derive
 // enrichment, merge-conflict resolution): legacy flat selection, backfilled by

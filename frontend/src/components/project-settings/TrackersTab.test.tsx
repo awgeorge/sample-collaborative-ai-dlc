@@ -489,3 +489,16 @@ describe('TrackersTab — shared Jira binding', () => {
     );
   });
 });
+
+it('keeps hosted GitHub bindings visible without project-managed mutation controls', () => {
+  render(
+    <TrackersTab
+      project={makeProject({ trackers: [makeTracker({ managed: true })] })}
+      canEdit
+      reload={vi.fn()}
+    />,
+  );
+  expect(screen.getByText('acme/api')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument();
+});

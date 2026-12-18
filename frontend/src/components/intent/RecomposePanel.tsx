@@ -25,7 +25,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { AlertCircle, Loader2, Sparkles } from 'lucide-react';
-import { intentExecutionDisabledReason } from '@/lib/intentActions';
+import { intentManagementDisabledReason } from '@/lib/intentActions';
 
 interface Props {
   open: boolean;
@@ -54,7 +54,7 @@ export function RecomposePanel({
   workflowVersion,
   onRelaunched,
 }: Props) {
-  const executionDisabled = Boolean(intentExecutionDisabledReason(intent));
+  const executionDisabled = Boolean(intentManagementDisabledReason(intent));
   const [compiled, setCompiled] = useState<CompiledWorkflow | null>(null);
   const [phases, setPhases] = useState<PhaseNode[]>([]);
   const [grid, setGrid] = useState<Record<string, 'EXECUTE' | 'SKIP'> | null>(null);

@@ -18,6 +18,8 @@
 // caller-supplied reserved prop is dropped.
 
 import gremlin from 'gremlin';
+import { GraphWriteError } from './graph-write-error.js';
+export { GraphWriteError };
 import { randomUUID } from 'node:crypto';
 import {
   DERIVED_ITEM_LABELS,
@@ -139,13 +141,6 @@ export const DERIVED_EDGES = [
   'EXPOSES',
   'CONSUMES_CONTRACT',
 ];
-
-export class GraphWriteError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'GraphWriteError';
-  }
-}
 
 export const assertEdge = (edge) => {
   if (!BUSINESS_EDGES.includes(edge)) {

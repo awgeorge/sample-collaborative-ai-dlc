@@ -566,3 +566,20 @@ describe('tool log contents', () => {
     expect(record.command).not.toMatch(/user:password|fixture-query-secret|fixture-known-secret/);
   });
 });
+
+it('fails a private turn if the CLI closes its prompt pipe early', async () => {
+  const child = hungChild();
+  child.stdin = new EventEmitter();
+  child.stdin.end = () =>
+    queueMicrotask(() => child.stdin.emit('error', Object.assign(new Error(), { code: 'EPIPE' })));
+  const result = await runChild({
+    command: 'fixture',
+    args: [],
+    prompt: 'question',
+    promptViaStdin: true,
+    privateOutput: true,
+    spawnFn: () => child,
+  });
+  expect(result).toMatchObject({ exitCode: null, stderrTail: '' });
+  expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+});

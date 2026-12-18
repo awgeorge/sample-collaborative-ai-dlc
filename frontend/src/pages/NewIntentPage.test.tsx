@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   listIssuePages: vi.fn(),
   preloadRoute: vi.fn(),
   readOnly: false,
+  uploads: true,
 }));
 vi.mock('@/services/intents', () => ({
   intentsService: { create: mocks.create, get: mocks.get },
@@ -29,6 +30,7 @@ vi.mock('@/hooks/useProjectsCache', () => ({
     loading: false,
     project: {
       id: 'p1',
+      intentAttachmentUploads: mocks.uploads,
       repos: [],
       trackers: [{ id: 'jira', provider: 'jira-cloud', externalProjectKey: 'PROJ' }],
     },
@@ -67,6 +69,7 @@ const issue = {
 };
 beforeEach(() => {
   mocks.readOnly = false;
+  mocks.uploads = true;
   mocks.preloadRoute.mockReset().mockResolvedValue(undefined);
   mocks.create.mockReset().mockResolvedValue({ id: 'i1' });
   mocks.get.mockReset();
@@ -364,4 +367,11 @@ describe('Intent wizard business step', () => {
     await waitFor(() => expect(screen.getByTestId('compose-page')).toHaveTextContent('kiro'));
     expect(mocks.getProjectCapabilities).toHaveBeenCalledTimes(1);
   });
+});
+
+it('omits manual attachment uploads when the host only supports imports', async () => {
+  mocks.uploads = false;
+  renderPage();
+  expect(await screen.findByText('Start from an issue')).toBeInTheDocument();
+  expect(screen.queryByTestId('attachment-picker')).not.toBeInTheDocument();
 });

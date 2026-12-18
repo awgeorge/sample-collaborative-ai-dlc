@@ -1,3 +1,4 @@
+import { downloadAttachment } from './attachment-download';
 import { api, ApiError } from './api';
 import type { AgentCli } from './projects';
 import type { AttachmentUpload } from './attachment-upload';
@@ -265,24 +266,10 @@ export const discussionsService = {
     attachmentId: string,
     preview = false,
   ): Promise<{ url: string; expiresIn: number }> => {
-    const response = await api.get<{
-      url: string;
-      expiresIn: number;
-      transport?: 'application';
-      previewSupported?: boolean;
-    }>(
+    return downloadAttachment(
       `${attachmentBasePath(scope, discussionId)}/attachments/${encodeURIComponent(attachmentId)}/download?${new URLSearchParams({ messageId, preview: String(preview) })}`,
+      preview,
     );
-    if (response.transport === undefined) return response;
-    if (response.transport !== 'application')
-      throw new Error('Unsupported attachment download transport');
-    if (preview && !response.previewSupported)
-      throw new Error('This file is available for download only');
-    const blob = await api.getBlob(response.url);
-    if (preview && !['image/png', 'image/jpeg', 'image/webp'].includes(blob.type))
-      throw new Error('This file type cannot be previewed safely');
-    const safe = preview ? blob : new Blob([blob], { type: 'application/octet-stream' });
-    return { url: URL.createObjectURL(safe), expiresIn: 0 };
   },
   listArtifacts: (scope: DiscussionScope, discussionId: string) =>
     api.get<Array<{ artifactId: string; logicalKey?: string; title: string }>>(

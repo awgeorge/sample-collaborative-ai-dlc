@@ -27,6 +27,18 @@ describe('built-in MCP launch selection', () => {
     });
   });
 
+  it('starts the governed proxy without ambient credentials or a direct fallback', () => {
+    const env = { AIDLC_INTENT_GATEWAY: 'copilot' };
+    expect(() => mcpServerLaunch({ env, trustedEnv, grant: 'test' })).toThrow();
+    const launch = mcpServerLaunch({
+      env: { ...env, AIDLC_MCP_GATEWAY_URL: 'https://gw/mcp' },
+      trustedEnv,
+      grant: 'test',
+    });
+    expect(Object.keys(launch.runtimeEnv)).toEqual(['NODE_EXTRA_CA_CERTS']);
+    expect(launch.trustedEnv.AIDLC_INTENT_GATEWAY).toBe('copilot');
+  });
+
   it('fails closed instead of falling back to the local server without a grant', () => {
     expect(() =>
       mcpServerLaunch({

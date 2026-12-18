@@ -1,5 +1,9 @@
+locals {
+  platform_group_name = "${var.name}-platform"
+}
+
 resource "azurerm_resource_group" "platform" {
-  name     = "${var.name}-platform"
+  name     = local.platform_group_name
   location = var.location
   tags     = var.tags
 }
@@ -16,7 +20,7 @@ resource "azurerm_virtual_network" "platform" {
   name                = "${var.name}-network"
   location            = var.location
   resource_group_name = azurerm_resource_group.platform.name
-  address_space       = [var.address_space]
+  address_space       = concat([var.address_space], [for host in local.intent_host : host.integration_address_space])
   tags                = var.tags
 }
 
@@ -123,7 +127,8 @@ resource "azurerm_storage_account" "artifacts" {
   blob_properties {
     versioning_enabled = true
     delete_retention_policy {
-      days = var.backup_retention_days
+      days                     = var.backup_retention_days
+      permanent_delete_enabled = false
     }
     container_delete_retention_policy {
       days = var.backup_retention_days

@@ -180,6 +180,7 @@ export const runChild = ({
   promptViaStdin = false,
   captureStderrTail = 0,
   onStdout = null,
+  privateOutput = false,
   logContext = {},
   // Persona sessions only: run the CLI as its own process group, reaped when it
   // exits, killed whole on `timeoutMs` or runner shutdown. Every other caller
@@ -196,7 +197,7 @@ export const runChild = ({
   killProcessGroup = (pid, signal) => process.kill(pid, signal),
 }) =>
   new Promise((resolve, reject) => {
-    const capture = captureStderrTail > 0;
+    const capture = !privateOutput && captureStderrTail > 0;
     const sandbox = currentSandbox();
     const sandboxEnabled = sandbox.enabled;
     const grouped = (processGroup || sandboxEnabled) && usesPosixProcessGroups;
@@ -216,16 +217,22 @@ export const runChild = ({
     }
     // A persona session or a credential-session child leads its own group.
     const detached = (grouped || Boolean(session)) && usesPosixProcessGroups;
-    const mergedEnv = childEnvironment(env, process.env, session?.credentialEnvironment);
+    const mergedEnv = childEnvironment(
+      env,
+      privateOutput ? {} : process.env,
+      session?.credentialEnvironment,
+    );
     const invocationId = randomUUID();
-    const toolLogs = toolLogsFor({
-      command,
-      args,
-      env: mergedEnv,
-      invocationId,
-      sandboxEnabled,
-      logContext,
-    });
+    const toolLogs = privateOutput
+      ? null
+      : toolLogsFor({
+          command,
+          args,
+          env: mergedEnv,
+          invocationId,
+          sandboxEnabled,
+          logContext,
+        });
     // The tool log above reads the command itself; what is started may be a
     // shell that changes to the command's directory first.
     const launch =
@@ -245,8 +252,8 @@ export const runChild = ({
         ...(detached ? { detached: true } : {}),
         stdio: [
           promptViaStdin ? 'pipe' : 'ignore',
-          onStdout || toolLogs ? 'pipe' : 'inherit',
-          capture ? 'pipe' : 'inherit',
+          onStdout || toolLogs ? 'pipe' : privateOutput ? 'ignore' : 'inherit',
+          capture ? 'pipe' : privateOutput ? 'ignore' : 'inherit',
         ],
       };
       child = sandboxEnabled
@@ -263,8 +270,9 @@ export const runChild = ({
     const untrackProcessGroup = grouped ? trackProcessGroup(child) : () => {};
     let stderrTail = '';
     if (onStdout || toolLogs) {
+      if (privateOutput) child.stdout?.setEncoding('utf8');
       child.stdout?.on('data', (c) => {
-        if (!toolLogs) process.stdout.write(c);
+        if (!privateOutput && !toolLogs) process.stdout.write(c);
         toolLogs?.write(c.toString());
         onStdout?.(c.toString());
       });
@@ -338,10 +346,13 @@ export const runChild = ({
       timer.unref?.();
     }
     if (promptViaStdin) {
+      // A private CLI can close stdin while the prompt is still draining.
+      // EPIPE is asynchronous and may arrive after the exit event.
+      if (privateOutput) child.stdin?.on('error', cancel);
       try {
         child.stdin?.end(prompt ?? '');
       } catch {
-        /* stdin may already be closed */
+        if (privateOutput) void cancel();
       }
     }
   });

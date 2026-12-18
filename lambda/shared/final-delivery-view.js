@@ -9,6 +9,14 @@ export const deliveryStatus = (repositories) => {
   return 'failed';
 };
 
+function issueStatus(tracker) {
+  if (tracker.state === 'BLOCKED') return 'blocked';
+  if (tracker.lastError) return 'retry';
+  if (tracker.state === 'COMPLETED') return 'closed';
+  if (tracker.state === 'WAITING_FOR_MERGE') return 'waiting';
+  return 'pending';
+}
+
 export const deliveryView = (meta, delivery) => {
   if (!delivery)
     return {
@@ -24,6 +32,8 @@ export const deliveryView = (meta, delivery) => {
       ? 'The last attempt stopped responding. Check for an existing pull request.'
       : null,
     leaseUntil: delivery.leaseUntil,
+    ...(delivery.hostedGitHub && { githubPhase: delivery.phase }),
+    ...(delivery.hostedGitHub && delivery.tracker && { issueSync: issueStatus(delivery.tracker) }),
     repositories: (delivery.repositories ?? []).map(
       ({
         repoId,
@@ -35,6 +45,8 @@ export const deliveryView = (meta, delivery) => {
         retryable,
         pr,
         prMatch,
+        draft,
+        cleanup,
         prState,
         conflictingPrUrls,
       }) => ({
@@ -46,6 +58,8 @@ export const deliveryView = (meta, delivery) => {
         reason,
         retryable,
         ...(prState ? { prState } : {}),
+        ...(delivery.hostedGitHub && draft && { draft: true }),
+        ...(delivery.hostedGitHub && cleanup && { cleanup }),
         ...(conflictingPrUrls ? { conflictingPrUrls } : {}),
         pr: status === 'succeeded' || prMatch ? pr : undefined,
       }),
@@ -100,6 +114,8 @@ export const usesLegacyPrRecords = ({ meta, deliveries }) =>
 export const recordedPullRequests = (records, graphPrs = []) => {
   const { meta, trackerSync } = records;
   const current = currentDelivery(records);
+  // The hosted controller verifies the PR and base branch directly.
+  if (current?.hostedGitHub) return current;
   const legacy = !current && usesLegacyPrRecords(records);
   if (!current && (!legacy || !Array.isArray(meta.repos))) return null;
   const tracked = trackerSync?.pullRequests ?? [];

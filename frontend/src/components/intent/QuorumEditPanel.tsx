@@ -197,7 +197,7 @@ function QuorumEditApproval({ edit }: { edit: QuorumEdit }) {
   };
   const readOnly =
     spaceReadOnly ||
-    Boolean(intentExecutionDisabledReason(detail?.intent)) ||
+    Boolean(intentManagementDisabledReason(detail?.intent)) ||
     !canDecide(edit.artifactId);
   const items = useMemo(() => edit.plan?.items ?? [], [edit.plan]);
   // Everything starts included: updates apply, verify-unaffected clears the
@@ -394,4 +394,4 @@ function PlanItemRow({
     </div>
   );
 }
-import { intentExecutionDisabledReason } from '@/lib/intentActions';
+import { intentManagementDisabledReason } from '@/lib/intentActions';

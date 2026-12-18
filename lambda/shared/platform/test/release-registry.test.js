@@ -10,7 +10,7 @@ import { readReleaseFidelityGaps } from '../../aidlc-release-fidelity.js';
 import { AIDLC_RELEASE_IMPORTER_REVISION } from '../../aidlc-release-version.js';
 import { initialReleaseRecord, releasePinFromRecord } from '../../release-registry-contract.js';
 import { legacyReleaseBundle } from '../../test/fixtures/legacy-release.js';
-import { createDatabase, migrateDatabase } from '../postgres/database.js';
+import { createDatabase, migrateDatabase, transaction } from '../postgres/database.js';
 import { catalogDigest } from '../postgres/catalog-records.js';
 import { createPostgresReleaseRegistry } from '../postgres/release-registry.js';
 import { createWorkflowCatalog } from '../postgres/workflow-catalog.js';
@@ -859,4 +859,48 @@ it('transfers immutable decision history without activating source channels or f
     await targetPool.end();
     await root.query(`DROP DATABASE "${name}"`);
   }
+});
+
+it('pins an eligible explicit or stable release and fences concurrent selection changes', async () => {
+  const { record } = await registerFork();
+  const registry = platform.releases;
+  const select = registry.selectForIntent;
+  await expect(select()).rejects.toMatchObject({ code: 'release_selection_required' });
+  await expect(select(record.releaseId)).rejects.toMatchObject({ code: 'release_not_found' });
+  const approved = await promote(record);
+  const explicit = await select(approved.releaseId);
+  const channel = await registry.setChannel({
+    actor: admin,
+    channel: 'stable',
+    releaseId: approved.releaseId,
+    expectedRevision: null,
+  });
+  const automatic = await select();
+  expect(automatic.methodologyRelease).toEqual(
+    releasePinFromRecord(await registry.getRelease(approved.releaseId)),
+  );
+  expect(automatic.methodologyRelease).toEqual(explicit.methodologyRelease);
+  await registry.clearChannel({
+    actor: admin,
+    channel: 'stable',
+    expectedRevision: channel.revision,
+  });
+  await expect(transaction(pool, automatic.assertCurrent)).rejects.toMatchObject({
+    code: 'release_revision_conflict',
+  });
+  await transaction(pool, explicit.assertCurrent);
+  await registry.updateRelease({
+    actor: admin,
+    releaseId: approved.releaseId,
+    expectedRevision: approved.revision,
+    patch: { visible: false },
+  });
+  await expect(transaction(pool, explicit.assertCurrent)).rejects.toMatchObject({
+    code: 'release_revision_conflict',
+  });
+  await expect(select(approved.releaseId)).rejects.toMatchObject({ code: 'release_not_found' });
+  const closure = await platform.library.resolver.loadReleaseClosure({
+    methodologyRelease: explicit.methodologyRelease,
+  });
+  expect(closure.releaseId).toBe(approved.releaseId);
 });

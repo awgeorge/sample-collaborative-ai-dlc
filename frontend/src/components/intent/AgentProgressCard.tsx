@@ -88,6 +88,7 @@ export function AgentProgressCard() {
   if (isWaiting && activePendingGate) {
     return (
       <WaitingCard
+        key={intent.hostedCopilot?.runVersion}
         intent={intent}
         gates={gates}
         stageRows={stageRows}

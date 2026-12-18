@@ -1,3 +1,4 @@
+import { createTelemetry } from '../shared/platform/azure/telemetry.js';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createDatabase } from '../shared/platform/postgres/database.js';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
@@ -24,6 +25,7 @@ if (
     'Azure Yjs requires explicit identity, network, secret and persistent-cluster configuration',
   );
 const credential = new ManagedIdentityCredential({ clientId: options.managedIdentityClientId });
+const telemetry = createTelemetry('aidlc-yjs');
 const pool = createDatabase({
   ...options.database,
   provider: 'azure',
@@ -48,11 +50,12 @@ try {
     secret,
     id: process.env.YJS_INSTANCE_ID,
     address: process.env.YJS_ADVERTISE_ADDRESS,
-    store: new PostgresStore({ pool, blobs: platform.blobs }),
+    telemetry,
+    store: new PostgresStore({ pool, blobs: platform.blobs, telemetry }),
   });
   await service.listen();
 } catch (error) {
-  await pool.end();
+  await Promise.all([pool.end(), telemetry.shutdown()]);
   throw error;
 }
 console.info('Azure Yjs listening with persistent ownership', { port: config.port });
@@ -62,7 +65,7 @@ for (const signal of ['SIGTERM', 'SIGINT'])
     deadline.unref();
     service
       .close()
-      .then(() => pool.end())
+      .finally(() => Promise.all([pool.end(), telemetry.shutdown()]))
       .then(
         () => process.exit(0),
         (error) => {

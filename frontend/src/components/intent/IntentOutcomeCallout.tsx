@@ -1,3 +1,4 @@
+import { HOSTED_LANE_RESTART } from '@/lib/intentActions';
 import * as React from 'react';
 import { Link } from 'react-router';
 import {
@@ -59,6 +60,7 @@ export interface IntentOutcomeActions {
   restartFromStage?: IntentOutcomeAction & { stageId: string };
   /** Run the plan again from the beginning. */
   startAgain?: IntentOutcomeAction;
+  recover?: IntentOutcomeAction;
   /** Re-send a recorded answer whose callback failed (`intent.resumeRequired`). */
   resume?: IntentOutcomeAction;
   /** Inspect or retry publication after success (secondary). */
@@ -367,7 +369,10 @@ export function IntentOutcomeCallout({
   };
   const restartStageConfirm = (stageId: string): Confirmation => ({
     title: `Restart from ${stageName(stageId)}?`,
-    description: `Agents run this stage and everything after it again, so new costs apply. Completed stages are kept; the previous attempt stays in history.${costSentence}`,
+    description:
+      intent.hostedCopilot?.runVersion && stages.some((s) => s.stageId === stageId && s.unitSlug)
+        ? HOSTED_LANE_RESTART + ' New costs apply.' + costSentence
+        : `Agents run this stage and everything after it again, so new costs apply. Completed stages are kept; the previous attempt stays in history.${costSentence}`,
     confirm: 'Restart from this stage',
   });
   // Restart from the stage when the caller allows it, else the whole workflow.
@@ -449,6 +454,29 @@ export function IntentOutcomeCallout({
           mine.length === 0 && resumeRequired && actions.resume && !actions.resume.disabled
             ? resumeAction
             : questionAction;
+      } else if (intent.hostedCopilot?.gitRecovery) {
+        const { operation, repo, confirmed, total } = intent.hostedCopilot.gitRecovery;
+        kind = 'stalled';
+        const waitingFor =
+          operation === 'verify'
+            ? 'final verification'
+            : operation === 'publish'
+              ? 'publication'
+              : operation === 'prepare'
+                ? 'commit preparation'
+                : 'source checkout';
+        title =
+          'GitHub ' +
+          waitingFor +
+          ' pending' +
+          (repo ? ' for ' + repo : '') +
+          (operation === 'publish' ? ` · ${confirmed} of ${total} repositories confirmed` : '') +
+          ' · Retrying automatically';
+        action = actions.recover ? (
+          <ActionButton action={actions.recover} variant="default" icon={Play}>
+            Recover run
+          </ActionButton>
+        ) : null;
       } else if (resumeRequired) {
         kind = 'resume_required';
         title = 'Your answer was saved but the run did not continue';
@@ -462,7 +490,13 @@ export function IntentOutcomeCallout({
             : intent.orchestratorStartedAt
               ? `Stalled while preparing the workspace — no activity for ${age}`
               : `Stalled before ${beforeItRan} — never picked up, no activity for ${age}`;
-        action = restartAction();
+        action = actions.recover ? (
+          <ActionButton action={actions.recover} variant="default" icon={Play}>
+            Recover run
+          </ActionButton>
+        ) : (
+          restartAction()
+        );
       } else if (intent.status === 'CREATED') {
         kind = 'created';
         const age = ageLabel(intent.createdAt ?? intent.updatedAt, now);

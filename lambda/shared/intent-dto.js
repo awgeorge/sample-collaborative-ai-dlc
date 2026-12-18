@@ -99,7 +99,9 @@ export const mapIntent = (meta) => ({
   agentCli: meta.agentCli ?? null,
   credentialSource: meta.credentialBinding?.source ?? null,
   credentialConnection:
-    meta.status === 'DRAFT' && !meta.credentialBinding
+    // Hosted Copilot connections belong to the starter. Their private
+    // identifiers have no place in the project-wide credential display.
+    meta.agentCli === 'copilot' || (meta.status === 'DRAFT' && !meta.credentialBinding)
       ? null
       : credentialBindingDisplay(meta.credentialBinding, meta.agentCli),
   cliModels: meta.cliModels ?? null,

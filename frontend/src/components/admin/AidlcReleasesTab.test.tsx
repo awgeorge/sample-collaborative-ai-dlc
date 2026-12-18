@@ -722,6 +722,21 @@ describe('AidlcReleasesTab', () => {
     expect(screen.queryByText('How a profile becomes published')).not.toBeInTheDocument();
   });
 
+  it('allows hosted release approval while keeping test runs disabled', async () => {
+    channels.mockResolvedValue({
+      ...emptyChannels,
+      pinningEnabled: true,
+      executionEnabled: true,
+      publicationMode: 'operator-bundle',
+    });
+    list.mockResolvedValue({ releases: [release()], executionEnabled: false });
+    render(<AidlcReleasesTab />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Manage version 1.2.0' }));
+    expect(screen.getByRole('button', { name: 'Approve for use' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Test version' })).toBeDisabled();
+    expect(screen.getByText(/Test runs are unavailable/)).toBeInTheDocument();
+  });
+
   it('keeps foundation publication provider-specific and blocks hosted test actions', async () => {
     channels.mockResolvedValue({
       ...emptyChannels,

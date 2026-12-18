@@ -9,6 +9,8 @@
   "dependencies": {
     "@aidlc/platform-adapters": "file:../shared/platform",
     "@azure/functions": "4.17.1",
-    "@cedar-policy/cedar-wasm": "4.14.0"
+    "@azure/identity": "4.14.1",
+    "@cedar-policy/cedar-wasm": "4.14.0",
+    "durable-functions": "3.7.0"
   }
 }

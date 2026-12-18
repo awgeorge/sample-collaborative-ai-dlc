@@ -1,3 +1,5 @@
+import { gateDocumentKind } from '../gate-draft.js';
+import { supportsGateAttachments } from '../intent-attachment-keys.js';
 import {
   storedIntentDetail,
   mapHumanTask,
@@ -17,14 +19,42 @@ import { buildExecutionPlan } from '../v2-execution-plan.js';
 import { planProjectionOptions } from '../intent-projection.js';
 import { envelopeBytes } from '../artifact-content-page.js';
 import { isExecutionReadOnly, PlatformError } from './contracts.js';
+import { intentRunVersion } from './intent-workflow.js';
 
 const unpriced = makePriceResolver(null);
 const detailLimit = 4 * 1024 * 1024;
-export const storedIntentCapabilities = (meta, binding) => ({
-  executionEnabled: false,
-  readOnly: isExecutionReadOnly(meta, binding),
-  gateAttachmentsSupported: false,
-});
+export function storedIntentCapabilities(meta, platform) {
+  const readOnly = isExecutionReadOnly(meta, platform.binding);
+  const drafts = platform.controllerActivities?.intentWorkflow?.drafts;
+  const hosted = !readOnly && drafts?.supports(meta);
+  return {
+    executionEnabled: Boolean(hosted),
+    readOnly,
+    gateAttachmentsSupported: Boolean(hosted && supportsGateAttachments(meta)),
+    ...(hosted && {
+      hostedCopilot: {
+        model: meta.cliModels?.copilot ?? drafts.model,
+        ...(meta.orchestratorRunId && { runVersion: intentRunVersion(meta) }),
+        ...(meta.status === 'RUNNING' && meta.hostedLanesParked && { lanesParked: true }),
+        ...(meta.hostedGitRecovery && { gitRecovery: meta.hostedGitRecovery }),
+      },
+    }),
+  };
+}
+
+// A present draftFeedback field advertises backup support, including
+// before the first edit. Old hosts and other kinds of gate omit it.
+export function mapStoredGate(task, executionEnabled) {
+  return {
+    ...mapHumanTask(task),
+    resumeAvailable: false,
+    ...(executionEnabled &&
+      task.status === 'pending' &&
+      gateDocumentKind(task) === 'review' && {
+        draftFeedback: task.draftFeedback ?? null,
+      }),
+  };
+}
 
 export function createIntentReadHttp({ platform, clock }) {
   const loadPlan = async (meta) => {
@@ -88,10 +118,10 @@ export function createIntentReadHttp({ platform, clock }) {
       withContent: !separateContent,
     });
     const artifacts = separateContent ? heads.map(({ content: _content, ...head }) => head) : heads;
-    const gates = records.humanTasks.map((task) => ({
-      ...mapHumanTask(task),
-      resumeAvailable: false,
-    }));
+    const capabilities = storedIntentCapabilities(meta, platform);
+    const gates = records.humanTasks.map((task) =>
+      mapStoredGate(task, capabilities.executionEnabled),
+    );
     const delivery = deliveryView(meta, recordedPullRequests(records));
     const pullRequests = deliveryPullRequestRows(delivery);
     const body = storedIntentDetail({
@@ -107,7 +137,7 @@ export function createIntentReadHttp({ platform, clock }) {
       delivery,
       executionEnabled: false,
     });
-    Object.assign(body.intent, storedIntentCapabilities(meta, platform.binding));
+    Object.assign(body.intent, capabilities);
     return limited(body);
   };
 }

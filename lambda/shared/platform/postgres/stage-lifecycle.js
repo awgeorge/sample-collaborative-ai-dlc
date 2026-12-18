@@ -1,3 +1,5 @@
+import { recordUsage } from '../telemetry.js';
+import { createHash } from 'node:crypto';
 import {
   buildMetricRow,
   buildReceiptRow,
@@ -8,6 +10,12 @@ import {
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
 import { PlatformError, requireIdentifier, conditionalFailure } from '../contracts.js';
+
+// Bind evidence to a dispatch without exposing callback credentials on sensor rows.
+export const stageOwnerHash = ({ orchestratorRunId, stageInstanceId, stageCallbackId }) =>
+  createHash('sha256')
+    .update(canonicalJson({ orchestratorRunId, stageInstanceId, stageCallbackId }))
+    .digest('hex');
 
 /** Stage recovery/accounting uses the same execution lock as stage transitions. */
 export function createStageLifecycleRepository({ pool, clock, read, put, lock }) {
@@ -115,7 +123,7 @@ export function createStageLifecycleRepository({ pool, clock, read, put, lock })
         }),
       );
       if (!rows.length && !cliUsageTotals) return [];
-      return transaction(pool, async (db) => {
+      const saved = await transaction(pool, async (db) => {
         try {
           await lock(db, executionId, ownership);
         } catch (error) {
@@ -152,6 +160,9 @@ export function createStageLifecycleRepository({ pool, clock, read, put, lock })
         for (const row of rows) await put(db, row, true);
         return rows;
       });
+      // A duplicate request returns the previously persisted rows.
+      if (saved === rows) recordUsage(samples);
+      return saved;
     },
     async putReceipt(input) {
       if (!RECEIPT_KINDS.includes(input.kind))

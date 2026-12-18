@@ -22,10 +22,10 @@ afterAll(async () => {
 });
 const newUser = () =>
   users.resolve({ issuer: 'https://consent-test.invalid', subject: randomUUID() });
-const fixture = () => {
-  const values = new Map([['oauth-client:version', 'client-test-value']]);
+const secretStore = (entries = []) => {
+  const values = new Map(entries);
   let secretVersion = 0;
-  const secrets = {
+  return {
     discard: vi.fn(async ({ name, version }) => {
       values.delete(`${name}:${version}`);
     }),
@@ -40,7 +40,9 @@ const fixture = () => {
       return value;
     }),
   };
-
+};
+const fixture = (tokenSecrets) => {
+  const secrets = secretStore([['oauth-client:version', 'client-test-value']]);
   const fetcher = vi.fn(async (url) => {
     if (url === 'https://github.com/login/oauth/access_token')
       return new Response(
@@ -57,6 +59,7 @@ const fixture = () => {
     redirectUri: 'https://app.example.invalid/auth/copilot/callback',
     repository,
     secrets,
+    tokenSecrets,
     fetcher,
     authorizeInvocation,
   });
@@ -237,4 +240,43 @@ it('does not store unsupported installation credentials or automatically retry a
   await expect(f.authorization.complete(userId, input)).rejects.toMatchObject({
     code: 'COPILOT_CONSENT_EXPIRED',
   });
+});
+
+it('keeps user tokens separate from OAuth client and PKCE secrets without cross-vault retries', async () => {
+  const tokens = secretStore();
+  const { authorization, secrets, authorizeInvocation } = fixture(tokens);
+  const userId = await newUser();
+  const start = await authorization.begin(userId);
+  const binding = await authorization.complete(userId, {
+    state: new URL(start.authorizationUrl).searchParams.get('state'),
+    code: 'single-use-fixture',
+  });
+  expect(secrets.put).toHaveBeenCalledOnce();
+  expect(secrets.put.mock.calls[0][0]).toMatch(/^copilot-consent-/);
+  expect(tokens.put).toHaveBeenCalledOnce();
+  expect(tokens.put.mock.calls[0][0]).toMatch(/^copilot-user-/);
+  expect(tokens.get).not.toHaveBeenCalled();
+  authorizeInvocation.mockResolvedValue({ binding, userId, expiresAt: Date.now() + 120000 });
+  const lease = await authorization.lease('verified');
+  expect(lease.material.type).toBe('github-user-token');
+  expect(tokens.get).toHaveBeenCalledWith((await repository.get(userId)).secretReference);
+  tokens.get.mockRejectedValueOnce(new Error('Token vault unavailable'));
+  await expect(authorization.lease('verified')).rejects.toThrow('Token vault unavailable');
+  expect(secrets.get).toHaveBeenCalledTimes(2);
+});
+
+it('discards an uncommitted user token only from the token vault', async () => {
+  const tokens = secretStore();
+  const { authorization, secrets } = fixture(tokens);
+  const userId = await newUser();
+  const start = await authorization.begin(userId);
+  await authorization.revoke(userId, 0);
+  await expect(
+    authorization.complete(userId, {
+      state: new URL(start.authorizationUrl).searchParams.get('state'),
+      code: 'single-use-fixture',
+    }),
+  ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+  expect(tokens.discard).toHaveBeenCalledOnce();
+  expect(secrets.discard).not.toHaveBeenCalled();
 });

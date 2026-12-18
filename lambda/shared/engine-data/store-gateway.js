@@ -195,6 +195,10 @@ export const createStoreGateway = ({
       deny('op_not_allowed');
     }
     if (discussion && !DISCUSSION_METHODS.has(method)) deny('op_not_allowed');
+    // On the PostgreSQL worker transport, execution grants carry no run
+    // authority. A client-supplied run ID cannot turn one into a controller.
+    if (atomicStageWrites && grant.mode === 'execution' && !STAGE_READS.has(method))
+      deny('op_not_allowed');
     if (grant.mode === 'stage' && !STAGE_READS.has(method) && !STAGE_WRITES.has(method)) {
       deny('op_not_allowed');
     }
@@ -202,6 +206,23 @@ export const createStoreGateway = ({
     const spec = STORE_OPS[method];
     const { parsed: args, stripped } = parseArgs(spec, event.args);
     if (stripped.length) record.strippedKeys = stripped;
+    // Only a controller transaction may attest to these human decisions.
+    if (
+      atomicStageWrites &&
+      method === 'appendEvent' &&
+      (args[0].type.startsWith('v2.quorum_edit.') ||
+        [
+          'v2.gate.override',
+          'v2.stage.validated',
+          'v2.learning.recorded',
+          'v2.units.autonomy_set',
+          'v2.units.skeleton_approved',
+          'v2.units.skeleton_revision_requested',
+          'v2.units.batch_approved',
+          'v2.units.batch_revision_requested',
+        ].includes(args[0].type))
+    )
+      deny('op_not_allowed');
 
     const executionId = spec.executionId(args);
     if (executionId !== (discussion ? grant.intentId : grant.executionId)) {
@@ -279,7 +300,28 @@ export const createStoreGateway = ({
       if (!task || task.stageInstanceId !== own) deny('scope_mismatch');
     }
     if (atomicStageWrites) {
+      // The controller owns validation and override decisions. Workers still
+      // open their own questions and persist attempt-scoped checkpoint evidence.
+      if (method === 'createHumanTask' && input.kind !== 'question') deny('op_not_allowed');
+      // Omitting the signed unit would turn a lane question into a global wait.
+      if (method === 'createHumanTask' && grant.unitSlug && !input.unitSlug) deny('scope_mismatch');
+      if (
+        method === 'updateExecution' &&
+        input.status &&
+        !['RUNNING', 'WAITING'].includes(input.status)
+      )
+        deny('op_not_allowed');
+      if (
+        method === 'putReceipt' &&
+        (input.kind === 'stage-approval' ||
+          input.kind === 'sensor-override' ||
+          input.choice === 'override-and-approve')
+      )
+        deny('op_not_allowed');
       if (!grant.orchestratorRunId || !grant.stageCallbackId) deny('ownership_required');
+      // A worker can establish or repeat its signed claim. Replacing a
+      // callback is a controller operation, even while the stage is parked.
+      if (method === 'claimStageAttempt') input.ifStageCallbackId = null;
       return {
         orchestratorRunId: grant.orchestratorRunId,
         stageCallbackId: grant.stageCallbackId,

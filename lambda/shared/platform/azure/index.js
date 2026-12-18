@@ -2,6 +2,7 @@ import { ManagedIdentityCredential } from '@azure/identity';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { createEntraIdentity } from './identity.js';
 import { createAzureBlobStore } from './blob.js';
+import { createAzureQuorumDispatcher } from './quorum-dispatch.js';
 import { createAzureRealtimePublisher } from './realtime.js';
 import { createAzureSecretStore } from './secrets.js';
 import { createCollaborationAccess } from '../collaboration.js';
@@ -14,6 +15,7 @@ export async function createAzurePlatform({
   collaboration,
   businessRoleMappings,
   managedIdentityClientId,
+  quorumDispatch,
   credential,
   ...options
 }) {
@@ -30,6 +32,7 @@ export async function createAzurePlatform({
   const platform = await createPostgresPlatform({
     ...options,
     provider: 'azure',
+    ...(quorumDispatch ? { quorum: quorumDispatch.profile } : {}),
     blobs: blobStore,
     businessRoles:
       businessRoleMappings === undefined
@@ -70,6 +73,18 @@ export async function createAzurePlatform({
       : undefined;
     return Object.freeze({
       ...platform,
+      ...(quorumDispatch
+        ? {
+            controllerActivities: Object.freeze({
+              ...platform.controllerActivities,
+              dispatchQuorumModel: createAzureQuorumDispatcher({
+                activities: platform.controllerActivities,
+                configuration: quorumDispatch,
+                credential: serviceIdentity,
+              }),
+            }),
+          }
+        : {}),
       identity: auth,
       blobs: blobStore,
       realtime: publisher,

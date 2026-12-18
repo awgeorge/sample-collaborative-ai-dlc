@@ -731,6 +731,17 @@ const REQ_DOC_NO_BLOCK = [
 ].join('\n');
 
 describe('checkRewriteStructure', () => {
+  it('rejects a malformed new YAML block even when there was no original block to lose', () => {
+    const check = checkRewriteStructure({
+      artifactType: 'requirements',
+      artifactId: 'requirements',
+      before: REQ_DOC_NO_BLOCK,
+      after: REQ_DOC.replace('requirements:', 'requirements: ['),
+    });
+    expect(check.ok).toBe(false);
+    expect(check.problems.join(' ')).toContain('no longer parses');
+  });
+
   it('refuses a rewrite that turns a text artifact into HTML', () => {
     const check = checkRewriteStructure({
       artifactType: 'scope-document',

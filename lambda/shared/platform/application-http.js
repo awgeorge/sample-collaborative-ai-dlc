@@ -1,17 +1,28 @@
+import { MAX_ATTACHMENT_BYTES } from '../intent-attachment-keys.js';
 import { randomUUID } from 'node:crypto';
-import { mapIntent } from '../intent-dto.js';
+import { mapIntent, mapSteering } from '../intent-dto.js';
 import { artifactHistoryDto, artifactVersionDto } from '../artifact-dto.js';
 import { spacePermissions } from '../space-role-policy.js';
 import { projectInput, projectRepositories } from './project-input.js';
-import { isExecutionReadOnly, PlatformError } from './contracts.js';
+import {
+  isExecutionReadOnly,
+  PlatformError,
+  requireFields,
+  requireIdentifier,
+} from './contracts.js';
 import { readHttpJson, readHttpBytes } from './http.js';
 import { createMembershipHttp } from './membership-http.js';
 import { createStageResponsibilityReader } from './stage-responsibility-http.js';
 import { createCatalogHttp } from './catalog-http.js';
 import { createReleaseHttp, releaseHttpError } from './release-http.js';
 import { createAdminUsersHttp } from './admin-users-http.js';
+import { createWorkflowHttp } from './workflow-http.js';
 import { createArtifactHttp } from './artifact-http.js';
-import { createIntentReadHttp, storedIntentCapabilities } from './intent-read-http.js';
+import {
+  createIntentReadHttp,
+  mapStoredGate,
+  storedIntentCapabilities,
+} from './intent-read-http.js';
 
 const segment = (value) => {
   try {
@@ -31,6 +42,8 @@ const unavailable = () => {
 /** Existing dashboard REST shapes, only for implemented domains. */
 export function createApplicationHttp({
   platform,
+  workflow,
+  log = console,
   clock = () => new Date().toISOString(),
   ids = randomUUID,
 }) {
@@ -42,14 +55,33 @@ export function createApplicationHttp({
       throw new PlatformError('SPACE_FORBIDDEN', `Space ${action} permission required`, 403);
     return member;
   };
+  const issues = platform.controllerActivities?.intentWorkflow?.issues;
   const projectDto = (project, member) => ({
     ...project,
+    intentAttachmentUploads: Boolean(launch?.files),
+    ...(issues && { trackers: issues.trackers(project) }),
     userRole: member.membershipRole,
     permissions: spacePermissions(member.membershipRole),
   });
+  const intents = platform.controllerActivities?.intentWorkflow;
+  const launch = intents?.start ? intents : undefined;
+  async function saveDraft(args) {
+    try {
+      return await launch.drafts.save(args);
+    } catch (error) {
+      const failure = releaseHttpError(error);
+      if (!failure) throw error;
+      throw new PlatformError(
+        failure.body.code,
+        'The requested methodology release is unavailable',
+        failure.status,
+      );
+    }
+  }
   const intentDto = (meta) => ({
     ...mapIntent(meta),
-    ...storedIntentCapabilities(meta, platform.binding),
+    ...(meta.aidlcSettingsDropped && { aidlcSettingsDropped: meta.aidlcSettingsDropped }),
+    ...storedIntentCapabilities(meta, platform),
   });
   const ensureProjection = (meta) =>
     platform.knowledge.ensureIntent({
@@ -77,6 +109,9 @@ export function createApplicationHttp({
   const catalog = createCatalogHttp({ platform, access });
   const releases = createReleaseHttp({ platform });
   const adminUsers = createAdminUsersHttp({ platform });
+  const workflowActions = createWorkflowHttp({ platform, workflow, log });
+  const hostedAnswers =
+    launch && createWorkflowHttp({ platform, intentRoute: launch.drafts.route, log });
   const artifactActions = createArtifactHttp({ platform });
   const intentRead = createIntentReadHttp({ platform, clock });
   return async (request, user, route) => {
@@ -186,11 +221,30 @@ export function createApplicationHttp({
         }),
       );
     }
+    const tracker = /^trackers\/([^/]+)\/issues(?:\/([1-9]\d*)(\/comments)?)?$/.exec(tail);
+    if (tracker && method === 'GET' && issues) {
+      await access(projectId, user, 'write');
+      const project = await platform.knowledge.getProject(projectId);
+      if (!project) throw new PlatformError('PROJECT_NOT_FOUND', 'Space not found', 404);
+      const page = await issues.browse(
+        project,
+        segment(tracker[1]),
+        tracker[2],
+        tracker[3],
+        params,
+      );
+      await access(projectId, user, 'write');
+      return result(page);
+    }
     if (tail === 'intents') {
       await access(projectId, user, method === 'GET' ? 'read' : 'write');
       if (method === 'POST') {
         const input = await readHttpJson(request, 1024 * 1024);
-        if (input.draftOnly !== true) return unavailable();
+        if (input.draftOnly !== true) {
+          if (!launch) return unavailable();
+          const draft = await saveDraft({ projectId, userId: user.userId, input });
+          return result(intentDto(draft), 201);
+        }
         const meta = await platform.execution.createBusinessDraft({
           projectId,
           userId: user.userId,
@@ -235,6 +289,77 @@ export function createApplicationHttp({
     if (!intentMatch) return null;
     const intentId = segment(intentMatch[1]);
     const part = intentMatch[2] ?? '';
+    if (launch?.files && part.startsWith('attachments')) {
+      const files = launch.files;
+      const scope = { projectId, intentId, userId: user.userId };
+      if (params.has('humanTaskId'))
+        scope.humanTaskId = requireIdentifier(params.get('humanTaskId'), 'humanTaskId');
+      if (part === 'attachments/upload' && method === 'POST') {
+        const { humanTaskId, ...input } = await readHttpJson(request);
+        if (scope.humanTaskId)
+          throw new PlatformError('INVALID_GATE', 'Supply the gate in the upload request body');
+        if (humanTaskId !== undefined)
+          scope.humanTaskId = requireIdentifier(humanTaskId, 'humanTaskId');
+        const uploads = await files.reserve(scope, input);
+        const base = `/projects/${encodeURIComponent(projectId)}/intents/${encodeURIComponent(intentId)}/attachments`;
+        return result({
+          uploads: uploads.map((file) => ({
+            ...file,
+            transport: 'application',
+            contentType: file.mimeType,
+            fields: {},
+            url:
+              base +
+              '/' +
+              file.attachmentId +
+              '/content' +
+              (humanTaskId ? '?humanTaskId=' + encodeURIComponent(humanTaskId) : ''),
+          })),
+        });
+      }
+      if (!scope.humanTaskId && part === 'attachments/import' && method === 'GET')
+        return result(await files.importFiles(scope));
+      if (!scope.humanTaskId && part === 'attachments/import' && method === 'POST') {
+        const input = await readHttpJson(request);
+        requireFields(input, ['attachmentId']);
+        if (typeof input.attachmentId !== 'string' || !/^[a-f0-9]{64}$/.test(input.attachmentId))
+          throw new PlatformError('INVALID_ATTACHMENT_ID', 'Select a source attachment');
+        return result(await files.importFiles(scope, input.attachmentId));
+      }
+      if (part === 'attachments' && method === 'GET') {
+        if (!params.has('download')) return result(await files.list(scope));
+        const file = await files.info(
+          scope,
+          requireIdentifier(params.get('download'), 'attachmentId'),
+        );
+        return result({
+          transport: 'application',
+          expiresIn: 0,
+          previewSupported: ['image/png', 'image/jpeg', 'image/webp'].includes(file.mimeType),
+          url: `/projects/${encodeURIComponent(projectId)}/intents/${encodeURIComponent(intentId)}/attachments/${encodeURIComponent(file.attachmentId)}/content`,
+        });
+      }
+      const file = /^attachments\/([a-f0-9-]{36})(\/content)?$/.exec(part);
+      if (file?.[2] && method === 'PUT') {
+        await access(projectId, user, 'write');
+        const mimeType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+        await files.upload(
+          scope,
+          file[1],
+          mimeType,
+          await readHttpBytes(request, MAX_ATTACHMENT_BYTES),
+        );
+        return result(null, 204);
+      }
+      if (file?.[2] && method === 'GET')
+        return { status: 200, binary: await files.download(scope, file[1]) };
+      if (file && !file[2] && method === 'DELETE') {
+        const revision = params.get('attachmentRevision');
+        if (!/^(0|[1-9]\d*)$/.test(revision))
+          throw new PlatformError('INVALID_REVISION', 'Read the current attachment revision');
+        return result(await files.remove(scope, file[1], Number(revision)));
+      }
+    }
     const editState = params.get('editState');
     if (!part && method === 'GET' && editState) {
       await access(projectId, user);
@@ -249,6 +374,72 @@ export function createApplicationHttp({
       );
       if (!state) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
       return result(state);
+    }
+    if (method === 'POST' && ['cancel', 'recover', 'rewind'].includes(part)) {
+      if (!launch?.lifecycle) return unavailable();
+      await access(projectId, user, 'write');
+      const input = await readHttpJson(request);
+      const updated = await launch.lifecycle[part]({
+        projectId,
+        intentId,
+        userId: user.userId,
+        input,
+      });
+      if (part === 'rewind')
+        return result(
+          {
+            intent: intentDto(updated.intent),
+            steering: updated.steering ? mapSteering(updated.steering) : null,
+          },
+          202,
+        );
+      return result(intentDto(updated), part === 'recover' ? 202 : 200);
+    }
+    if (method === 'POST' && part === 'start') {
+      if (!launch) return unavailable();
+      await access(projectId, user, 'write');
+      const input = await readHttpJson(request);
+      const started = await launch.start({ projectId, intentId, userId: user.userId, input });
+      return result(intentDto(started));
+    }
+    const gateDraft = method === 'PUT' && /^gates\/([^/]+)\/draft$/.exec(part);
+    if (gateDraft) {
+      if (!launch) return unavailable();
+      await access(projectId, user, 'write');
+      const gate = await platform.execution.saveHumanTaskDraft({
+        projectId,
+        intentId,
+        humanTaskId: segment(gateDraft[1]),
+        userId: user.userId,
+        input: await readHttpJson(request, 400 * 1024),
+      });
+      return result(mapStoredGate(gate, true));
+    }
+    const workflowAction =
+      method === 'POST' &&
+      /^(?:artifacts\/(?<artifactId>[^/]+)\/quorum-edit|quorum-edits\/(?<editId>[^/]+)\/decision|gates\/(?<humanTaskId>[^/]+)\/answer)$/.exec(
+        part,
+      );
+    if (workflowAction) {
+      const hosted = hostedAnswers && workflowAction.groups.humanTaskId;
+      if (
+        !hosted &&
+        (!workflowActions ||
+          (workflow.quorumOnly && workflowAction.groups.humanTaskId) ||
+          (workflow.intentRoute && !workflowAction.groups.humanTaskId))
+      )
+        return unavailable();
+      await readIntent(projectId, intentId, user);
+      return (hosted ? hostedAnswers : workflowActions)(
+        request,
+        user,
+        { projectId, intentId },
+        Object.fromEntries(
+          Object.entries(workflowAction.groups)
+            .filter(([, value]) => value)
+            .map(([key, value]) => [key, segment(value)]),
+        ),
+      );
     }
     const artifactRoute = /^artifacts\/([^/]+)\/versions(?:\/([^/]+))?$/.exec(part);
     const artifactAction = /^artifacts\/([^/]+)\/(content|verify|impact)$/.exec(part);
@@ -307,12 +498,11 @@ export function createApplicationHttp({
     if (part === 'edit-state' && method === 'GET')
       return result({ draftRevision: meta.draftRevision ?? 0, status: meta.status });
     if (!part && method === 'PATCH') {
-      const updated = await platform.execution.updateBusinessDraft({
-        projectId,
-        intentId,
-        userId: user.userId,
-        input: await readHttpJson(request, 1024 * 1024),
-      });
+      const input = await readHttpJson(request, 1024 * 1024);
+      const args = { projectId, intentId, userId: user.userId, input };
+      if (launch && (input.configuration !== undefined || !meta.configurationPending))
+        return result(intentDto(await saveDraft(args)));
+      const updated = await platform.execution.updateBusinessDraft(args);
       await ensureProjection(updated);
       return result(intentDto(updated));
     }

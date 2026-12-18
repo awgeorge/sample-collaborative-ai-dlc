@@ -120,7 +120,7 @@ export interface ReleaseChannelPointer {
 }
 
 // GET /aidlc-release-channels returns the pointer map directly (null = pointer
-// unset). `pinningEnabled` mirrors the platform's AIDLC_RELEASE_PINNING flag;
+// unset). `pinningEnabled` reports support for capturing a release on a new intent;
 // a backend predating it omits the key — treat absence as unknown, not as off.
 export interface ReleaseChannels {
   stable: ReleaseChannelPointer | null;
@@ -387,7 +387,11 @@ export const aidlcReleasesService = {
   // Non-admins only receive visible + selectable/certified records.
   // `currentImporterRevision` is returned to platform admins only.
   list: () =>
-    api.get<{ releases: AidlcRelease[]; currentImporterRevision?: number }>('/aidlc-releases'),
+    api.get<{
+      releases: AidlcRelease[];
+      currentImporterRevision?: number;
+      executionEnabled?: boolean;
+    }>('/aidlc-releases'),
   // Register a PUBLISHED profile (platform-admin). Idempotent per closure.
   register: (profileId: string) =>
     api.post<RegisterReleaseResult>('/aidlc-releases', { profileId }),

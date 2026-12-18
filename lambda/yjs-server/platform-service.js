@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { createCollaborationAccess } from '../shared/platform/collaboration.js';
 import { createCollaborationServer, validateOwnerAddress } from './service.js';
 import { ClusterCoordinator } from './cluster.js';
@@ -11,6 +12,7 @@ export function createPlatformCollaborationServer({
   id,
   address,
   logger = console,
+  telemetry = unobserved,
   allowLoopback = false,
 }) {
   if (!platform.identity || !store || !config.clusterEnabled)
@@ -25,6 +27,8 @@ export function createPlatformCollaborationServer({
     allowLoopback,
     secret,
     enforceScope: true,
+    onMetrics: telemetry.collaboration,
+    observeAuthentication: (authenticate) => telemetry.run('yjs.authenticate', authenticate),
     verifyJwt: async (token) => {
       const user = await platform.identity.validateAccessToken(token);
       return { sub: user.userId, exp: user.expiresAt };

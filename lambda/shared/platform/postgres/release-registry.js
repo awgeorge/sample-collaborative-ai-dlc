@@ -25,6 +25,7 @@ import {
   channelsBrokenBy,
   releaseToApi,
   releaseToSelectionApi,
+  releasePinFromRecord,
   channelToApi,
   channelToSelectionApi,
   paddedUpstreamVersion,
@@ -180,6 +181,32 @@ export function createPostgresReleaseRegistry(
 
   return Object.freeze({
     getRelease,
+    // The selected closure and its evidence can involve Blob reads. Do
+    // those before entering the draft transaction, then fence both pointers
+    // against promotions, channel moves and importer upgrades at commit.
+    async selectForIntent(requested) {
+      const stable = requested == null ? (await channels(pool)).stable : null;
+      const releaseId = requested ?? stable?.releaseId;
+      if (!releaseId)
+        throw new ReleaseRegistryError(
+          'release_selection_required',
+          'Choose a release or configure the stable channel',
+        );
+      const record = await getRelease(releaseId);
+      if (!isSelectableRecord(record) || (stable && !isStableEligible(record)))
+        throw notFound(releaseId);
+      await verifiedEvidence(record);
+      return {
+        methodologyRelease: releasePinFromRecord(record),
+        async assertCurrent(db) {
+          await db.query(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('aidlc.release-registry',0))",
+          );
+          if (stable && (await channels(db)).stable?.revision !== stable.revision) throw conflict();
+          await currentRelease(db, releaseId, record.revision);
+        },
+      };
+    },
     async listReleases({ visibleOnly = false } = {}) {
       const records = catalogRows(
         await pool.query(

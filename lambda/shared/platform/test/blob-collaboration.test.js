@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { BlobServiceClient } from '@azure/storage-blob';
@@ -77,11 +78,15 @@ it('reconciles a lost upload acknowledgment without retrying the mutation', asyn
   expect((await blobs.get(scope, reference.ref)).toString()).toBe('written exactly once');
 });
 
-it('restores a collaboration checkpoint through a new store and fences expired owners and deleted scopes', async () => {
+it('restores a collaboration checkpoint through a new store and fences expired owners and deleted scopes', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const telemetry = c.host('aidlc-yjs');
   const now = Date.now();
   const documentId = `intent-review-${randomUUID()}-stage-1`;
-  const first = new PostgresStore({ pool, blobs });
-  const second = new PostgresStore({ pool, blobs });
+  const first = new PostgresStore({ pool, blobs, telemetry });
+  const second = new PostgresStore({ pool, blobs, telemetry });
   const lease = await first.claim(
     {
       documentId,
@@ -117,6 +122,11 @@ it('restores a collaboration checkpoint through a new store and fences expired o
   await expect(
     second.claim({ ...lease, leaseUntil: now + 180_000 }, now + 120_000),
   ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+  await c.shutdown();
+  expect(c.spans().map((s) => s.name)).toEqual(['yjs.save', 'yjs.load', 'yjs.save', 'yjs.save']);
+  expect(c.spans().filter((s) => s.status.code === 2)).toHaveLength(2);
+  for (const value of [documentId, lease.leaseToken, snapshot.toString()])
+    expect(JSON.stringify(c.batches)).not.toContain(value);
 });
 
 it('commits at most one concurrent checkpoint per sequence without losing the winner', async () => {

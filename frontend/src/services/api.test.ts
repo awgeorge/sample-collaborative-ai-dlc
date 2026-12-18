@@ -76,6 +76,29 @@ const session = {
   refreshToken: 'refresh',
 };
 
+it.each([
+  ['af'.repeat(16), 'af'.repeat(16)],
+  ['0'.repeat(32), undefined],
+  ['untrusted header', undefined],
+  [null, undefined],
+])('uses only a valid server trace ID on an API error (%s)', async (header, expected) => {
+  mocks.resolveSession.mockReset().mockResolvedValue({ session, expired: false });
+  const body = { message: 'Operation failed', traceId: 'untrusted body' };
+  const headers = new Headers();
+  if (header) headers.set('X-AIDLC-Trace-Id', header);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 503, headers })),
+  );
+  await expect(api.get('/projects')).rejects.toMatchObject({
+    name: 'ApiError',
+    status: 503,
+    message: body.message,
+    body,
+    traceId: expected,
+  });
+});
+
 it.each(['get', 'post', 'put', 'patch', 'delete'] as const)(
   '%s discards a response completed after logout',
   async (method) => {

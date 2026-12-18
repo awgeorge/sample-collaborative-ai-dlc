@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { normalizeCredentialLease } from '../../shared/agent-credential-lease.js';
+import { normalizeCopilotLease } from '../../shared/platform/copilot-lease.js';
 import { createCredentialSession } from '../credential-session.js';
 
 /**
@@ -14,23 +14,9 @@ export async function createCopilotCredentialSession({
   now = Date.now,
   logger = console,
 }) {
-  const normalized = normalizeCredentialLease(lease);
-  if (
-    !path.isAbsolute(root ?? '') ||
-    typeof pathValue !== 'string' ||
-    !pathValue ||
-    normalized.material?.type !== 'github-user-token' ||
-    !/^(gho_|ghu_)[A-Za-z0-9_]+$/.test(normalized.material.value ?? '') ||
-    !normalized.expiresAt ||
-    normalized.expiresAt <= now() ||
-    !normalized.authorizationExpiresAt ||
-    normalized.authorizationExpiresAt <= now() ||
-    normalized.expiresAt > normalized.authorizationExpiresAt
-  )
-    throw Object.assign(
-      new Error('An unexpired invocation-scoped Copilot user lease is required'),
-      { code: 'COPILOT_CREDENTIAL_UNAVAILABLE' },
-    );
+  const normalized = normalizeCopilotLease(lease, now);
+  if (!path.isAbsolute(root ?? '') || typeof pathValue !== 'string' || !pathValue)
+    throw new TypeError('An isolated Copilot root and PATH are required');
   const home = await mkdtemp(path.join(root, 'copilot-auth-'));
   const session = createCredentialSession({
     now,

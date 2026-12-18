@@ -301,8 +301,9 @@ const ARTIFACT_CONTENT_RETRY_MS = 500;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Polling cadence (ARCH §D): live runs and deliveries every 8 s, a run parked
-// on a human every 30 s (websocket events still reload at once), none when
-// terminal. Paused while the tab is hidden.
+// on a human or GitHub review every 30 s. Stop after delivery settles.
+const trackingDelivery = (data?: IntentDetail) =>
+  Boolean(data?.delivery?.githubPhase && data.delivery.githubPhase !== 'complete');
 const LIVE_POLL_MS = 8_000;
 const WAITING_POLL_MS = 30_000;
 const OUTPUT_CATCH_UP_MS = 8_000;
@@ -557,13 +558,14 @@ export function IntentProvider({
     enabled: Boolean(projectId && intentId),
     refetchOnWindowFocus: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
+      trackingDelivery(data) ||
       ['RUNNING', 'CREATED', 'WAITING'].includes(data?.intent.status ?? ''),
     refetchInterval: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
       data?.intent.status === 'RUNNING' ||
       data?.intent.status === 'CREATED'
         ? LIVE_POLL_MS
-        : data?.intent.status === 'WAITING'
+        : data?.intent.status === 'WAITING' || trackingDelivery(data)
           ? WAITING_POLL_MS
           : false,
   });
@@ -1150,11 +1152,14 @@ export function IntentProvider({
     [projectId, intentId, load],
   );
 
+  const runVersion = detail?.intent.hostedCopilot?.runVersion;
   const cancelIntent = useCallback(async () => {
-    const updated = await intentsService.cancel(projectId, intentId);
+    const updated = runVersion
+      ? await intentsService.cancel(projectId, intentId, runVersion)
+      : await intentsService.cancel(projectId, intentId);
     await load();
     return updated;
-  }, [projectId, intentId, load]);
+  }, [projectId, intentId, load, runVersion]);
 
   // No reload after delete — the intent is gone (a refetch would 404); the
   // caller navigates back to the project page.
@@ -1177,11 +1182,12 @@ export function IntentProvider({
       if (!projectId || !intentId) return;
       await intentsService.rewind(projectId, intentId, {
         fromStageId,
+        ...(runVersion ? { ifRunVersion: runVersion } : {}),
         ...(guidance ? { guidance } : {}),
       });
       await load();
     },
-    [projectId, intentId, load],
+    [projectId, intentId, load, runVersion],
   );
 
   const resumeIntent = useCallback(async () => {

@@ -11,10 +11,11 @@ const id = (value, name) => {
   if (value.length > 128) throw new PlatformError('INVALID_GRANT_ID', `${name} is too long`);
   return value;
 };
+const readRetirement = async (db, key) =>
+  (await db.query('SELECT data FROM gateway_retirements WHERE key=$1', [key])).rows[0]?.data ??
+  null;
+
 export function createPostgresGrantRetirement(pool, { now = Date.now } = {}) {
-  const read = async (key, db = pool) =>
-    (await db.query('SELECT data FROM gateway_retirements WHERE key=$1', [key])).rows[0]?.data ??
-    null;
   return {
     async retireGrant({
       grantId,
@@ -74,7 +75,9 @@ export function createPostgresGrantRetirement(pool, { now = Date.now } = {}) {
       });
     },
     async getExecutionRetirement(executionId) {
-      return (await read(`EXEC#${id(executionId, 'executionId')}`))?.retiredAt ?? null;
+      return (
+        (await readRetirement(pool, `EXEC#${id(executionId, 'executionId')}`))?.retiredAt ?? null
+      );
     },
     async isRetired({ grantId, executionId = null, issuedAt }) {
       id(grantId, 'grantId');
@@ -82,25 +85,30 @@ export function createPostgresGrantRetirement(pool, { now = Date.now } = {}) {
         throw new PlatformError('INVALID_ISSUE_TIME', 'Grant issue time must be epoch seconds');
       return transaction(pool, async (db) => {
         await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-        if (executionId) {
-          id(executionId, 'executionId');
-          const meta = (
-            await db.query('SELECT data FROM executions WHERE execution_id=$1', [executionId])
-          ).rows[0]?.data;
-          const pending = meta?.pendingGrantRetirements ?? [];
-          if (!Array.isArray(pending))
-            throw new PlatformError(
-              'INVALID_RETIREMENT_STATE',
-              'Pending grant retirement state is invalid',
-              503,
-            );
-          if (pending.includes(grantId)) return true;
-        }
-        if (await read(`GRANT#${grantId}`, db)) return true;
-        const retirement = executionId ? await read(`EXEC#${executionId}`, db) : null;
-        if (!retirement) return false;
-        return !Number.isFinite(retirement.retiredAt) || issuedAt <= retirement.retiredAt;
+        return grantRetired(db, { grantId, executionId, issuedAt });
       });
     },
   };
+}
+
+// Also usable while an invocation holds the execution lock.
+export async function grantRetired(db, { grantId, executionId, issuedAt }) {
+  if (executionId) {
+    id(executionId, 'executionId');
+    const meta = (
+      await db.query('SELECT data FROM executions WHERE execution_id=$1', [executionId])
+    ).rows[0]?.data;
+    const pending = meta?.pendingGrantRetirements ?? [];
+    if (!Array.isArray(pending))
+      throw new PlatformError(
+        'INVALID_RETIREMENT_STATE',
+        'Pending grant retirement state is invalid',
+        503,
+      );
+    if (pending.includes(grantId)) return true;
+  }
+  if (await readRetirement(db, `GRANT#${grantId}`)) return true;
+  const retirement = executionId ? await readRetirement(db, `EXEC#${executionId}`) : null;
+  if (!retirement) return false;
+  return !Number.isFinite(retirement.retiredAt) || issuedAt <= retirement.retiredAt;
 }

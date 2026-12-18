@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { BlobServiceClient } from '@azure/storage-blob';
@@ -75,8 +76,9 @@ const user = async (name) => {
     .sign(privateKey);
   return { ...(await platform.identity.validateAccessToken(jwt)), jwt };
 };
-const start = async () => {
+const start = async (telemetry) => {
   const server = createPlatformCollaborationServer({
+    telemetry,
     platform,
     store: new PostgresStore({ pool, blobs: platform.blobs }),
     secret,
@@ -193,7 +195,9 @@ it('syncs two authenticated members, denies viewers and revoked members, and res
   expect(record.rows[0].data.snapshotSequence).toBeGreaterThan(0);
 });
 
-it('never authorizes unknown rooms, another principal, stale tokens or started-draft writes', async () => {
+it('never authorizes unknown rooms, another principal, stale tokens or started-draft writes', async ({
+  onTestFinished,
+}) => {
   const owner = await user('Scoped owner');
   const projectId = randomUUID();
   await platform.knowledge.createProject({
@@ -230,7 +234,8 @@ it('never authorizes unknown rooms, another principal, stale tokens or started-d
   });
   const outsider = await user('Other principal');
   const token = await access.issueToken(owner, scope);
-  const server = await start();
+  const collector = await localCollector(onTestFinished);
+  const server = await start(collector.host('aidlc-yjs'));
   await expect(
     connectClient(server, target.docName, {
       user: 'Other principal',
@@ -238,6 +243,12 @@ it('never authorizes unknown rooms, another principal, stale tokens or started-d
       token: token.token,
     }),
   ).rejects.toThrow(/403/);
+  await expect(
+    connectClient(server, target.docName, { user: 'Expired', jwt: 'invalid', token: token.token }),
+  ).rejects.toThrow(/401/);
+  expect(server.metrics().RejectedConnections).toBe(2);
+  await collector.shutdown();
+  expect(collector.operations('yjs.authenticate')).toEqual({ denied: 2 });
 });
 
 it('collaborates on the real artifact content field, persists its canonical save and fences active or replaced documents', async () => {

@@ -10,6 +10,7 @@ import {
   assertExecutionPlatform,
 } from '../contracts.js';
 import { transaction } from './database.js';
+import { recordGateLearning } from './gate-learning-activity.js';
 
 const KINDS = ['TeamKnowledge', 'LearningRule'];
 const MAX_ROWS = 5000;
@@ -99,9 +100,10 @@ export function createPostgresProjectKnowledge(
         503,
       );
     assertExecutionPlatform(meta, binding);
+    let stage;
     if (scope.stageInstanceId) {
       requireIdentifier(scope.stageInstanceId, 'stageInstanceId');
-      const stage = (
+      stage = (
         await db.query('SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2', [
           executionId,
           `STAGE#${scope.stageInstanceId}`,
@@ -109,7 +111,8 @@ export function createPostgresProjectKnowledge(
       ).rows[0]?.data;
       if (
         !stage ||
-        (options.ownership && stage.stageCallbackId !== options.ownership.stageCallbackId)
+        (options.ownership &&
+          (stage.callbackClosed || stage.stageCallbackId !== options.ownership.stageCallbackId))
       )
         throw conditionalFailure('Knowledge writer stage attempt changed');
     }
@@ -121,9 +124,9 @@ export function createPostgresProjectKnowledge(
     );
     if (!parent.rowCount)
       throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found in this space', 404);
-    return executionId;
+    return { executionId, stage };
   };
-  const write = async (kind, scope, input, options = {}) => {
+  const prepare = (kind, scope, input, options) => {
     requireIdentifier(scope.projectId, 'projectId');
     requireIdentifier(scope.intentId, 'intentId');
     if (
@@ -161,51 +164,58 @@ export function createPostgresProjectKnowledge(
         'INVALID_LEARNING_LAYER',
         `Learning layer must be one of ${LEARNING_LAYERS.join(', ')}`,
       );
-    return transaction(pool, async (db) => {
-      const executionId = await lockOwner(db, scope, options);
-      const key = [scope.projectId, kind, id];
-      const current = (
-        await db.query(
-          'SELECT revision,request_hash,data FROM project_knowledge WHERE project_id=$1 AND kind=$2 AND record_id=$3',
-          key,
-        )
-      ).rows[0];
-      const requestHash = digest({
-        kind,
-        id,
-        supplied,
-        provenance: knowledgeStamp({ ...scope, executionId }, ''),
-        owner: options.ownership ?? { orchestratorRunId: options.ifOrchestratorRunId },
-      });
-      if (current?.request_hash === requestHash) return current.data;
-      if (
-        options.expectedRevision !== undefined &&
-        options.expectedRevision !== (current?.revision ?? 0)
-      )
-        throw conditionalFailure('Project knowledge changed');
-      const revision = (current?.revision ?? 0) + 1;
-      const data = {
-        ...current?.data,
-        ...supplied,
-        ...knowledgeStamp({ ...scope, executionId }, clock()),
-        id,
-        label: kind,
-        revision,
-      };
-      const values = [...key, revision, digest(data), requestHash, data];
+    return { id, supplied };
+  };
+  const save = async (db, kind, scope, { id, supplied }, options) => {
+    const key = [scope.projectId, kind, id];
+    const current = (
       await db.query(
-        `INSERT INTO project_knowledge(project_id,kind,record_id,revision,digest,request_hash,data)
+        'SELECT revision,request_hash,data FROM project_knowledge WHERE project_id=$1 AND kind=$2 AND record_id=$3',
+        key,
+      )
+    ).rows[0];
+    const requestHash = digest({
+      kind,
+      id,
+      supplied,
+      provenance: knowledgeStamp(scope, ''),
+      owner: options.ownership ?? { orchestratorRunId: options.ifOrchestratorRunId },
+    });
+    if (current?.request_hash === requestHash) return current.data;
+    if (
+      options.expectedRevision !== undefined &&
+      options.expectedRevision !== (current?.revision ?? 0)
+    )
+      throw conditionalFailure('Project knowledge changed');
+    const revision = (current?.revision ?? 0) + 1;
+    const data = {
+      ...current?.data,
+      ...supplied,
+      ...knowledgeStamp(scope, clock()),
+      id,
+      label: kind,
+      revision,
+    };
+    const values = [...key, revision, digest(data), requestHash, data];
+    await db.query(
+      `INSERT INTO project_knowledge(project_id,kind,record_id,revision,digest,request_hash,data)
          VALUES($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT(project_id,kind,record_id) DO UPDATE SET
            revision=EXCLUDED.revision,digest=EXCLUDED.digest,request_hash=EXCLUDED.request_hash,data=EXCLUDED.data`,
-        values,
-      );
-      await db.query(
-        `INSERT INTO project_knowledge_versions(project_id,kind,record_id,revision,digest,request_hash,data)
+      values,
+    );
+    await db.query(
+      `INSERT INTO project_knowledge_versions(project_id,kind,record_id,revision,digest,request_hash,data)
          VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        values,
-      );
-      return data;
+      values,
+    );
+    return data;
+  };
+  const write = (kind, scope, input, options = {}) => {
+    const prepared = prepare(kind, scope, input, options);
+    return transaction(pool, async (db) => {
+      const { executionId } = await lockOwner(db, scope, options);
+      return save(db, kind, { ...scope, executionId }, prepared, options);
     });
   };
   const read = (scope, options) =>
@@ -220,6 +230,30 @@ export function createPostgresProjectKnowledge(
     },
     getTeamKnowledge: (scope, { agentRef = null } = {}) =>
       read(scope, { kind: 'TeamKnowledge', agentRef }),
+    // Trusted workflow activity only. Never registered on the engine-data gateway.
+    async recordGateLearning(input) {
+      requireFields(input, [
+        'projectId',
+        'intentId',
+        'executionId',
+        'orchestratorRunId',
+        'stageInstanceId',
+        'attempt',
+        'humanTaskId',
+      ]);
+      const { projectId, intentId, executionId, stageInstanceId, orchestratorRunId } = input;
+      const scope = { projectId, intentId, executionId, stageInstanceId };
+      for (const [name, id] of Object.entries(scope)) requireIdentifier(id, name);
+      const decision = { ...input };
+      const options = { ifOrchestratorRunId: orchestratorRunId };
+      return transaction(pool, async (db) => {
+        const { stage } = await lockOwner(db, scope, options);
+        return recordGateLearning(db, decision, stage, (rule) => {
+          const prepared = prepare('LearningRule', scope, rule, options);
+          return save(db, 'LearningRule', scope, prepared, options);
+        });
+      });
+    },
     async recordLearningRule(scope, input, options) {
       const data = await write('LearningRule', scope, input, options);
       return { id: data.id, layer: data.layer, created_at: data.created_at };

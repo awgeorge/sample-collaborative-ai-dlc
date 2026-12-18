@@ -274,7 +274,11 @@ export function StageReviewPanel({
     humanTaskId: gate.humanTaskId,
     userName,
     enabled: pending,
+    draftFeedback: cannotEdit ? undefined : gate.draftFeedback,
   });
+  // Approval also sends the live feedback as guidance. Wait for hosted
+  // recovery before constructing any decision from the shared text.
+  const waitingForFeedback = gate.draftFeedback !== undefined && !synced;
   // The gate offers `override-and-approve` only when it carries a blocking
   // finding a human may accept responsibility for, and withholds plain `approve`
   // when a block cannot be overridden at all — so the buttons are driven by the
@@ -323,7 +327,7 @@ export function StageReviewPanel({
       | 'loop-back'
       | 'grant-autonomy',
   ) => {
-    if (submitting) return;
+    if (submitting || waitingForFeedback) return;
     const sendsBack = decision === 'request-changes' || decision === 'loop-back';
     setSubmitting(true);
     try {
@@ -679,6 +683,11 @@ export function StageReviewPanel({
           {pending ? (
             <div className="space-y-3">
               <Label htmlFor="review-feedback">Feedback for approval or changes</Label>
+              {waitingForFeedback && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Waiting for shared feedback to sync…
+                </p>
+              )}
               <CollaborativeTextarea
                 id="review-feedback"
                 yText={feedbackText}
@@ -836,7 +845,11 @@ export function StageReviewPanel({
                   <Button
                     variant="outline"
                     disabled={
-                      executionDisabled || spaceReadOnly || submitting || !overrideReason.trim()
+                      executionDisabled ||
+                      spaceReadOnly ||
+                      submitting ||
+                      waitingForFeedback ||
+                      !overrideReason.trim()
                     }
                     onClick={() => setConfirming('override-and-approve')}
                   >
@@ -846,7 +859,7 @@ export function StageReviewPanel({
                 {canApprove && (
                   <Button
                     variant={nothingToReview ? 'outline' : 'default'}
-                    disabled={readOnly || submitting}
+                    disabled={readOnly || submitting || waitingForFeedback}
                     loading={submitting}
                     onClick={() => submit('approve')}
                   >
@@ -905,7 +918,7 @@ export function StageReviewPanel({
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
                 <AlertDialogAction
                   variant="destructive"
-                  disabled={executionDisabled || submitting}
+                  disabled={executionDisabled || submitting || waitingForFeedback}
                   onClick={() => {
                     setConfirming(null);
                     void submit('loop-back');
@@ -932,7 +945,7 @@ export function StageReviewPanel({
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
                 <AlertDialogAction
-                  disabled={executionDisabled || submitting}
+                  disabled={executionDisabled || submitting || waitingForFeedback}
                   onClick={() => {
                     setConfirming(null);
                     void submit('grant-autonomy');
@@ -958,7 +971,7 @@ export function StageReviewPanel({
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
                 <AlertDialogAction
-                  disabled={executionDisabled || submitting}
+                  disabled={executionDisabled || submitting || waitingForFeedback}
                   onClick={() => {
                     setConfirming(null);
                     void submit('override-and-approve');

@@ -441,6 +441,18 @@ beforeAll(async () => {
     { code: 'DOCUMENT_WRITER_ACTIVE' },
   );
   await store.release(lease);
+  for (const kind of ['sq', 'review']) {
+    const draft = await store.claim(
+      {
+        ...lease,
+        documentId: 'intent-' + kind + '-' + scope.intentId + '-history-gate',
+        leaseToken: randomUUID(),
+      },
+      now,
+    );
+    await store.save(draft, Buffer.from('unsubmitted ' + kind), now);
+    await store.release(draft);
+  }
   const actor = { userId, displayName: 'History author' };
   const discussion = await source.discussions.getOrCreate(scope, actor, {
     entityType: 'intent',
@@ -476,6 +488,46 @@ afterAll(async () => {
   await targetPool?.end();
   for (const name of databases) await admin.query(`DROP DATABASE "${name}"`);
   await admin?.end();
+});
+
+it('keeps question and review drafts out of transferred history', () => {
+  expect(bundle.datasets.documents.map((row) => row.document_id)).toEqual([document]);
+  expect(
+    bundle.blobs.some((blob) =>
+      Buffer.from(blob.base64, 'base64').toString().startsWith('unsubmitted '),
+    ),
+  ).toBe(false);
+  const snapshot = structuredClone(bundle);
+  const row = snapshot.datasets.documents[0];
+  row.document_id = row.data.documentId = 'intent-sq-' + scope.intentId + '-history-gate';
+  expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
+  row.document_id = row.data.documentId = 'intent-review-' + scope.intentId + '-history-gate';
+  expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
+  const pending = structuredClone(bundle);
+  const gate = pending.datasets.processRecords.find(
+    (r) => r.record_key === 'HUMAN#history-gate',
+  ).data;
+  gate.draftAnswer = { agentNote: 'private' };
+  expect(() => validateHistoryBundle(reseal(pending))).toThrow(/Unsubmitted answers/);
+  delete gate.draftAnswer;
+  gate.draftFeedback = 'private';
+  expect(() => validateHistoryBundle(reseal(pending))).toThrow(/Unsubmitted answers/);
+});
+
+it('rejects source-host issue reservations and pinned Blob references in portable bundles', () => {
+  for (const record of [
+    { sk: 'ISSUE-FILE#' + randomUUID(), cleanupAfter: new Date().toISOString() },
+    { sk: 'INTENT#' + randomUUID(), plan: { issueFiles: [{ ref: 'private-reference' }] } },
+    { sk: 'INTENT_JOB#' + randomUUID(), answerFiles: [{ ref: 'private-answer' }] },
+  ]) {
+    const copy = structuredClone(bundle);
+    copy.datasets.processRecords.push({
+      execution_id: scope.intentId,
+      record_key: record.sk,
+      data: { executionId: scope.intentId, ...record },
+    });
+    expect(() => validateHistoryBundle(reseal(copy))).toThrow(/intent files must remain/);
+  }
 });
 
 it('validates content and identity mappings before writes, with credentials and live authority excluded', async () => {

@@ -3,6 +3,9 @@ import { LOOP_BACK_OPTION } from './stage-loopback.js';
 import { GRANT_AUTONOMY_OPTION } from './construction-autonomy.js';
 
 // Hosts share decisions, not replay SDK contexts. No I/O, clocks or identifiers.
+export const batchGateOptions = (revision) =>
+  revision >= 3 ? ['approve', 'request-changes', 'accept-as-is'] : ['approve', 'request-changes'];
+
 export const buildGateOptions = ({
   findings = [],
   loopBackOffered = false,

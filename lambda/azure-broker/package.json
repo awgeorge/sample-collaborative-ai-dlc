@@ -4,7 +4,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "build": "node ../../scripts/package-azure.mjs azure-broker"
+    "build": "node ../../scripts/package-azure.mjs azure-broker",
+    "build:quorum": "node ../../scripts/package-azure.mjs azure-quorum"
   },
   "dependencies": {
     "@aidlc/platform-adapters": "file:../shared/platform",

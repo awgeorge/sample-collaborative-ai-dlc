@@ -7,6 +7,7 @@ import { GateCard } from './GateCard';
 
 const state = vi.hoisted(() => ({
   supported: true as boolean | undefined,
+  synced: true,
   access: { edit: true, decide: true },
   upload: {
     files: [{ attachmentId: 'a1', filename: 'design.pdf', size: 42, uploadedByName: 'Ada' }],
@@ -38,7 +39,7 @@ vi.mock('@/hooks/useCollaborativeReviewFeedback', () => ({
   useCollaborativeReviewFeedback: () => ({
     feedback: '',
     getFeedback: () => '',
-    synced: true,
+    synced: state.synced,
     documentReadOnly: false,
   }),
 }));
@@ -78,6 +79,7 @@ vi.mock('@/components/discussion', () => ({ DiscussButton: () => null }));
 beforeEach(() => {
   vi.clearAllMocks();
   state.supported = true;
+  state.synced = true;
   Object.assign(state.access, { edit: true, decide: true });
   state.upload.busy = false;
 });
@@ -141,6 +143,16 @@ it.each(['approval', 'review-verdict'] as const)(
     }
   },
 );
+
+it('waits for shared feedback to sync before requesting changes to a batch', () => {
+  state.synced = false;
+  renderGate('approval', {
+    options: ['approve', 'request-changes'],
+    draftFeedback: 'Still loading',
+  });
+  expect(screen.getByRole('button', { name: 'Request changes' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+});
 
 it('uses readable action names in the approval prompt without changing unit identifiers', () => {
   renderGate('approval', {

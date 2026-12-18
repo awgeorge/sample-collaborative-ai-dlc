@@ -1,0 +1,51 @@
+groups:
+  - name: aidlc-azure
+    rules:
+      - alert: AidlcWorkflowFailures
+        expr: |
+          sum by (aidlc_environment, operation) (
+            increase(aidlc_operations_total{operation=~"queue.sample|workflow.claim|intent.claim|github.claim|workflow.signal|intent.step|intent.dispatch|intent.worker|quorum.phase|quorum.model|github.delivery",outcome=~"error|retry"}[10m])
+          ) >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Repeated {{ $labels.operation }} errors or retries in {{ $labels.aidlc_environment }}'
+          description: 'Use the workflow and delivery panels, then inspect the matching error traces before retrying work.'
+      - alert: AidlcAuthorizationDenials
+        expr: |
+          sum by (aidlc_environment, aidlc_service) (
+            increase(aidlc_operations_total{outcome="denied"}[5m])
+          ) >= 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Elevated access denials for {{ $labels.aidlc_service }} in {{ $labels.aidlc_environment }}'
+          description: 'Check identity and role configuration for the affected service.'
+      - alert: AidlcCollaborationCapacity
+        expr: max by (aidlc_environment) (aidlc_yjs_capacity_percent) >= 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'High collaboration capacity use in {{ $labels.aidlc_environment }}'
+          description: 'Check active connections and document pressure on the most loaded replica.'
+      - alert: AidlcCheckpointFailures
+        expr: |
+          sum by (aidlc_environment) (
+            increase(aidlc_yjs_events_total{event="PersistenceErrors"}[10m])
+          ) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Collaboration persistence failure in {{ $labels.aidlc_environment }}'
+          description: 'Check snapshot storage and database lease health before restarting any document owner.'
+      - alert: AidlcQueueBacklog
+        expr: max by (aidlc_environment, queue) (aidlc_queue_oldest_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Ready work is stalled in {{ $labels.queue }} in {{ $labels.aidlc_environment }}'
+          description: 'Check the oldest ready work and queue depth panels, claim errors and controller health before retrying delivery.'

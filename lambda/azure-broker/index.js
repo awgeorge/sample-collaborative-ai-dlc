@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { app } from '@azure/functions';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createDatabase, verifyDatabase } from '../shared/platform/postgres/database.js';
@@ -31,6 +32,10 @@ try {
     adminRole: required('ENTRA_PLATFORM_ADMIN_ROLE'),
     identities: createIdentityRepository(pool),
   });
+  const vaultUrl = required('AZURE_KEY_VAULT_URL');
+  const tokenVault = process.env.AZURE_COPILOT_TOKEN_VAULT_URL;
+  if (tokenVault !== undefined && new URL(tokenVault).origin === new URL(vaultUrl).origin)
+    throw new TypeError('Copilot user tokens require a separate vault when configured');
   const authorization = createCopilotAuthorization({
     clientId: required('COPILOT_OAUTH_CLIENT_ID'),
     clientSecretReference: {
@@ -39,17 +44,25 @@ try {
     },
     redirectUri: required('COPILOT_OAUTH_REDIRECT_URI'),
     repository: createCopilotAuthorizationRepository(pool),
-    secrets: createAzureSecretStore({ vaultUrl: required('AZURE_KEY_VAULT_URL'), credential }),
+    secrets: createAzureSecretStore({ vaultUrl, credential }),
+    tokenSecrets:
+      tokenVault === undefined
+        ? undefined
+        : createAzureSecretStore({ vaultUrl: tokenVault, credential }),
   });
+  const telemetry = functionTelemetry(app, 'aidlc-broker', process.env);
   app.http('copilot-consent', {
     route: 'agent-auth/copilot/{*operation}',
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
     authLevel: 'anonymous',
-    handler: createCopilotBrokerApi({
-      identity,
-      authorization,
-      origin: required('APPLICATION_ORIGIN'),
-    }),
+    handler: telemetry.http(
+      'copilot.consent',
+      createCopilotBrokerApi({
+        identity,
+        authorization,
+        origin: required('APPLICATION_ORIGIN'),
+      }),
+    ),
   });
   app.hook.appTerminate(() => pool.end());
 } catch (error) {

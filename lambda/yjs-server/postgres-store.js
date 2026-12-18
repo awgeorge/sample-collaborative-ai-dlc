@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { transaction } from '../shared/platform/postgres/database.js';
 import { conditionalFailure, requireIdentifier } from '../shared/platform/contracts.js';
 import { scopeKey } from './cluster.js';
@@ -8,9 +9,9 @@ const snapshotScope = (documentId) => ({
 });
 
 export class PostgresStore {
-  constructor({ pool, blobs, logger = console, clock = Date.now }) {
+  constructor({ pool, blobs, logger = console, clock = Date.now, telemetry = unobserved }) {
     if (!pool || !blobs) throw new Error('PostgreSQL and immutable Blob storage are required');
-    Object.assign(this, { pool, blobs, logger, clock });
+    Object.assign(this, { pool, blobs, logger, clock, telemetry });
   }
   async register(member) {
     requireIdentifier(member.id, 'memberId');
@@ -86,10 +87,15 @@ export class PostgresStore {
     });
   }
   async load(lease) {
-    if (!lease.snapshotKey) return null;
-    return this.blobs.get(snapshotScope(lease.documentId), lease.snapshotKey);
+    if (lease.deletedAt || !lease.snapshotKey) return null;
+    return this.telemetry.run('yjs.load', () =>
+      this.blobs.get(snapshotScope(lease.documentId), lease.snapshotKey),
+    );
   }
   async save(lease, snapshot, now) {
+    return this.telemetry.run('yjs.save', () => this.#checkpoint(lease, snapshot, now));
+  }
+  async #checkpoint(lease, snapshot, now) {
     const previous = await this.get(lease.documentId);
     if (
       previous?.leaseToken !== lease.leaseToken ||

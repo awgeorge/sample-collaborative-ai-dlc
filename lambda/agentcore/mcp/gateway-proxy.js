@@ -3,10 +3,13 @@
 // when the Gateway is enabled, so the four CLIs keep the same `aidlc` server
 // name, tool names and stdio wiring.
 //
-// It holds no data-plane permissions of its own: every call is SigV4-signed
+// On AWS it holds no data-plane permissions of its own: every call is SigV4-signed
 // for bedrock-agentcore:InvokeGateway and carries the control-plane grant plus
 // the runtime's session context. The Gateway's interceptor verifies both on
 // every request; the Lambda behind it acts on the context it injects.
+//
+// A governed Copilot stage sends only permitted calls to a pinned
+// private handler. It uses the stage grant and session headers without AWS.
 //
 // In passthrough mode (AIDLC_MCP_GATEWAY_MODE=passthrough) the same proxy
 // serves the customer MCP targets behind the Gateway instead: it lists the
@@ -21,6 +24,18 @@
 //   AIDLC_MCP_GATEWAY_TARGET Gateway target name (default `aidlc`)
 //   AIDLC_MCP_GATEWAY_MODE  `passthrough` for the customer tools, else built-in
 //   plus the V2_* scope variables the local server reads.
+import { fileURLToPath } from 'node:url';
+import { createDocumentReader } from './intent-document.js';
+import { documentHeader } from '../../shared/platform/intent-issue-input.js';
+import { privateIntentPost } from '../intent-private-http.js';
+import { createIntentWorkspace, workspaceSchema } from './intent-workspace.js';
+import {
+  governedStageTools,
+  workspaceTools,
+  issueTool,
+  issueToolSchema,
+} from '../../shared/platform/intent-session.js';
+import { readHttpJson } from '../../shared/platform/http.js';
 import { createHash, createHmac } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -166,9 +181,18 @@ export const gatewayForwardingHandlers = ({ client, target }) =>
 // path serves them. Only execution goes through the Gateway.
 export const createGatewayProxyServer = ({ client, target, role, scope, env = process.env }) => {
   const server = new McpServer({ name: 'aidlc-v2-mcp', version: '1.0.0' });
+  const governed = env.AIDLC_INTENT_GATEWAY === 'copilot';
+  const mode =
+    governed && role === 'author' && scope.checkpointOwner
+      ? env.AIDLC_INTENT_WORKSPACE_MODE
+      : undefined;
+  const allowedTools = governed
+    ? governedStageTools(env.AIDLC_INTENT_FILES === 'true', mode)
+    : undefined;
   const registered = registerTools({
     server,
     handlers: gatewayForwardingHandlers({ client, target }),
+    allowedTools,
     role,
     stageId: scope.stageId,
     policy: scope.policy,
@@ -179,6 +203,47 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
     z,
     env,
   });
+  if (
+    env.AIDLC_INTENT_GATEWAY === 'copilot' &&
+    env.AIDLC_INTENT_FILES === 'true' &&
+    role === 'author'
+  ) {
+    server.tool(
+      issueTool,
+      'Read an untrusted reference by its manifest ID. Pass nextOffset as offset to continue text or extracted PDF, DOCX and XLSX Markdown. Images are limited to 1 MB.',
+      issueToolSchema(z),
+      (args) => client.callTool({ name: AIDLC_TARGET + SEPARATOR + issueTool, arguments: args }),
+    );
+    registered.push(issueTool);
+  }
+  if (mode && allowedTools.includes('list_workspace')) {
+    const run = createIntentWorkspace({
+      workspaceDir: env.AIDLC_INTENT_WORKSPACE_DIR,
+      repos: JSON.parse(env.AIDLC_INTENT_REPOS),
+      grant: env.AIDLC_MCP_GATEWAY_GRANT,
+    });
+    for (const tool of workspaceTools) {
+      const { description, shape } = workspaceSchema[tool];
+      server.tool(tool, description, shape, async (args) => {
+        try {
+          const result = await client.callTool({
+            name: AIDLC_TARGET + SEPARATOR + tool,
+            arguments: {},
+          });
+          if (result.workspace !== tool) throw new Error();
+          const value = await run(tool, args);
+          return { content: [{ type: 'text', text: JSON.stringify(value) }] };
+        } catch {
+          // Never echo filesystem errors, absolute paths, input bytes or grants.
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'Workspace operation unavailable' }],
+          };
+        }
+      });
+      registered.push(tool);
+    }
+  }
   return { server, registered };
 };
 
@@ -227,24 +292,107 @@ export const createGatewayPassthroughServer = ({ client }) => {
   return server;
 };
 
+// The private intent gateway verifies the same grant and session headers.
+// Never follow a redirect, probe a different OAuth endpoint or sign with AWS.
+export function intentGatewayFetch(endpoint, fetcher) {
+  const target = new URL(endpoint);
+  if (
+    target.protocol !== 'https:' ||
+    target.username ||
+    target.password ||
+    target.search ||
+    target.hash
+  )
+    throw new Error('Invalid intent MCP gateway');
+  const post =
+    fetcher ?? (target.hostname.endsWith('.azurewebsites.net') ? privateIntentPost : fetch);
+  return (url, init) => {
+    if (String(url) !== target.href) throw new Error('Unexpected intent MCP destination');
+    return post(target.href, {
+      ...init,
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+    });
+  };
+}
+export function createIntentMcpClient({ endpoint, headers, fetcher, referenceDir, extract }) {
+  const post = intentGatewayFetch(endpoint, fetcher);
+  const readDocument =
+    referenceDir &&
+    createDocumentReader({ directory: referenceDir, grant: headers[GRANT_HEADER], extract });
+  return {
+    async callTool(input) {
+      try {
+        const attachment = input.name === AIDLC_TARGET + SEPARATOR + issueTool;
+        const allowDocument = attachment && Boolean(readDocument);
+        const request = async () => {
+          const reply = await post(endpoint, {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'Content-Type': 'application/json',
+              ...(allowDocument && { [documentHeader]: '1' }),
+            },
+            signal: AbortSignal.timeout(30000),
+            body: JSON.stringify(input),
+          });
+          if (reply.status !== 200) {
+            await reply.body?.cancel();
+            throw new Error();
+          }
+          return readHttpJson(reply, attachment ? 2 * 1024 * 1024 : 65536);
+        };
+        const result = await request();
+        if ('document' in result) {
+          if (!allowDocument || 'content' in result) throw new Error();
+          return await readDocument(input.arguments, result.document, request);
+        }
+        if (
+          workspaceTools.includes(result.workspace) &&
+          input.name === AIDLC_TARGET + SEPARATOR + result.workspace
+        )
+          return result;
+        if (!Array.isArray(result.content)) throw new Error();
+        return result;
+      } catch {
+        throw new Error('Intent tool unavailable');
+      }
+    },
+  };
+}
+
 export const startGatewayProxy = async ({ env = process.env } = {}) => {
   const gatewayUrl = env.AIDLC_MCP_GATEWAY_URL;
   const grant = env.AIDLC_MCP_GATEWAY_GRANT;
   if (!gatewayUrl || !grant) throw new Error('Gateway MCP requires a gateway URL and grant');
-  const { scope, role } = contextFromEnv(env);
+  const governed = env.AIDLC_INTENT_GATEWAY === 'copilot';
+  const { scope, role } = contextFromEnv(env, { remoteStore: governed });
   const target = env.AIDLC_MCP_GATEWAY_TARGET || 'aidlc';
-
-  const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
-    fetch: createSignedFetch({ region: env.AWS_REGION }),
-    requestInit: {
-      headers: {
-        [GRANT_HEADER]: grant,
-        [SESSION_HEADER]: encodeGatewaySession({ ...scope, role }),
-      },
-    },
-  });
-  const client = new Client({ name: 'aidlc-gateway-proxy', version: '1.0.0' });
-  await client.connect(transport);
+  const headers = {
+    [GRANT_HEADER]: grant,
+    [SESSION_HEADER]: encodeGatewaySession({ ...scope, role }),
+  };
+  let client;
+  if (governed) {
+    if (target !== 'aidlc' || env.AIDLC_MCP_GATEWAY_MODE)
+      throw new Error('Invalid intent gateway target');
+    client = createIntentMcpClient({
+      endpoint: gatewayUrl,
+      headers,
+      referenceDir:
+        role === 'author' && env.AIDLC_INTENT_FILES === 'true'
+          ? env.AIDLC_INTENT_REFERENCE_DIR
+          : undefined,
+    });
+  } else {
+    const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
+      fetch: createSignedFetch({ region: env.AWS_REGION }),
+      requestInit: { headers },
+    });
+    client = new Client({ name: 'aidlc-gateway-proxy', version: '1.0.0' });
+    await client.connect(transport);
+  }
 
   if (env.AIDLC_MCP_GATEWAY_MODE === GATEWAY_PASSTHROUGH_MODE) {
     const server = createGatewayPassthroughServer({ client });
@@ -261,9 +409,12 @@ export const startGatewayProxy = async ({ env = process.env } = {}) => {
   return server;
 };
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (fileURLToPath(import.meta.url) === process.argv[1]) {
   startGatewayProxy().catch((e) => {
-    console.error('[agentcore-mcp] gateway proxy fatal:', e?.message);
+    console.error(
+      '[agentcore-mcp] gateway proxy fatal:',
+      process.env.AIDLC_INTENT_GATEWAY ? 'unavailable' : e?.message,
+    );
     process.exit(1);
   });
 }

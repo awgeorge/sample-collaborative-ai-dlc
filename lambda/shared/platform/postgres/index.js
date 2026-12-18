@@ -11,7 +11,13 @@ import { createPostgresRoleResolver } from './roles.js';
 import { createPlatformAuthorization } from '../authorization.js';
 import { createPostgresDiscussionFiles } from './discussion-files.js';
 import { createPostgresAdminUsers } from './admin-users.js';
-import { PlatformError, validatePlatformBinding } from '../contracts.js';
+import { isPinnedCopilotModel } from '../quorum-model.js';
+import {
+  PlatformError,
+  validatePlatformBinding,
+  requireFields,
+  requireIdentifier,
+} from '../contracts.js';
 
 export async function createPostgresPlatform({
   provider,
@@ -22,6 +28,8 @@ export async function createPostgresPlatform({
   ids,
   blobs,
   businessRoles,
+  quorum,
+  intentLaunch,
 } = {}) {
   if (!['azure', 'local'].includes(provider) || !binding || binding.provider !== provider)
     throw new PlatformError(
@@ -29,6 +37,32 @@ export async function createPostgresPlatform({
       'PostgreSQL requires an explicit matching platform binding',
     );
   const pinned = validatePlatformBinding(binding);
+  if (intentLaunch !== undefined) {
+    requireFields(intentLaunch, [
+      'model',
+      'route',
+      'oauthClientId',
+      'releaseSha256',
+      'github',
+      'issues',
+    ]);
+    requireIdentifier(intentLaunch.oauthClientId, 'oauthClientId');
+    if (
+      !blobs ||
+      !isPinnedCopilotModel(intentLaunch.model) ||
+      ![intentLaunch.route, intentLaunch.releaseSha256].every(
+        (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
+      )
+    )
+      throw new PlatformError(
+        'INVALID_INTENT_PROFILE',
+        'Incomplete hosted intent launch profile',
+        503,
+      );
+    intentLaunch = Object.freeze({ ...intentLaunch });
+  }
+  if (quorum && (!quorum.oauthClientId || !quorum.route))
+    throw new PlatformError('INVALID_QUORUM_PROFILE', 'Incomplete Quorum dispatch profile', 503);
   if (!providedPool && !database?.connectionString)
     throw new PlatformError(
       'PLATFORM_CONFIGURATION_REQUIRED',
@@ -51,6 +85,28 @@ export async function createPostgresPlatform({
       })
     : null;
   const library = blobs ? createPostgresLibrary(pool, { blobs, clock }) : undefined;
+  // Only the trusted workflow host receives these handlers. The worker
+  // gateway is composed from the remaining repositories and its allowlists.
+  const { archiveStageOutputs, recordGateLearning, quorumActivities, ...knowledge } =
+    createPostgresKnowledgeRepository(pool, {
+      clock,
+      ids,
+      binding: pinned,
+      quorum,
+      library,
+      roles,
+    });
+  const { openEngineGate, resumeHumanTask, recordStageApproval, intentWorkflow, ...execution } =
+    createPostgresExecutionRepository(pool, {
+      archiveStageOutputs,
+      blobs,
+      intentLaunch,
+      library,
+      roles,
+      binding: pinned,
+      clock,
+      ids,
+    });
   const platform = {
     provider,
     binding: pinned,
@@ -113,16 +169,18 @@ export async function createPostgresPlatform({
           ]
         : []),
     ]),
-    execution: createPostgresExecutionRepository(pool, { binding: pinned, clock, ids }),
+    execution: Object.freeze(execution),
     membership: createPostgresMembershipRepository(pool, { clock, ids }),
     identities: createIdentityRepository(pool, ids),
     adminUsers: createPostgresAdminUsers(pool, { clock, ids }),
-    knowledge: createPostgresKnowledgeRepository(pool, {
-      clock,
-      ids,
-      binding: pinned,
-      library,
-      roles,
+    knowledge: Object.freeze(knowledge),
+    controllerActivities: Object.freeze({
+      intentWorkflow,
+      openEngineGate,
+      resumeHumanTask,
+      recordStageApproval,
+      recordGateLearning,
+      ...quorumActivities,
     }),
     catalog: createPostgresCatalogRepository(pool),
     discussions: createPostgresDiscussionRepository(pool, {
@@ -136,7 +194,7 @@ export async function createPostgresPlatform({
     library,
     releases: library?.releases,
     blobs,
-    outbox: createWorkflowOutbox(pool),
+    outbox: createWorkflowOutbox(pool, pinned, quorum?.route),
     grants: createPostgresGrantRetirement(pool),
     close: () => (providedPool ? Promise.resolve() : pool.end()),
   };

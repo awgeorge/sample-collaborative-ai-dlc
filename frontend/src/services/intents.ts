@@ -1,3 +1,5 @@
+import type { AttachmentUpload } from './attachment-upload';
+import { downloadAttachment } from './attachment-download';
 import type { AidlcSettingValue } from '../lib/aidlcSettings';
 import { api, type ApiGetOptions } from './api';
 import { refreshAfterWrite } from '../lib/afterWrite';
@@ -88,6 +90,19 @@ export interface IntentDraftSetup {
 export interface Intent {
   /** Omitted by legacy hosts; false explicitly disables execution controls. */
   executionEnabled?: boolean;
+  /** A single hosted worker profile, separate from the AWS CLI picker. */
+  hostedCopilot?: {
+    model: string;
+    runVersion?: string;
+    lanesParked?: boolean;
+    gitRecovery?: {
+      operation: 'pin' | 'checkout' | 'prepare' | 'publish' | 'verify';
+      repo?: string;
+      confirmed: number;
+      total: number;
+      canCancel: boolean;
+    };
+  };
   /** Imported or foreign-host history whose authored state cannot be changed here. */
   readOnly?: boolean;
   configurationPending?: boolean;
@@ -140,7 +155,7 @@ export interface Intent {
   // completed: the run is parked with nothing able to wake it until someone
   // resumes it. Drives the Resume run action.
   resumeRequired?: IntentResumeRequired | null;
-  agentCli?: AgentCli | null;
+  agentCli?: AgentCli | 'copilot' | null;
   credentialSource?: AgentCredentialSource | null;
   credentialConnection?: {
     mode: string;
@@ -216,8 +231,9 @@ export interface IntentAttachment {
   filename: string;
   mimeType: string;
   size: number;
-  s3Key: string;
-  s3VersionId: string;
+  s3Key?: string;
+  s3VersionId?: string;
+  previewSupported?: boolean;
   uploadedBy: string;
   uploadedByName?: string | null;
   uploadedAt: string;
@@ -231,7 +247,7 @@ export interface IntentAttachment {
 export interface TrackerAttachmentCandidate {
   id: string;
   filename: string;
-  url: string;
+  url?: string;
   skipReason?: string;
 }
 
@@ -239,14 +255,12 @@ export type TrackerAttachmentImportResult =
   | { status: 'imported'; attachment: IntentAttachment }
   | { status: 'skipped' | 'failed'; reason: string };
 
-export interface IntentAttachmentUpload {
+export interface IntentAttachmentUpload extends AttachmentUpload {
   attachmentId: string;
   filename: string;
   mimeType: string;
   size: number;
-  s3Key: string;
-  url: string;
-  fields: Record<string, string>;
+  s3Key?: string;
   expiresIn: number;
 }
 
@@ -453,6 +467,8 @@ export interface IntentGate {
   questions: string | null;
   // The shared, unsubmitted answer to a pending question. Null once answered.
   draftAnswer?: DraftAnswer | null;
+  // Omitted unless this pending review accepts shared feedback backups.
+  draftFeedback?: string | null;
   answer: unknown;
   answeredBy: string | null;
   answeredByName?: string | null;
@@ -988,6 +1004,8 @@ export interface IntentDetail {
 }
 
 export interface IntentDelivery {
+  issueSync?: 'blocked' | 'retry' | 'closed' | 'waiting' | 'pending';
+  githubPhase?: 'publishing' | 'tracking' | 'cleanup' | 'complete';
   status: 'unknown' | 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'partial' | 'no_change';
   message?: string | null;
   leaseUntil?: string;
@@ -1000,6 +1018,8 @@ export interface IntentDelivery {
     reason?: string;
     retryable?: boolean;
     prState?: string;
+    draft?: boolean;
+    cleanup?: 'retry' | 'retained' | 'removed';
     conflictingPrUrls?: string[];
     pr?: { prUrl: string; prNumber: string | number; branch: string; baseBranch: string | null };
   }[];
@@ -1467,9 +1487,10 @@ export const intentsService = {
     intentId: string,
     attachmentId: string,
     preview = false,
-  ) =>
-    api.get<{ url: string }>(
+  ): Promise<{ url: string; expiresIn?: number }> =>
+    downloadAttachment(
       `/projects/${projectId}/intents/${intentId}/attachments?download=${encodeURIComponent(attachmentId)}${preview ? '&preview=true' : ''}`,
+      preview,
     ),
   trackerAttachments: (projectId: string, intentId: string) =>
     api.get<{ attachments?: TrackerAttachmentCandidate[]; reason?: string }>(
@@ -1517,7 +1538,8 @@ export const intentsService = {
     projectId: string,
     intentId: string,
     input?: {
-      agentCli?: AgentCli;
+      agentCli?: AgentCli | 'copilot';
+      ifDraftRevision?: number;
       skipStageIds?: string[];
       composedGrid?: Record<string, 'EXECUTE' | 'SKIP'> | null;
     },
@@ -1526,8 +1548,16 @@ export const intentsService = {
       projectId,
       api.post<Intent>(`/projects/${projectId}/intents/${intentId}/start`, input ?? {}),
     ),
-  cancel: (projectId: string, intentId: string) =>
-    listWrite(projectId, api.post<Intent>(`/projects/${projectId}/intents/${intentId}/cancel`, {})),
+  cancel: (projectId: string, intentId: string, ifRunVersion?: string) =>
+    listWrite(
+      projectId,
+      api.post<Intent>(
+        `/projects/${projectId}/intents/${intentId}/cancel`,
+        ifRunVersion ? { ifRunVersion } : {},
+      ),
+    ),
+  recover: (projectId: string, intentId: string, ifRunVersion: string) =>
+    api.post<Intent>(`/projects/${projectId}/intents/${intentId}/recover`, { ifRunVersion }),
   exportWorkflow: (projectId: string, intentId: string, harness?: NativeExportHarness) =>
     api.post<NativeWorkflowExport>(
       `/projects/${projectId}/intents/${intentId}/export`,
@@ -1544,7 +1574,7 @@ export const intentsService = {
   rewind: (
     projectId: string,
     intentId: string,
-    input: { fromStageId: string; guidance?: string },
+    input: { fromStageId: string; guidance?: string; ifRunVersion?: string },
   ) =>
     api.post<{ intent: Intent; steering: IntentSteering | null }>(
       `/projects/${projectId}/intents/${intentId}/rewind`,
@@ -1573,8 +1603,13 @@ export const intentsService = {
       `/projects/${projectId}/intents/${intentId}/gates/${humanTaskId}/answer`,
       input,
     ),
-  // Save the shared, unsubmitted answer to a pending question.
-  saveGateDraft: (projectId: string, intentId: string, humanTaskId: string, draft: DraftAnswer) =>
+  // Save editor state without answering the gate.
+  saveGateDraft: (
+    projectId: string,
+    intentId: string,
+    humanTaskId: string,
+    draft: DraftAnswer | { feedback: string },
+  ) =>
     api.put<IntentGate>(
       `/projects/${projectId}/intents/${intentId}/gates/${humanTaskId}/draft`,
       draft,

@@ -17,9 +17,11 @@ import { validateStructuredBlock, REGISTRY } from '../../artifact-extractors.js'
 import { compactArtifact } from '../../graph-rows.js';
 import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
-import { editBlockReason } from '../../artifact-impact.js';
-import { evaluateStageAccess } from '../../stage-access.js';
-import { buildEventRow, buildSteeringRow, isNativeExecution } from '../../v2-process-keys.js';
+import { applyQuorumDocuments } from './quorum-documents.js';
+import { createQuorumEdits } from './quorum-edits.js';
+import { checkEditWindow, checkPendingResume } from './quorum-state.js';
+import { lockReviewer, requireStageAccess } from './stage-decisions.js';
+import { buildEventRow, buildSteeringRow } from '../../v2-process-keys.js';
 import { mapSteering } from '../../intent-dto.js';
 import {
   collectDownstreamClosure,
@@ -34,7 +36,7 @@ import {
   conditionalFailure,
 } from '../contracts.js';
 import { transaction } from './database.js';
-import { requireIntentAccess, requireSpaceAccess } from './access.js';
+import { requireIntentAccess } from './access.js';
 import { createArtifactDerivations, canonicalCitationEdges } from './derivations.js';
 import { readKnowledgeGraph, readUnitProjection, boundedItemEdges } from './graph.js';
 import { buildItemCoverage } from '../../artifact-item-graph.js';
@@ -82,7 +84,14 @@ const contentBody = (content, artifactType) => {
 
 export function createPostgresArtifactRepository(
   pool,
-  { binding, clock = () => new Date().toISOString(), ids = randomUUID, library, roles } = {},
+  {
+    binding,
+    clock = () => new Date().toISOString(),
+    ids = randomUUID,
+    library,
+    roles,
+    quorum,
+  } = {},
 ) {
   const derivations = createArtifactDerivations({ clock });
   const entries = readArtifactEntries;
@@ -331,35 +340,20 @@ export function createPostgresArtifactRepository(
       throw error;
     });
   };
-  const humanArtifact = async (db, scope, artifactId, actor, editing) => {
-    requireIdentifier(actor?.userId, 'actor.userId');
-    const policy = (
-      await db.query(
-        'SELECT stage_role_override FROM membership_scopes WHERE space_id=$1 FOR SHARE',
-        [requireIdentifier(scope.projectId, 'projectId')],
-      )
-    ).rows[0];
-    const member = await requireSpaceAccess(db, scope.projectId, actor.userId, 'write');
+  const lockEditor = async (db, scope, actor) => {
+    const reviewer = await lockReviewer(db, scope.projectId, actor?.userId);
     const meta = await lockScope(db, scope);
     if (!meta) throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found', 404);
-    if (editing) {
-      const quorumEdits = (
-        await db.query(
-          "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%'",
-          [scope.intentId],
-        )
-      ).rows.map((row) => row.data);
-      const reason = editBlockReason({ meta, quorumEdits });
-      if (reason)
-        throw new PlatformError(
-          reason,
-          reason === 'execution_active'
-            ? `Intent is ${meta.status}; wait for the stage to park or finish before editing`
-            : 'A Quorum edit is in progress for this intent',
-          409,
-        );
-    }
-    const all = await entries(db, scope);
+    return { ...reviewer, meta };
+  };
+  const authorizeHeads = (db, editor, heads) =>
+    requireStageAccess(
+      db,
+      { library, roles },
+      editor,
+      heads.map((head) => head.data.provenance?.stageInstanceId),
+    );
+  const currentHead = (all, scope, artifactId) => {
     const head = headFor(all, scope, artifactId);
     if (!head) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
     if (head.data.supersededAt)
@@ -368,55 +362,16 @@ export function createPostgresArtifactRepository(
         'Artifact is superseded; use its replacement',
         409,
       );
-    if (policy?.stage_role_override !== false && !isNativeExecution(meta)) {
-      if (!library)
-        throw new PlatformError(
-          'CATALOG_UNAVAILABLE',
-          'Pinned workflow storage is not configured',
-          503,
-        );
-      const { workflow } = await library.loadLibrary({
-        workflowId: meta.workflowId,
-        workflowVersion: meta.workflowVersion,
-        methodologyPins: meta.methodologyPins,
-        methodologyRelease: meta.methodologyRelease,
-        aidlcRepoRef: meta.aidlcRepoRef,
-      });
-      if (!workflow)
-        throw new PlatformError('WORKFLOW_UNAVAILABLE', 'Pinned workflow not found', 503);
-      const stage = head.data.provenance?.stageInstanceId
-        ? (
-            await db.query(
-              'SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2',
-              [scope.intentId, `STAGE#${head.data.provenance.stageInstanceId}`],
-            )
-          ).rows[0]?.data
-        : null;
-      const allowed = await evaluateStageAccess({
-        workflow,
-        stageIds: [stage?.stageId],
-        userId: actor.userId,
-        role: member.membershipRole,
-        action: 'decide',
-        loadMembers: async () => {
-          if (!roles)
-            throw new PlatformError(
-              'ROLE_MAPPING_REQUIRED',
-              'Explicit business-role mappings are required',
-              503,
-            );
-          // Scope, memberships, users and claims stay locked through the mutation,
-          // including the other members that determine contributor/owner fallback.
-          return roles.members(scope.projectId, { db, lock: true });
-        },
-      });
-      if (!allowed)
-        throw new PlatformError(
-          'STAGE_PERMISSION_DENIED',
-          'You do not have permission for this stage',
-          403,
-        );
-    }
+    return head;
+  };
+  const humanArtifact = async (db, scope, artifactId, actor, editing) => {
+    const editor = await lockEditor(db, scope, actor);
+    const { meta } = editor;
+    if (editing) await checkEditWindow(db, meta, { editing: true });
+    else await checkPendingResume(db, meta);
+    const all = await entries(db, scope);
+    const head = currentHead(all, scope, artifactId);
+    await authorizeHeads(db, editor, [head]);
     return { meta, all, head, before: await load(db, scope, head.artifact_id) };
   };
   const appendProcess = (db, record) =>
@@ -449,14 +404,146 @@ export function createPostgresArtifactRepository(
           projectId: scope.projectId,
           intentId: scope.intentId,
           sprintId: scope.intentId,
-          noteType: type,
+          noteType: type.startsWith('v2.quorum_edit.') ? 'v2.quorum_edit.updated' : type,
           summary,
         },
       ],
     );
   };
 
+  const writeRevision = async (db, scope, head, before, { content, actor, now, editId }) => {
+    contentBody(content, before.artifactType);
+    const { writeHash: _writeHash, editRef: _editRef, ...previous } = before;
+    const data = await persist(db, scope, {
+      ...previous,
+      storageId: head.artifact_id,
+      revision: before.revision + 1,
+      content,
+      contentHash: digest(content),
+      editedBy: actor.userId,
+      editedByName: actor.displayName ?? '',
+      editOrigin: editId ? 'quorum' : 'human',
+      ...(editId ? { editRef: 'qedit:' + editId, collaborationEpoch: ids() } : {}),
+      editedAt: now,
+      updatedAt: now,
+      editRevision: ids(),
+      staleSince: null,
+      staleReason: null,
+      relationships: await relationships(db, scope, head.artifact_id),
+    });
+    if (editId)
+      await derivations.mirror(db, scope, {
+        ...data,
+        logicalKey: artifactLogicalKeyFromRow(head.view),
+      });
+  };
+  const markStale = (db, scope, head, now, staleReason) =>
+    db.query(
+      'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
+      [...scoped(scope), head.artifact_id, { staleSince: now, staleReason }],
+    );
+  const verifyHead = async (db, scope, head, actor, note, now) => {
+    await db.query(
+      'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
+      [
+        ...scoped(scope),
+        head.artifact_id,
+        {
+          verifiedBy: actor.userId,
+          verifiedByName: actor.displayName ?? '',
+          verifiedAt: now,
+          verifyNote: note,
+          staleSince: null,
+          staleReason: null,
+        },
+      ],
+    );
+  };
+  // The controller archives the same heads and code files inside the
+  // transaction that supersedes the run and installs its replacement.
+  async function archiveStageOutputs(db, scope, { stageInstanceIds, restartId, reason, actor }) {
+    const all = await entries(db, scope);
+    const selected = selectCurrentArtifactHeads(
+      all.map((row) => row.view),
+      scope.intentId,
+    ).filter((row) => stageInstanceIds.includes(row.created_by_stage_instance_id));
+    const archivedAt = clock();
+    const snapshots = [];
+    let bytes = 0;
+    // Capture relationships before superseding any head changes current citations.
+    for (const row of selected) {
+      const data = {
+        ...(await load(db, scope, row.vertexId)),
+        storageId: row.vertexId,
+        archivedAt,
+        restartId,
+        restartReason: reason,
+        archivedBy: actor,
+        relationships: await relationships(db, scope, row.vertexId),
+      };
+      bytes += Buffer.byteLength(canonicalJson(data));
+      if (bytes > 32 * 1024 * 1024)
+        throw new PlatformError(
+          'ARTIFACT_RESULT_LIMIT',
+          'Artifact archive snapshots exceed the bounded read limit',
+          413,
+        );
+      snapshots.push(data);
+    }
+    const archived = [];
+    for (const data of snapshots) {
+      const generation = data.generation ?? 1;
+      const version = await checkpoint(db, scope, data, `${data.id}:v${generation}`);
+      await persist(db, scope, {
+        ...data,
+        versionId: version.versionId,
+        revision: data.revision + 1,
+        supersededAt: archivedAt,
+      });
+      archived.push({
+        artifactId: data.id,
+        logicalKey: version.logicalKey,
+        versionId: version.versionId,
+        generation,
+      });
+    }
+    await supersedeCodeFiles(db, scope, {
+      stageInstanceIds,
+      now: archivedAt,
+      restartId,
+      reason,
+      actor,
+    });
+    return archived;
+  }
+
   return Object.freeze({
+    archiveStageOutputs,
+    ...createQuorumEdits({
+      pool,
+      quorum,
+      binding,
+      clock,
+      ids,
+      lockScope,
+      lockEditor,
+      authorizeHeads,
+      currentHead,
+      downstream,
+      changed,
+      appendProcess,
+      applyDocuments: (db, scope, edit, targets, now) =>
+        applyQuorumDocuments(db, scope, edit, targets, {
+          now,
+          ids,
+          load,
+          writeRevision,
+          markStale,
+          verifyHead,
+          appendProcess,
+          changed,
+        }),
+    }),
     async mirrorArtifactDerivations(
       scope,
       { artifactId, logicalKey = null, sourceHash, ownership },
@@ -611,38 +698,14 @@ export function createPostgresArtifactRepository(
             'Artifact changed while saving; retry from the current document',
             409,
           );
-        contentBody(content, before.artifactType);
         const now = clock(),
           reference = artifactLogicalKeyFromRow(head.view);
         const descendants = await downstream(db, scope, reference);
-        const { writeHash: _writeHash, ...previous } = before;
-        await persist(db, scope, {
-          ...previous,
-          storageId: head.artifact_id,
-          revision: before.revision + 1,
-          content,
-          contentHash: digest(content),
-          editedBy: actor.userId,
-          editedByName: actor.displayName ?? '',
-          editOrigin: 'human',
-          editedAt: now,
-          updatedAt: now,
-          editRevision: ids(),
-          staleSince: null,
-          staleReason: null,
-          relationships: await relationships(db, scope, head.artifact_id),
-        });
+        await writeRevision(db, scope, head, before, { content, actor, now });
         for (const descendant of descendants) {
           const target = headFor(all, scope, descendant.id);
           if (!target) throw conditionalFailure('Downstream artifact changed during editing');
-          await db.query(
-            'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
-            [
-              ...scoped(scope),
-              target.artifact_id,
-              { staleSince: now, staleReason: `edit:${reference}:${now}` },
-            ],
-          );
+          await markStale(db, scope, target, now, `edit:${reference}:${now}`);
         }
         let steering = null;
         if (meta.status === 'WAITING') {
@@ -687,21 +750,7 @@ export function createPostgresArtifactRepository(
         const { head, before } = await humanArtifact(db, scope, artifactId, actor, false);
         const now = clock(),
           reference = artifactLogicalKeyFromRow(head.view);
-        await db.query(
-          'UPDATE artifact_heads SET data=data||$4::jsonb WHERE project_id=$1 AND intent_id=$2 AND artifact_id=$3',
-          [
-            ...scoped(scope),
-            head.artifact_id,
-            {
-              verifiedBy: actor.userId,
-              verifiedByName: actor.displayName ?? '',
-              verifiedAt: now,
-              verifyNote: note,
-              staleSince: null,
-              staleReason: null,
-            },
-          ],
-        );
+        await verifyHead(db, scope, head, actor, note, now);
         await changed(
           db,
           scope,
@@ -1063,7 +1112,6 @@ export function createPostgresArtifactRepository(
           before.contentHash !== expectedHash
         )
           throw conditionalFailure('Artifact changed or is outside the requested intent');
-        contentBody(content, before.artifactType);
         const now = clock();
         const { writeHash: _writeHash, ...previous } = before;
         const data = await persist(db, scope, {
@@ -1138,59 +1186,7 @@ export function createPostgresArtifactRepository(
           )
             throw conditionalFailure('Loop-back stages must belong to the owned lane and section');
         }
-        const all = await entries(db, scope);
-        const selected = selectCurrentArtifactHeads(
-          all.map((row) => row.view),
-          scope.intentId,
-        ).filter((row) => stageInstanceIds.includes(row.created_by_stage_instance_id));
-        const archivedAt = clock();
-        const snapshots = [];
-        let bytes = 0;
-        // Capture relationships before superseding any head changes current citations.
-        for (const row of selected) {
-          const data = {
-            ...(await load(db, scope, row.vertexId)),
-            storageId: row.vertexId,
-            archivedAt,
-            restartId,
-            restartReason: reason,
-            archivedBy: actor,
-            relationships: await relationships(db, scope, row.vertexId),
-          };
-          bytes += Buffer.byteLength(canonicalJson(data));
-          if (bytes > 32 * 1024 * 1024)
-            throw new PlatformError(
-              'ARTIFACT_RESULT_LIMIT',
-              'Artifact archive snapshots exceed the bounded read limit',
-              413,
-            );
-          snapshots.push(data);
-        }
-        const archived = [];
-        for (const data of snapshots) {
-          const generation = data.generation ?? 1;
-          const version = await checkpoint(db, scope, data, `${data.id}:v${generation}`);
-          await persist(db, scope, {
-            ...data,
-            versionId: version.versionId,
-            revision: data.revision + 1,
-            supersededAt: archivedAt,
-          });
-          archived.push({
-            artifactId: data.id,
-            logicalKey: version.logicalKey,
-            versionId: version.versionId,
-            generation,
-          });
-        }
-        await supersedeCodeFiles(db, scope, {
-          stageInstanceIds,
-          now: archivedAt,
-          restartId,
-          reason,
-          actor,
-        });
-        return archived;
+        return archiveStageOutputs(db, scope, { stageInstanceIds, restartId, reason, actor });
       });
     },
     async pinArtifactReference(scope, input, { actorId } = {}) {

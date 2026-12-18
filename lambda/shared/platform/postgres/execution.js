@@ -1,8 +1,8 @@
+import { createIssueSource } from './intent-issue-source.js';
 import { randomUUID, createHash } from 'node:crypto';
 import {
   buildExecutionMeta,
   buildStageRow,
-  buildHumanTaskRow,
   buildEventRow,
   buildOutputRow,
   buildMetricRow,
@@ -18,7 +18,10 @@ import {
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { inventoryScopes, authScopeKey } from '../../agent-auth-inventory.js';
 import { transaction } from './database.js';
-import { createStageLifecycleRepository } from './stage-lifecycle.js';
+import { createIntentWorkflowRepository } from './intent-workflow.js';
+import { createHumanTaskRepository } from './human-tasks.js';
+import { checkEditWindow } from './quorum-state.js';
+import { createStageLifecycleRepository, stageOwnerHash } from './stage-lifecycle.js';
 import { createUnitRepository } from './unit-repository.js';
 import { requireSpaceAccess } from './access.js';
 import { validateBusinessDraft } from '../../business-draft.js';
@@ -36,7 +39,16 @@ const clean = (input) => JSON.parse(JSON.stringify(input));
 
 export function createPostgresExecutionRepository(
   pool,
-  { binding, clock = () => new Date().toISOString(), ids = randomUUID },
+  {
+    binding,
+    library,
+    roles,
+    archiveStageOutputs,
+    blobs,
+    intentLaunch,
+    clock = () => new Date().toISOString(),
+    ids = randomUUID,
+  },
 ) {
   const getExecution = async (executionId, _options, db = pool) =>
     value(
@@ -76,6 +88,19 @@ export function createPostgresExecutionRepository(
     ]);
     return clean(item);
   };
+  const ownedStage = async (db, meta, ownership) => {
+    for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
+      requireIdentifier(ownership[name], name);
+    const stage = await read(meta.executionId, `STAGE#${ownership.stageInstanceId}`, db);
+    if (
+      !active(meta) ||
+      meta.orchestratorRunId !== ownership.orchestratorRunId ||
+      stage?.callbackClosed ||
+      stage?.stageCallbackId !== ownership.stageCallbackId
+    )
+      throw conditionalFailure();
+    return stage;
+  };
   const lock = async (db, executionId, ownership) => {
     const row = value(
       (
@@ -86,19 +111,10 @@ export function createPostgresExecutionRepository(
     );
     if (!row) throw conditionalFailure('Execution does not exist');
     assertExecutionPlatform(row, binding);
-    if (ownership) {
-      for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
-        requireIdentifier(ownership[name], name);
-      const stage = await read(executionId, `STAGE#${ownership.stageInstanceId}`, db);
-      if (
-        !active(row) ||
-        row.orchestratorRunId !== ownership.orchestratorRunId ||
-        stage?.stageCallbackId !== ownership.stageCallbackId
-      )
-        throw conditionalFailure();
-    }
+    if (ownership) await ownedStage(db, row, ownership);
     return row;
   };
+  const issueSource = createIssueSource({ pool, intentLaunch, read, lock, put });
   const indexedMeta = (meta) => {
     const { GSI3PK: _pk, GSI3SK: _sk, ...rest } = meta;
     return {
@@ -186,12 +202,7 @@ export function createPostgresExecutionRepository(
     async createBusinessDraft({ projectId, userId, input }) {
       const invalid = validateBusinessDraft(input);
       if (invalid) throw new PlatformError('INVALID_DRAFT', invalid.error);
-      if (input.source != null)
-        throw new PlatformError(
-          'TRACKER_SOURCE_UNAVAILABLE',
-          'Tracker source binding has not been ported',
-          501,
-        );
+      const pin = await issueSource.prepare({ projectId, userId, input });
       const id = ids();
       const item = buildExecutionMeta({
         executionId: id,
@@ -200,6 +211,7 @@ export function createPostgresExecutionRepository(
         platform: binding,
         status: 'DRAFT',
         configurationPending: true,
+        source: pin?.source,
         title: input.title?.trim() || null,
         prompt: input.prompt?.trim() || null,
         draftSetup: input.draftSetup,
@@ -215,7 +227,9 @@ export function createPostgresExecutionRepository(
         ).rows[0];
         if (project?.data.kind !== 'v2')
           throw new PlatformError('INVALID_PROJECT_KIND', 'Project is not a v2 project');
-        return insertExecution(db, item);
+        const saved = await insertExecution(db, item);
+        await issueSource.save(db, saved, pin);
+        return saved;
       });
     },
     async updateBusinessDraft({ projectId, intentId, userId, input }) {
@@ -226,12 +240,7 @@ export function createPostgresExecutionRepository(
           'Read the draft before editing it',
           428,
         );
-      if (input.source != null)
-        throw new PlatformError(
-          'TRACKER_SOURCE_UNAVAILABLE',
-          'Tracker source binding has not been ported',
-          501,
-        );
+      const pin = await issueSource.prepare({ projectId, intentId, userId, input });
       for (const field of ['title', 'prompt'])
         if (input[field] !== undefined && input[field] !== null && typeof input[field] !== 'string')
           throw new PlatformError('INVALID_DRAFT', `${field} must be text or null`);
@@ -249,13 +258,15 @@ export function createPostgresExecutionRepository(
         if ((before.draftRevision ?? 0) !== input.ifDraftRevision)
           throw conditionalFailure('Draft changed; reload before saving');
         const fields = Object.fromEntries(
-          ['title', 'prompt', 'source']
+          ['title', 'prompt']
             .filter((key) => input[key] !== undefined)
             .map((key) => [key, input[key]]),
         );
         const next = { ...before, ...fields, draftRevision: input.ifDraftRevision + 1 };
         if (!next.title?.trim() && !next.prompt?.trim())
           throw new PlatformError('INVALID_DRAFT', 'A title or prompt is required');
+        if (pin !== undefined) next.source = pin?.source ?? null;
+        await issueSource.save(db, next, pin);
         return saveMeta(db, indexedMeta(next));
       });
     },
@@ -273,6 +284,21 @@ export function createPostgresExecutionRepository(
       return transaction(pool, async (db) => {
         const before = await lock(db, input.executionId, input.ownership);
         if (
+          (['CREATED', 'RUNNING'].includes(input.status) && input.status !== before.status) ||
+          (input.orchestratorRunId != null && input.orchestratorRunId !== before.orchestratorRunId)
+        )
+          await checkEditWindow(db, before);
+        // A worker may repeat its progress update after a park or resume.
+        // Only the gate transactions can change the execution's wait.
+        if (
+          input.ownership &&
+          ((input.status !== undefined && input.status !== before.status) ||
+            (input.pendingHumanTaskId !== undefined &&
+              input.pendingHumanTaskId !== (before.pendingHumanTaskId ?? null)) ||
+            (input.resumeRequired !== undefined && before.resumeRequired != null))
+        )
+          throw conditionalFailure('Worker cannot change the execution wait');
+        if (
           (input.fromStatus != null && before.status !== input.fromStatus) ||
           (input.ifOrchestratorRunId != null &&
             before.orchestratorRunId !== input.ifOrchestratorRunId) ||
@@ -289,7 +315,13 @@ export function createPostgresExecutionRepository(
         return saveMeta(db, indexedMeta({ ...before, ...fields }));
       });
     },
-    async claimStageAttempt({ executionId, ownership, stageId = null, phase = null }) {
+    async claimStageAttempt({
+      executionId,
+      ownership,
+      stageId = null,
+      phase = null,
+      ifStageCallbackId,
+    }) {
       for (const name of ['orchestratorRunId', 'stageInstanceId', 'stageCallbackId'])
         requireIdentifier(ownership?.[name], name);
       return transaction(pool, async (db) => {
@@ -297,7 +329,12 @@ export function createPostgresExecutionRepository(
         if (!active(meta) || meta.orchestratorRunId !== ownership.orchestratorRunId)
           throw conditionalFailure();
         const before = await read(executionId, `STAGE#${ownership.stageInstanceId}`, db);
-        if (before?.state === 'RUNNING' && before.stageCallbackId !== ownership.stageCallbackId)
+        if (
+          before?.stageCallbackId !== ownership.stageCallbackId &&
+          (before?.state === 'RUNNING' ||
+            (ifStageCallbackId !== undefined &&
+              (before?.stageCallbackId ?? null) !== ifStageCallbackId))
+        )
           throw conditionalFailure();
         await put(db, {
           ...before,
@@ -318,11 +355,17 @@ export function createPostgresExecutionRepository(
         throw conditionalFailure('Stage scope mismatch');
       const item = buildStageRow({ ...input, now: clock() });
       return transaction(pool, async (db) => {
-        await lock(db, input.executionId, ownership);
-        return put(db, {
-          ...item,
-          ...(ownership ? { orchestratorRunId: ownership.orchestratorRunId } : {}),
-        });
+        const meta = await lock(db, input.executionId);
+        if (ownership) {
+          const before = await ownedStage(db, meta, ownership);
+          const attempt = before.attempt ?? 0;
+          if (input.attempt !== undefined && input.attempt !== attempt)
+            throw conditionalFailure('Stage attempt changed');
+          item.attempt = attempt;
+          item.orchestratorRunId = ownership.orchestratorRunId;
+          item.stageCallbackId = ownership.stageCallbackId;
+        }
+        return put(db, item);
       });
     },
     async updateStageState(input) {
@@ -379,116 +422,23 @@ export function createPostgresExecutionRepository(
         });
       });
     },
-    async createHumanTask({ ownership, orchestratorRunId, ifOrchestratorRunId, ...input }) {
-      if (ownership && input.stageInstanceId !== ownership.stageInstanceId)
-        throw conditionalFailure('Gate stage scope mismatch');
-      const item = buildHumanTaskRow({
-        ...input,
-        humanTaskId: input.humanTaskId ?? ids(),
-        now: clock(),
-      });
-      const runId = ownership?.orchestratorRunId ?? ifOrchestratorRunId ?? orchestratorRunId;
-      return transaction(pool, async (db) => {
-        const meta = await lock(db, input.executionId, ownership);
-        if (runId && (meta.orchestratorRunId !== runId || !active(meta)))
-          throw conditionalFailure();
-        if (runId) item.orchestratorRunId = runId;
-        if (ownership) {
-          item.stageCallbackId = ownership.stageCallbackId;
-          const stage = await read(input.executionId, `STAGE#${input.stageInstanceId}`, db);
-          await put(db, {
-            ...stage,
-            state: 'WAITING_FOR_HUMAN',
-            ...executionTypeStateIndex({
-              executionId: input.executionId,
-              type: 'STAGE',
-              state: 'WAITING_FOR_HUMAN',
-              id: input.stageInstanceId,
-            }),
-            pendingHumanTaskId: item.humanTaskId,
-            parkedAt: clock(),
-            updatedAt: clock(),
-          });
-        }
-        await put(db, item, true);
-        if ((ownership && !input.unitSlug) || (orchestratorRunId && !input.laneGate))
-          await saveMeta(
-            db,
-            indexedMeta({ ...meta, status: 'WAITING', pendingHumanTaskId: item.humanTaskId }),
-          );
-        return clean(item);
-      });
-    },
-    async answerHumanTask(input) {
-      requireFields(input, [
-        'executionId',
-        'humanTaskId',
-        'status',
-        'answer',
-        'answeredBy',
-        'answeredByName',
-        'ifOrchestratorRunId',
-        'ifStageCallbackId',
-        'ifStageAttempt',
-        'stageInstanceId',
-      ]);
-      if (!['answered', 'approved', 'rejected'].includes(input.status))
-        throw new PlatformError('INVALID_ANSWER_STATUS', 'Unsupported human-task answer status');
-      return transaction(pool, async (db) => {
-        const meta = await lock(db, input.executionId);
-        const gate = await read(input.executionId, `HUMAN#${input.humanTaskId}`, db);
-        if (!gate || gate.status !== 'pending') return null;
-        const runId = input.ifOrchestratorRunId ?? gate.orchestratorRunId;
-        if (runId && (meta.orchestratorRunId !== runId || !active(meta))) return null;
-        if (input.stageInstanceId && input.stageInstanceId !== gate.stageInstanceId) return null;
-        const callback = input.ifStageCallbackId ?? gate.stageCallbackId;
-        if (callback || input.ifStageAttempt !== undefined) {
-          const stage = await read(input.executionId, `STAGE#${gate.stageInstanceId}`, db);
-          if (
-            !stage ||
-            (callback && stage.stageCallbackId !== callback) ||
-            (input.ifStageAttempt !== undefined && (stage.attempt ?? 0) !== input.ifStageAttempt)
-          )
-            return null;
-        }
-        const updated = {
-          ...gate,
-          status: input.status,
-          answer: input.answer ?? null,
-          answeredBy: input.answeredBy ?? null,
-          answeredByName: input.answeredByName ?? null,
-          answeredAt: clock(),
-          ...executionTypeStateIndex({
-            executionId: input.executionId,
-            type: 'HUMAN',
-            state: input.status,
-            id: input.humanTaskId,
-          }),
-        };
-        await put(db, updated);
-        if (runId)
-          await db.query(
-            'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',
-            [
-              `answer:${input.executionId}:${input.humanTaskId}`,
-              input.executionId,
-              runId,
-              'human-task-answered',
-              {
-                humanTaskId: input.humanTaskId,
-                runId,
-                stageInstanceId: gate.stageInstanceId,
-                stageCallbackId: gate.stageCallbackId ?? null,
-              },
-            ],
-          );
-        return clean(updated);
-      });
-    },
     appendEvent: appendRecord(buildEventRow, 'eventId'),
     recordMetric: appendRecord(buildMetricRow, 'metricId'),
     recordGraphRead: appendRecord(buildGraphReadRow, 'readId'),
-    recordSensorRun: appendRecord(buildSensorRow, 'sensorRunId'),
+    async recordSensorRun({ ownership, plane, applicability, ...input }) {
+      if (ownership && input.stageInstanceId !== ownership.stageInstanceId)
+        throw conditionalFailure('Sensor stage scope mismatch');
+      const item = buildSensorRow({ ...input, sensorRunId: ids(), now: clock() });
+      return transaction(pool, async (db) => {
+        const meta = await lock(db, input.executionId);
+        if (ownership) {
+          const stage = await ownedStage(db, meta, ownership);
+          item.attempt = stage.attempt ?? 0;
+          item.ownerHash = stageOwnerHash(ownership);
+        }
+        return put(db, { ...item, plane, applicability }, true);
+      });
+    },
     async appendOutput({ ownership, ...input }) {
       return transaction(pool, async (db) => {
         const meta = await lock(db, input.executionId, ownership);
@@ -689,7 +639,7 @@ export function createPostgresExecutionRepository(
     },
     async listQuorumEdits(executionId) {
       const { rows } = await pool.query(
-        "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%' ORDER BY record_key",
+        "SELECT data-'traceparent' AS data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%' ORDER BY record_key",
         [requireIdentifier(executionId, 'executionId')],
       );
       return rows.map(value);
@@ -700,7 +650,7 @@ export function createPostgresExecutionRepository(
         const meta = await getExecution(executionId, undefined, db);
         const { rows } = await db.query(
           `WITH selected AS (
-            SELECT data,record_key FROM process_records WHERE execution_id=$1
+            SELECT data-'traceparent' AS data,record_key FROM process_records WHERE execution_id=$1
               AND ($2 OR record_key NOT LIKE 'OUTPUT#%') ORDER BY record_key LIMIT 10001
           ), bounded AS (
             SELECT *,count(*) OVER() AS count,sum(octet_length(data::text)) OVER() AS bytes FROM selected
@@ -751,6 +701,38 @@ export function createPostgresExecutionRepository(
   };
   return Object.freeze({
     ...repo,
+    intentWorkflow: createIntentWorkflowRepository({
+      issueSource,
+      blobs,
+      binding,
+      roles,
+      insertExecution,
+      inventory,
+      archiveStageOutputs,
+      intentLaunch,
+      pool,
+      library,
+      clock,
+      ids,
+      read,
+      put,
+      lock,
+      saveMeta: (db, meta) => saveMeta(db, indexedMeta(meta)),
+    }),
+    ...createHumanTaskRepository({
+      getExecution,
+      intentLaunch,
+      library,
+      roles,
+      pool,
+      clock,
+      ids,
+      read,
+      put,
+      lock,
+      active,
+      saveMeta: (db, meta) => saveMeta(db, indexedMeta(meta)),
+    }),
     ...createStageLifecycleRepository({ pool, clock, read, put, lock }),
     ...createUnitRepository({ pool, clock, read, put, lock }),
   });

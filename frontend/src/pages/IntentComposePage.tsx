@@ -19,7 +19,7 @@ import {
   type IntentGitSelection,
 } from '@/components/intent/IntentGitConfiguration';
 import { ApiError } from '@/services/api';
-import { uploadAttachment } from '@/services/attachment-upload';
+import { uploadAttachment, type AttachmentUpload } from '@/services/attachment-upload';
 import {
   attachmentType,
   MAX_ATTACHMENTS,
@@ -102,6 +102,10 @@ function IntentComposePageContent() {
       : null;
   const displayedIntent = intent ?? createdIntent;
   const executionReason = intentExecutionDisabledReason(displayedIntent);
+  const hosted = displayedIntent?.hostedCopilot;
+  const uploadsEnabled = hosted
+    ? project?.intentAttachmentUploads === true
+    : project?.intentAttachmentUploads !== false;
   const readOnly =
     spaceReadOnly || advancing || changingSource || displayedIntent?.readOnly === true;
   const [wizardStep, setWizardStep] = useState(routeState?.wizardStep === 1 ? 1 : 2);
@@ -135,7 +139,7 @@ function IntentComposePageContent() {
   useEffect(() => setTrackerImportBusy(false), [intentId]);
   const [removingAttachmentId, setRemovingAttachmentId] = useState<string | null>(null);
   // The shared capability read; the New Intent page usually started it already.
-  const capabilities = useProjectCapabilities(executionReason ? undefined : projectId);
+  const capabilities = useProjectCapabilities(executionReason || hosted ? undefined : projectId);
   const agentCapabilities: AgentCapabilities | null = executionReason
     ? null
     : (capabilities.data ?? null);
@@ -154,7 +158,8 @@ function IntentComposePageContent() {
   // (the re-read while `refreshing`, or the one after a save dropped the
   // answer) can report a CLI unavailable that an earlier one offered, and a
   // start with it would be refused by the server.
-  const selectedCli = chosenCli && cliAvailableIn(agentCapabilities, chosenCli) ? chosenCli : null;
+  const selectedCli =
+    !hosted && chosenCli && cliAvailableIn(agentCapabilities, chosenCli) ? chosenCli : null;
   const [releaseSelectionFallback, setReleaseSelectionFallback] = useState(
     Boolean(
       (location.state as { releaseSelectionFallback?: boolean } | null)?.releaseSelectionFallback,
@@ -350,7 +355,7 @@ function IntentComposePageContent() {
     };
   }, [projectId, intentId, loadedIntentId]);
 
-  const uploadFile = (upload: { url: string; fields: Record<string, string> }, file: File) =>
+  const uploadFile = (upload: AttachmentUpload, file: File) =>
     uploadAttachment(upload, file, new AbortController().signal, setUploadProgress).catch(
       (cause) => {
         throw new Error(`Failed to upload ${file.name}`, { cause });
@@ -411,6 +416,16 @@ function IntentComposePageContent() {
             if (!(releaseError instanceof ApiError && releaseError.status === 404)) unreleased += 1;
           }
         }
+        if (hosted) {
+          const refreshed = await intentsService.attachments(projectId, intentId);
+          setAttachments(refreshed.attachments);
+          setAttachmentRevision(refreshed.attachmentRevision);
+          const saved = new Set(refreshed.attachments.map((file) => file.attachmentId));
+          if (uploads.every((file) => saved.has(file.attachmentId))) {
+            setUploadProgress(null);
+            return;
+          }
+        }
         const rejected = results.find(
           (result): result is PromiseRejectedResult => result.status === 'rejected',
         );
@@ -466,7 +481,14 @@ function IntentComposePageContent() {
 
   useEffect(() => {
     const files = routeState?.incomingFiles;
-    if (!draftReady || !intent || incomingFilesStarted.current || !files?.length) return;
+    if (
+      !draftReady ||
+      !intent ||
+      (hosted && projectLoading) ||
+      incomingFilesStarted.current ||
+      !files?.length
+    )
+      return;
     incomingFilesStarted.current = true;
     const state = { ...location.state };
     delete state.incomingFiles;
@@ -474,10 +496,15 @@ function IntentComposePageContent() {
       replace: true,
       state,
     });
+    if (!uploadsEnabled) {
+      setAttachmentError('File uploads are unavailable for this draft.');
+      setWizardStep(1);
+      return;
+    }
     void handleAttachmentPick(files);
     // The handler uses the current draft and attachment revision at the first ready render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftReady, intent]);
+  }, [draftReady, intent, hosted, projectLoading, uploadsEnabled]);
 
   // Seed the CRDT from the persisted row once synced (no-op if peers already
   // populated it).
@@ -561,10 +588,17 @@ function IntentComposePageContent() {
         setError('Choose the output language again: the server did not accept the last one.');
         return;
       }
-      if (!selectedCli) return;
-      await intentsService.start(projectId, intentId, {
-        agentCli: selectedCli,
-      });
+      if (hosted) {
+        const latest = await intentsService.draftEditState(projectId, intentId);
+        if (latest.status !== 'DRAFT') throw new Error('This intent has already started.');
+        await intentsService.start(projectId, intentId, {
+          agentCli: 'copilot',
+          ifDraftRevision: latest.draftRevision,
+        });
+      } else {
+        if (!selectedCli) return;
+        await intentsService.start(projectId, intentId, { agentCli: selectedCli });
+      }
       // IntentProvider stays mounted across /compose -> /intent and is keyed
       // by the same ids. Refresh it before navigation so IntentView never sees
       // the cached DRAFT and redirects back to compose.
@@ -755,6 +789,7 @@ function IntentComposePageContent() {
             <AttachmentPicker
               files={attachments.map((attachment) => ({
                 ...attachment,
+                previewSupported: !hosted || attachment.mimeType !== 'image/svg+xml',
                 description: attachment.source ? 'From source issue' : undefined,
               }))}
               disabled={configurationDisabled || trackerImportBusy}
@@ -762,13 +797,20 @@ function IntentComposePageContent() {
               progress={uploadProgress}
               removingId={removingAttachmentId}
               error={attachmentError}
-              onPick={handleAttachmentPick}
+              onPick={uploadsEnabled ? handleAttachmentPick : undefined}
               getFileUrl={(attachmentId, preview) =>
                 intentsService.attachmentDownload(projectId!, intentId!, attachmentId, preview)
               }
               onRemove={removeAttachment}
             >
-              {intent?.source && projectId && intentId && (
+              {hosted && (intent?.source || attachments.length > 0) && (
+                <p className="text-xs text-muted-foreground">
+                  Review attachments before starting. Copilot can read UTF-8 text, extract text and
+                  tables from PDF, DOCX and XLSX files, and view PNG, JPEG or WebP images up to 1
+                  MB. Scanned pages need a text layer.
+                </p>
+              )}
+              {intent?.source && intent.id === intentId && projectId && intentId && (
                 <TrackerAttachmentImport
                   key={`${intentId}:${intent.source.bindingId}:${intent.source.resourceId}`}
                   projectId={projectId}
@@ -780,7 +822,14 @@ function IntentComposePageContent() {
                       } | null
                     )?.importTrackerAttachments,
                   )}
-                  disabled={readOnly || starting || uploadProgress !== null}
+                  disabled={
+                    readOnly ||
+                    starting ||
+                    Boolean(routeState?.incomingFiles?.length) ||
+                    uploadProgress !== null ||
+                    removingAttachmentId !== null ||
+                    Boolean(executionReason)
+                  }
                   onAutoImportStarted={() => {
                     const state = { ...location.state };
                     delete state.importTrackerAttachments;
@@ -805,17 +854,24 @@ function IntentComposePageContent() {
           </div>
 
           <div className="space-y-4" hidden={wizardStep !== 2}>
-            <IntentAgentPicker
-              agentCapabilities={agentCapabilities}
-              capabilitiesLoading={capabilitiesLoading}
-              capabilitiesError={capabilitiesError}
-              native={native}
-              selectedCli={selectedCli}
-              recommendedCli={project.agentCli}
-              disabled={configurationDisabled}
-              onSelect={setSelectedCli}
-              onAddCredential={() => navigate('/account/settings')}
-            />
+            {hosted ? (
+              <p className="text-sm">
+                This intent will run with your connected GitHub Copilot account using{' '}
+                <strong>{hosted.model}</strong>.
+              </p>
+            ) : (
+              <IntentAgentPicker
+                agentCapabilities={agentCapabilities}
+                capabilitiesLoading={capabilitiesLoading}
+                capabilitiesError={capabilitiesError}
+                native={native}
+                selectedCli={selectedCli}
+                recommendedCli={project.agentCli}
+                disabled={configurationDisabled}
+                onSelect={setSelectedCli}
+                onAddCredential={() => navigate('/account/settings')}
+              />
+            )}
 
             {(configurationPending || editingVersion) && intent && (
               <IntentInitialConfiguration
@@ -855,17 +911,19 @@ function IntentComposePageContent() {
                         intent?.methodologyRelease?.releaseId ??
                         'Platform default'}
                     </p>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      aria-label="Edit AI-DLC version"
-                      title="Edit AI-DLC version"
-                      disabled={configurationDisabled}
-                      onClick={() => setEditingVersion(true)}
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
+                    {!hosted && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        aria-label="Edit AI-DLC version"
+                        title="Edit AI-DLC version"
+                        disabled={configurationDisabled}
+                        onClick={() => setEditingVersion(true)}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </div>
                 )}
                 {native && (
@@ -892,7 +950,7 @@ function IntentComposePageContent() {
                     expanded={showGridEditor}
                     onExpandedChange={setShowGridEditor}
                     composer={
-                      projectId && intentId
+                      !hosted && projectId && intentId
                         ? {
                             projectId,
                             intentId,
@@ -962,7 +1020,12 @@ function IntentComposePageContent() {
               </div>
             )}
           </div>
-          {wizardStep === 3 && intent && (
+          {wizardStep === 3 && hosted && (
+            <p className="text-sm">
+              Hosted intents use the repository settings saved with this draft.
+            </p>
+          )}
+          {wizardStep === 3 && intent && !hosted && (
             <IntentGitConfiguration
               project={project}
               intent={intent}
@@ -992,7 +1055,7 @@ function IntentComposePageContent() {
             hasDescription={Boolean(displayedPrompt.trim())}
             configurationPending={configurationPending}
             editingVersion={editingVersion}
-            selectedCli={selectedCli}
+            selectedCli={hosted ? 'copilot' : selectedCli}
             native={native}
             scope={scope}
             previewErrors={previewErrors}

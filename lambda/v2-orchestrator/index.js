@@ -112,7 +112,6 @@ import {
 import { sdkTarget, stopSession as stopSharedSession } from '../shared/runtime-session.js';
 import {
   awaitEngineGate,
-  parseChoice,
   runParallelSection,
   validateFanoutOverrides,
   defaultSkeletonFor,
@@ -129,7 +128,13 @@ import {
   releaseUnusedGateCallback,
   unparkGate,
 } from './gate-callback.js';
-import { OVERRIDE_REASON_MAX } from '../shared/gate-answer.js';
+import {
+  validationChoice,
+  approvalLearning,
+  buildOverrideEvidence,
+  learningRitualEnabled,
+  stageApprovalDetail,
+} from '../shared/validation-approval.js';
 import { intentSessionIdFor } from '../shared/runtime-session-ids.js';
 import {
   RUNTIME_MCP_GATEWAY_ONLY,
@@ -172,7 +177,6 @@ const DURABLE_EXECUTION_TIMEOUT_SECONDS = () =>
   Number(process.env.DURABLE_EXECUTION_TIMEOUT_SECONDS || 31622400);
 const DURABLE_GATE_DEADLINE_MARGIN_SECONDS = () =>
   Number(process.env.DURABLE_GATE_DEADLINE_MARGIN_SECONDS || 300);
-const MAX_STAGE_APPROVAL_DETAIL_BYTES = 300 * 1024;
 // Statuses that mean this run is over, checked by a waived construction gate
 // because it opens no gate row for `supersedeHumanTask` to reach. Cancel writes
 // CANCELLED. Delete removes the whole EXEC# partition instead, so a missing META
@@ -1946,7 +1950,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           // stages for a question with no decision content. Only release mode
           // with `learnings: on` runs it, and only a gated stage — a stage with
           // no human gate has nowhere to ask, which matches upstream.
-          const learningsRitual = stage.policy?.learnings === 'on';
+          const learningsRitual = learningRitualEnabled(stage.policy);
           // The candidate lookup reads CONSISTENTLY and reports a failed read as
           // such. An unread list is not an empty one: the waiver below halts on
           // a candidate, so a swallowed read error would waive the gate that was
@@ -2270,25 +2274,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
           }
           if (validation.superseded) return { ok: false, reason: 'retired', intentId };
 
-          const gateAnswer = validation.gate?.answer;
-          const invalidOverrideReason =
-            gateOptions.includes('override-and-approve') &&
-            parseChoice(gateAnswer, ['override-and-approve']) === 'override-and-approve' &&
-            !gateOverrideReason(gateAnswer);
-          const answered =
-            (invalidOverrideReason ? 'request-changes' : parseChoice(gateAnswer, gateOptions)) ??
-            (validation.gate?.status === 'approved' && gateOptions.includes('approve')
-              ? 'approve'
-              : validation.gate?.status === 'rejected'
-                ? 'request-changes'
-                : // An unparseable answer falls back to the safest option the
-                  // gate actually offered: approve when nothing blocks (today's
-                  // behaviour), otherwise the re-run. A blocked gate NEVER
-                  // degrades into an approval — the `approved` status of a gate
-                  // whose option list has no `approve` is an answer the
-                  // engine cannot interpret, and re-running the stage is the only
-                  // safe reading of it.
-                  (gateOptions.find((option) => option === 'approve') ?? 'request-changes'));
+          const answered = validationChoice(validation.gate, gateOptions);
           // The loop-back is neither an approval nor a revision of THIS stage: it
           // sends the run back to the stage that produced the code. Handled before
           // either of those paths so nothing downstream of an approve/reject runs.
@@ -2401,79 +2387,21 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
                 const row = await store.getStage(executionId, stage.stageInstanceId, {
                   consistentRead: true,
                 });
-                const codes = overridable.map((item) => item.code);
-                // The human's stated reason, on the receipt and the audit event.
-                // Tolerant: an answer without one records null rather than
-                // refusing the override (the review UI requires it).
-                const reason = gateOverrideReason(validation.gate?.answer);
-                // Keep sensor overrides in their own receipt; stage approval
-                // records its override details alongside the approved inputs below.
-                const codesByKind = new Map();
-                for (const item of overridable) {
-                  const itemKind = item.receiptKind ?? 'sensor-override';
-                  codesByKind.set(itemKind, [...(codesByKind.get(itemKind) ?? []), item.code]);
-                }
-                const kind = [...codesByKind.keys()][0] ?? 'sensor-override';
-                // Upstream records a dedicated audit row when a human overrides a
-                // BLOCKING sensor verdict, naming the sensors, their results and
-                // the reasons (upstream §2.6). Reproduced verbatim as a structured
-                // sub-object rather than prose, so an auditor can query it. Absent
-                // when the override was of something other than a sensor, which is
-                // how "was a sensor overridden here?" stays answerable.
-                const overriddenSensors = overridable
-                  .filter((item) => item.code === 'sensor_gate_blocking')
-                  .map((item) => ({
-                    sensorId: item.detail?.sensorId ?? null,
-                    result: item.detail?.result ?? null,
-                    reason: item.detail?.reason ?? null,
-                  }))
-                  .filter((item) => item.sensorId);
-                const blockingSensorOverride = overriddenSensors.length
-                  ? {
-                      blockingSensorOverride: true,
-                      sensorIds: overriddenSensors.map((item) => item.sensorId),
-                      sensors: overriddenSensors,
-                    }
-                  : {};
-                stageApprovalOverride = codesByKind.has('stage-approval')
-                  ? {
-                      findingCodes: codesByKind.get('stage-approval'),
-                      reason,
-                    }
-                  : null;
-                for (const [receiptKind, kindCodes] of codesByKind) {
-                  if (receiptKind === 'stage-approval') continue;
+                const evidence = buildOverrideEvidence(validation.gate, stage.stageId, overridable);
+                for (const receipt of evidence.receipts) {
                   await store.putReceipt({
                     executionId,
-                    kind: receiptKind,
+                    ...receipt,
                     stageInstanceId: stage.stageInstanceId,
                     attempt: Number(row?.attempt ?? 0),
-                    choice: 'override-and-approve',
-                    decidedBy: validation.gate?.answeredBy ?? null,
-                    decidedByName: validation.gate?.answeredByName ?? null,
-                    humanTaskId: validation.gate?.humanTaskId ?? null,
-                    detail: {
-                      findingCodes: kindCodes,
-                      reason,
-                      ...(receiptKind === 'sensor-override' ? blockingSensorOverride : {}),
-                    },
                   });
                 }
                 await store.appendEvent({
                   executionId,
-                  type: 'v2.gate.override',
                   stageInstanceId: stage.stageInstanceId ?? null,
-                  actor: validation.gate?.answeredByName ?? validation.gate?.answeredBy ?? null,
-                  summary: `${validation.gate?.answeredByName || 'Someone'} overrode ${codes.length} blocking finding(s) and approved ${stage.stageId}: ${codes.join(', ')}`,
-                  detail: {
-                    findingCodes: codes,
-                    reason,
-                    receiptKind: kind,
-                    receiptKinds: [...codesByKind.keys()],
-                    ...blockingSensorOverride,
-                  },
+                  ...evidence.event,
                 });
-                return stageApprovalOverride;
+                return evidence.stageApprovalOverride;
               },
             );
           }
@@ -2566,6 +2494,7 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
               'v2.stage.validated',
               `Stage ${stage.stageId} approved by human validation`,
             );
+            const offeredLearning = approvalLearning(validation.gate, learningsRitual);
             // Change control, recording half: the approval FREEZES
             // the fingerprints of what this stage produced. A later stage that
             // consumes one of them compares against this row to decide whether its
@@ -2583,77 +2512,13 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
                   const row = await store.getStage(executionId, stage.stageInstanceId, {
                     consistentRead: true,
                   });
-                  // `producedHeads` is an INTENT-WIDE observation (the container
-                  // reads every current artifact head). A human approving THIS
-                  // stage reviewed only what THIS stage produced, so the approval
-                  // covers that subset alone — otherwise approving stage B would
-                  // silently re-approve stage A's edited output and the next
-                  // consumer's change control would never ask about it. A head with
-                  // no recorded producer (legacy intents) stays in scope, because an
-                  // unattributed artifact cannot be proven to belong elsewhere.
-                  const observedHeads = outcome.result?.producedHeads ?? [];
-                  const stageHeads = observedHeads.filter(
-                    (head) =>
-                      head?.stageInstanceId == null ||
-                      head.stageInstanceId === '' ||
-                      head.stageInstanceId === stage.stageInstanceId,
-                  );
-                  const approvedInputs = stageHeads.map((head) => ({
-                    logicalKey: head.logicalKey,
-                    snapshotHash: head.snapshotHash,
-                  }));
-                  const detail = {
-                    ...stageApprovalOverride,
-                    approvedInputs,
-                    // Upstream mandates a marker string on an autonomous
-                    // completion, so the receipt — not just the timeline — says
-                    // which gates a human actually stood at.
-                    ...(autoApprove ? { autonomous: true, userInput: AUTONOMOUS_GATE_INPUT } : {}),
-                    // Producing-stage and lane attribution for everything the
-                    // decision covers, recorded once rather than per entry.
-                    approvedInputsScope: {
-                      stageInstanceId: stage.stageInstanceId ?? null,
-                      sectionIndex: stageHeads[0]?.sectionIndex ?? null,
-                      unitSlug: stageHeads[0]?.unitSlug ?? null,
-                    },
-                    ...(observedHeads.length > stageHeads.length
-                      ? { observedInputsOutOfScope: observedHeads.length - stageHeads.length }
-                      : {}),
-                    ...(learningsRitual
-                      ? {
-                          learnings: gateLearnings(validation.gate?.answer) ? 'offered' : 'none',
-                        }
-                      : {}),
-                  };
-                  let boundedDetail = detail;
-                  if (
-                    Buffer.byteLength(JSON.stringify(detail), 'utf8') >
-                    MAX_STAGE_APPROVAL_DETAIL_BYTES
-                  ) {
-                    let low = 0;
-                    let high = approvedInputs.length;
-                    while (low <= high) {
-                      const count = Math.floor((low + high) / 2);
-                      const candidate = {
-                        ...detail,
-                        approvedInputs: approvedInputs.slice(0, count),
-                        approvedInputsTruncated: true,
-                        approvedInputsOmitted: approvedInputs.length - count,
-                      };
-                      if (
-                        Buffer.byteLength(JSON.stringify(candidate), 'utf8') <=
-                        MAX_STAGE_APPROVAL_DETAIL_BYTES
-                      ) {
-                        boundedDetail = candidate;
-                        low = count + 1;
-                      } else {
-                        high = count - 1;
-                      }
-                    }
-                    if (boundedDetail === detail) {
-                      throw new Error('stage-approval receipt detail exceeds its safe size limit');
-                    }
-                  }
+                  const boundedDetail = stageApprovalDetail({
+                    stageInstanceId: stage.stageInstanceId,
+                    producedHeads: outcome.result?.producedHeads,
+                    learning: offeredLearning,
+                    autoApprove,
+                    stageApprovalOverride,
+                  });
                   await store.putReceipt({
                     executionId,
                     kind: 'stage-approval',
@@ -2671,7 +2536,6 @@ const handler = async (event, ctx, deps = defaultDeps()) => {
             // The learning itself is written by the container (no Neptune access
             // here). A failure is recorded there and NEVER fails the run — the
             // stage is already approved and the human's decision stands.
-            const offeredLearning = learningsRitual ? gateLearnings(validation.gate?.answer) : '';
             if (offeredLearning) {
               await runtimeStep(
                 ctx,
@@ -3624,24 +3488,6 @@ const nextStageIdAfter = (runStages = [], stage = {}) => {
   );
   if (ix < 0) return null;
   return runStages[ix + 1]?.stageId ?? null;
-};
-
-// The learnings ritual's payload on an approve answer. Tolerant of
-// the shapes the answer endpoint writes, and deliberately strict about emptiness:
-// whitespace is "nothing to add", which is a recorded decision, not a learning.
-// The reason a human gave for `override-and-approve`, bounded like every other
-// free text the engine persists from a gate answer. `null` when absent.
-const gateOverrideReason = (answer) => {
-  const raw = typeof answer === 'string' ? null : (answer?.reason ?? null);
-  const text = String(raw ?? '')
-    .trim()
-    .slice(0, OVERRIDE_REASON_MAX);
-  return text || null;
-};
-
-const gateLearnings = (answer) => {
-  const raw = typeof answer === 'string' ? null : (answer?.learnings ?? answer?.learning ?? null);
-  return String(raw ?? '').trim();
 };
 
 // The artifact TYPES a stage left behind, taken from the container's graph read

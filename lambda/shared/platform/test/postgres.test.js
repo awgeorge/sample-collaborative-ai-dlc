@@ -202,7 +202,10 @@ describe('atomic execution ownership', () => {
     const { rows } = await pool.query('SELECT * FROM workflow_outbox WHERE execution_id=$1', [id]);
     expect(rows).toHaveLength(1);
     expect(rows[0].payload.humanTaskId).toBe(gate.humanTaskId);
-    const batches = await Promise.all([platform.outbox.claim(), platform.outbox.claim()]);
+    const batches = await Promise.all([
+      platform.outbox.claim({ executionId: id }),
+      platform.outbox.claim({ executionId: id }),
+    ]);
     const signals = batches.flat().filter((signal) => signal.executionId === id);
     expect(signals).toHaveLength(1);
     await expect(platform.outbox.acknowledge({ ...signals[0], leaseId: 'old' })).rejects.toThrow(
@@ -210,6 +213,335 @@ describe('atomic execution ownership', () => {
     );
     await platform.outbox.acknowledge(signals[0]);
   });
+  it('reuses a controller gate after a lost checkpoint without overwriting the decision', async () => {
+    const { id, ownership } = await run();
+    const scope = {
+      projectId: `space-${id}`,
+      intentId: id,
+      executionId: id,
+      orchestratorRunId: ownership.orchestratorRunId,
+      stageInstanceId: ownership.stageInstanceId,
+      humanTaskId: 'validation-round-1',
+    };
+    const gate = {
+      ...scope,
+      attempt: 0,
+      kind: 'validation',
+      prompt: 'Approve?',
+      options: ['approve', 'request-changes'],
+    };
+    const open = (overrides = {}) =>
+      platform.controllerActivities.openEngineGate({ ...gate, ...overrides });
+    expect(platform.execution.openEngineGate).toBeUndefined();
+    for (const invalid of [{ status: 'approved' }, { answer: 'approve' }, { ownership }])
+      await expect(open(invalid)).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+    for (const invalid of [
+      { intentId: 'other' },
+      { projectId: 'other' },
+      { orchestratorRunId: 'other' },
+      { attempt: 1 },
+    ])
+      await expect(open(invalid)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    const opened = await Promise.all([open(), open()]);
+    expect(opened).toEqual([
+      { humanTaskId: scope.humanTaskId },
+      { humanTaskId: scope.humanTaskId },
+    ]);
+    const meta = await platform.execution.getExecution(id);
+    expect(meta).toMatchObject({ status: 'WAITING', pendingHumanTaskId: scope.humanTaskId });
+    for (const conflict of [
+      { prompt: 'Changed' },
+      { options: ['approve'] },
+      { humanTaskId: 'another' },
+    ])
+      await expect(open(conflict)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    const answer = await platform.execution.answerHumanTask({
+      executionId: id,
+      humanTaskId: scope.humanTaskId,
+      status: 'approved',
+      answer: 'approve',
+      answeredBy: 'reviewer',
+    });
+    expect(await open()).toEqual(opened[0]);
+    expect(await platform.execution.getExecution(id)).toEqual(meta);
+    expect(await platform.execution.getHumanTask(id, scope.humanTaskId)).toEqual(answer);
+    const result = await platform.controllerActivities.resumeHumanTask(scope);
+    expect(result.gate).toMatchObject({ status: 'approved', answer: 'approve' });
+    expect(await open()).toEqual(opened[0]);
+    expect((await platform.execution.getExecution(id)).status).toBe('RUNNING');
+    expect(await platform.execution.getHumanTask(id, scope.humanTaskId)).toEqual(result.gate);
+  });
+  it.each([false, true])(
+    'retires a gate after the stage attempt changes (answered %s)',
+    async (answered) => {
+      const { id, ownership } = await run();
+      const scope = {
+        projectId: `space-${id}`,
+        intentId: id,
+        executionId: id,
+        orchestratorRunId: ownership.orchestratorRunId,
+        stageInstanceId: ownership.stageInstanceId,
+        humanTaskId: 'validation',
+      };
+      const open = (attempt) =>
+        platform.controllerActivities.openEngineGate({ ...scope, kind: 'validation', attempt });
+      await open(0);
+      const answer = {
+        executionId: id,
+        humanTaskId: scope.humanTaskId,
+        status: 'approved',
+        answer: 'approve',
+      };
+      if (answered) await platform.execution.answerHumanTask(answer);
+      await platform.execution.putStage({
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        stageId: 'plan',
+        state: 'COMPLETED',
+        attempt: 1,
+      });
+      for (const attempt of [0, 1])
+        await expect(open(attempt)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      if (!answered)
+        expect(
+          await platform.execution.answerHumanTask({ ...answer, ifStageAttempt: 1 }),
+        ).toBeNull();
+      await expect(platform.controllerActivities.resumeHumanTask(scope)).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+      expect((await platform.execution.getExecution(id)).status).toBe('WAITING');
+    },
+  );
+  it('commits just one linear wait when a worker and controller park concurrently', async () => {
+    const { id, ownership } = await run();
+    const worker = {
+      executionId: id,
+      ownership,
+      stageInstanceId: ownership.stageInstanceId,
+      humanTaskId: 'worker',
+      kind: 'question',
+    };
+    const controller = {
+      executionId: id,
+      orchestratorRunId: ownership.orchestratorRunId,
+      humanTaskId: 'controller',
+      kind: 'validation',
+    };
+    const results = await Promise.allSettled(
+      [worker, controller].map((task) => platform.execution.createHumanTask(task)),
+    );
+    const [winner] = results.filter((result) => result.status === 'fulfilled');
+    expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
+      { reason: { code: 'CONDITION_FAILED' } },
+    ]);
+    const { humanTaskId } = winner.value;
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: humanTaskId,
+    });
+    const workerWon = humanTaskId === worker.humanTaskId;
+    expect(
+      await platform.execution.getHumanTask(
+        id,
+        workerWon ? controller.humanTaskId : worker.humanTaskId,
+      ),
+    ).toBeNull();
+    expect((await platform.execution.getStage(id, ownership.stageInstanceId)).state).toBe(
+      workerWon ? 'WAITING_FOR_HUMAN' : 'RUNNING',
+    );
+  });
+  it('resumes the saved answer once even when delivery is early or repeated', async () => {
+    const { id, ownership } = await run();
+    const { humanTaskId } = await platform.execution.createHumanTask({
+      executionId: id,
+      stageInstanceId: ownership.stageInstanceId,
+      ownership,
+      kind: 'question',
+    });
+    const input = {
+      projectId: `space-${id}`,
+      intentId: id,
+      executionId: id,
+      humanTaskId,
+      ...ownership,
+    };
+    const resume = (overrides = {}) =>
+      platform.controllerActivities.resumeHumanTask({ ...input, ...overrides });
+    expect(platform.execution.resumeHumanTask).toBeUndefined();
+    expect(await resume()).toEqual({ pending: true });
+    const answer = await platform.execution.answerHumanTask({
+      executionId: id,
+      humanTaskId,
+      status: 'answered',
+      answer: { answers: [{ freeText: 'Use the saved design' }] },
+      answeredBy: 'reviewer',
+    });
+    await expect(resume({ answer: 'forged' })).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+    await expect(resume({ orchestratorRunId: undefined })).rejects.toMatchObject({
+      code: 'INVALID_IDENTIFIER',
+    });
+    for (const field of [
+      'projectId',
+      'intentId',
+      'orchestratorRunId',
+      'stageInstanceId',
+      'stageCallbackId',
+      'humanTaskId',
+    ])
+      await expect(resume({ [field]: 'other' })).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: humanTaskId,
+    });
+    const [first, retry] = await Promise.all([resume(), resume()]);
+    expect(first).toEqual({ gate: { ...answer, callbackConsumedAt: expect.any(String) } });
+    expect(retry).toEqual(first);
+    const meta = await platform.execution.getExecution(id);
+    expect(meta).toMatchObject({
+      status: 'RUNNING',
+      pendingHumanTaskId: null,
+      resumeRequired: null,
+    });
+    expect(await platform.execution.getStage(id, ownership.stageInstanceId)).toMatchObject({
+      state: 'WAITING_FOR_HUMAN',
+      pendingHumanTaskId: humanTaskId,
+    });
+    expect(await resume()).toEqual(first);
+    expect(await platform.execution.getExecution(id)).toEqual(meta);
+    const next = await platform.execution.createHumanTask({
+      executionId: id,
+      orchestratorRunId: 'run-1',
+      kind: 'approval',
+    });
+    await expect(resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect(await platform.execution.getExecution(id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: next.humanTaskId,
+    });
+  });
+  it.each(['run', 'callback', 'cancellation'])(
+    'retires a committed answer after %s changes',
+    async (change) => {
+      const { id, ownership } = await run();
+      const { humanTaskId } = await platform.execution.createHumanTask({
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        ownership,
+        kind: 'question',
+      });
+      const answer = await platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId,
+        status: 'answered',
+        answer: 'confirmed',
+      });
+      if (change === 'callback')
+        await platform.execution.claimStageAttempt({
+          executionId: id,
+          ownership: { ...ownership, stageCallbackId: 'replacement' },
+        });
+      else
+        await platform.execution.updateExecution({
+          executionId: id,
+          ...(change === 'run' ? { orchestratorRunId: 'replacement' } : { status: 'CANCELLED' }),
+        });
+      const meta = await platform.execution.getExecution(id);
+      await expect(
+        platform.controllerActivities.resumeHumanTask({
+          projectId: `space-${id}`,
+          intentId: id,
+          executionId: id,
+          humanTaskId,
+          ...ownership,
+        }),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      expect(await platform.execution.getExecution(id)).toEqual(meta);
+      expect(await platform.execution.getHumanTask(id, humanTaskId)).toEqual(answer);
+    },
+  );
+  it.each(['question', 'approval'])(
+    'resumes a lane %s without clearing another wait',
+    async (kind) => {
+      const { id, ownership } = await run();
+      const scope = { executionId: id, orchestratorRunId: 'run-1' };
+      const controller = await platform.execution.createHumanTask({ ...scope, kind: 'validation' });
+      const stage = { stageInstanceId: ownership.stageInstanceId, unitSlug: 'lane-a' };
+      const { humanTaskId } = await platform.execution.createHumanTask({
+        executionId: id,
+        ...stage,
+        kind,
+        ...(kind === 'question' ? { ownership } : { orchestratorRunId: 'run-1', laneGate: true }),
+      });
+      await platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId,
+        status: 'rejected',
+        answer: 'revise',
+      });
+      const input = {
+        projectId: `space-${id}`,
+        intentId: id,
+        ...scope,
+        humanTaskId,
+        ...stage,
+        ...(kind === 'question' ? { stageCallbackId: ownership.stageCallbackId } : {}),
+      };
+      const before = await platform.execution.getExecution(id);
+      expect(before.pendingHumanTaskId).toBe(controller.humanTaskId);
+      await expect(
+        platform.controllerActivities.resumeHumanTask({ ...input, unitSlug: 'lane-b' }),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      const result = await platform.controllerActivities.resumeHumanTask(input);
+      expect(result.gate).toMatchObject({ humanTaskId, answer: 'revise', status: 'rejected' });
+      expect(await platform.controllerActivities.resumeHumanTask(input)).toEqual(result);
+      expect(await platform.execution.getExecution(id)).toEqual(before);
+    },
+  );
+  it.each(['run', 'callback', 'question'])(
+    'cannot redirect an older answer to a replacement %s',
+    async (replacement) => {
+      const { id, ownership } = await run();
+      const question = {
+        executionId: id,
+        stageInstanceId: ownership.stageInstanceId,
+        ownership,
+        kind: 'question',
+      };
+      const { humanTaskId } = await platform.execution.createHumanTask(question);
+      const answer = { executionId: id, humanTaskId, status: 'answered', answer: 'late' };
+      const conditions = { ifOrchestratorRunId: 'run-1', ifStageCallbackId: 'callback-1' };
+      if (replacement === 'run') {
+        conditions.ifOrchestratorRunId = 'run-2';
+        await platform.execution.updateExecution({
+          executionId: id,
+          status: 'RUNNING',
+          orchestratorRunId: 'run-2',
+        });
+      } else if (replacement === 'callback') {
+        conditions.ifStageCallbackId = 'callback-2';
+        await platform.execution.claimStageAttempt({
+          executionId: id,
+          ownership: { ...ownership, stageCallbackId: 'callback-2' },
+        });
+      } else {
+        await platform.execution.updateStageState({
+          executionId: id,
+          stageInstanceId: ownership.stageInstanceId,
+          state: 'WAITING_FOR_HUMAN',
+          pendingHumanTaskId: 'new-question',
+        });
+      }
+      for (const expected of [conditions, {}, { ifOrchestratorRunId: '', ifStageCallbackId: '' }])
+        expect(await platform.execution.answerHumanTask({ ...answer, ...expected })).toBeNull();
+      expect((await platform.execution.getHumanTask(id, humanTaskId)).status).toBe('pending');
+      const signals = await pool.query('SELECT id FROM workflow_outbox WHERE execution_id=$1', [
+        id,
+      ]);
+      expect(signals.rows).toHaveLength(0);
+    },
+  );
   it('keeps parallel gate ownership independent and rejects stale answers after cancel', async () => {
     const { id, ownership } = await run();
     const gate = await platform.execution.createHumanTask({
@@ -472,3 +804,229 @@ it('keeps catalog publication immutable', async () => {
   ).rejects.toThrow(/immutable/);
   expect(await platform.catalog.getVersion(key)).toEqual({ body: 'original' });
 });
+
+describe('parallel batch review', () => {
+  async function prepare() {
+    const id = randomUUID();
+    const scope = {
+      projectId: 'project-' + id,
+      executionId: id,
+      intentId: id,
+      orchestratorRunId: 'run-1',
+    };
+    const repos = ['first', 'second'];
+    const units = [{ slug: 'api' }, { slug: 'ui' }, { slug: 'delivery', dependsOn: ['ui'] }];
+    const batches = [['api', 'ui'], ['delivery']];
+    await platform.execution.createExecution({
+      ...scope,
+      status: 'RUNNING',
+      repos,
+      constructionAutonomyMode: 'gated',
+    });
+    const unitPlan = await platform.execution.putUnitPlan({ executionId: id, units, batches });
+    await platform.execution.syncUnitRows({
+      executionId: id,
+      units,
+      batches,
+      sectionIndexes: [0, 1],
+    });
+    const merge = (slug, repositories = repos) =>
+      platform.execution.updateUnitState({
+        executionId: id,
+        sectionIndex: 0,
+        slug,
+        state: 'MERGED',
+        fields: { integrationResults: repositories.map((repo) => ({ repo, merged: true })) },
+      });
+    await merge('api');
+    const gate = { ...scope, humanTaskId: randomUUID(), sectionIndex: 0 };
+    const open = (batch = {}) =>
+      platform.controllerActivities.openEngineGate({
+        ...gate,
+        kind: 'approval',
+        batch: { unitPlan, batchIndex: 0, ...batch },
+      });
+    const answer = (choice) =>
+      platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId: gate.humanTaskId,
+        answeredBy: 'reviewer',
+        status: 'answered',
+        answer: choice,
+      });
+    const resume = (fields = {}) =>
+      platform.controllerActivities.resumeHumanTask({ ...gate, ...fields });
+    return { gate, id, merge, unitPlan, open, answer, resume };
+  }
+
+  const sectionStages = [{ parallelSection: 0, policy: { skeleton: 'on' } }];
+  const openSkeleton = (f, fields = {}, unitSlug = 'api') =>
+    platform.controllerActivities.openEngineGate({
+      ...f.gate,
+      kind: 'approval',
+      unitSlug,
+      skeleton: { unitPlan: f.unitPlan, sectionStages, ...fields },
+    });
+
+  it('reviews the merged walking skeleton alone and consumes the exact section once', async () => {
+    const f = await prepare();
+    await f.merge('api', ['first']);
+    await expect(openSkeleton(f)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('api');
+    await expect(openSkeleton(f, {}, 'ui')).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    for (const stages of [
+      [],
+      [{ parallelSection: 1 }],
+      [{ parallelSection: 0, policy: { skeleton: 'off' } }],
+    ])
+      await expect(openSkeleton(f, { sectionStages: stages })).rejects.toMatchObject({
+        code: 'CONDITION_FAILED',
+      });
+    await Promise.all([openSkeleton(f), openSkeleton(f)]);
+    expect(await platform.execution.getExecution(f.id)).toMatchObject({
+      status: 'WAITING',
+      pendingHumanTaskId: f.gate.humanTaskId,
+    });
+    expect(await f.answer('accept-as-is')).toBeNull();
+    await f.merge('ui');
+    expect(await f.answer('approve')).toBeTruthy();
+    await expect(f.resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await expect(f.resume({ unitSlug: 'api', sectionIndex: 1 })).rejects.toMatchObject({
+      code: 'CONDITION_FAILED',
+    });
+    await Promise.all([f.resume({ unitSlug: 'api' }), f.resume({ unitSlug: 'api' })]);
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      {
+        eventType: 'v2.units.skeleton_approved',
+        unitSlug: 'api',
+        sectionIndex: 0,
+        detail: { choice: 'approve', decidedBy: 'reviewer' },
+      },
+    ]);
+    expect(await openSkeleton(f)).toEqual({ humanTaskId: f.gate.humanTaskId });
+    await expect(openSkeleton(f, { revision: 1 })).rejects.toMatchObject({
+      code: 'CONDITION_FAILED',
+    });
+    expect(await platform.execution.listReceipts(f.id)).toEqual([]);
+  });
+
+  it('rechecks the solo integration on resume even at the revision limit', async () => {
+    const f = await prepare();
+    await openSkeleton(f, { revision: 3 });
+    expect(await f.answer('accept-as-is')).toBeTruthy();
+    await f.merge('api', ['first']);
+    await expect(f.resume({ unitSlug: 'api' })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect(await platform.execution.listEvents(f.id)).toEqual([]);
+  });
+
+  it('keeps a requested skeleton revision distinct from approval', async () => {
+    const f = await prepare();
+    await openSkeleton(f);
+    await f.answer({ decision: 'request-changes', feedback: 'Revise the design' });
+    await f.resume({ unitSlug: 'api' });
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      { eventType: 'v2.units.skeleton_revision_requested' },
+    ]);
+  });
+
+  it('checks both repositories for every lane in the current wave and consumes one decision', async () => {
+    const f = await prepare();
+    await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('ui', ['first']);
+    await expect(f.open()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await f.merge('ui');
+    await Promise.all([f.open(), f.open()]);
+    expect(await f.answer('accept-as-is')).toBeNull();
+    const results = await Promise.all([f.answer('approve'), f.answer('approve')]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    await expect(f.resume({ sectionIndex: 1 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    await Promise.all([f.resume(), f.resume()]);
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      {
+        eventType: 'v2.units.batch_approved',
+        sectionIndex: 0,
+        detail: { choice: 'approve', unitSlugs: ['api', 'ui'], decidedBy: 'reviewer' },
+      },
+    ]);
+    expect(await platform.execution.getExecution(f.id)).toMatchObject({
+      status: 'RUNNING',
+      pendingHumanTaskId: null,
+    });
+    expect((await platform.execution.getUnit(f.id, 0, 'delivery')).state).toBe('PENDING');
+    expect(await platform.outbox.claim({ executionId: f.id })).toHaveLength(1);
+    expect(await f.open()).toEqual({ humanTaskId: f.gate.humanTaskId });
+    await expect(f.open({ revision: 3 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  });
+
+  it('refuses stale approval while permitting a revision after a plan change', async () => {
+    const f = await prepare();
+    await f.merge('ui');
+    await f.open();
+    await platform.execution.putUnitPlan({
+      executionId: f.id,
+      units: f.unitPlan.units,
+      batches: [['api'], ['ui', 'delivery']],
+    });
+    expect(await f.answer('approve')).toBeNull();
+    await f.answer('request-changes');
+    await f.resume();
+    expect(await platform.execution.listEvents(f.id)).toMatchObject([
+      { eventType: 'v2.units.batch_revision_requested' },
+    ]);
+  });
+
+  it('rechecks integration after a late accept-as-is decision before resuming', async () => {
+    const f = await prepare();
+    await f.merge('ui');
+    await f.open({ revision: 3 });
+    expect(await f.answer('accept-as-is')).toBeTruthy();
+    await f.merge('api', ['first']);
+    await expect(f.resume()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect((await platform.execution.getExecution(f.id)).status).toBe('WAITING');
+    expect(await platform.execution.listEvents(f.id)).toEqual([]);
+  });
+});
+
+it.each(['PLANNING', 'AWAITING_APPROVAL', 'APPLYING'])(
+  'holds gate answers and restart during a %s Quorum edit',
+  async (state) => {
+    const { id } = await run();
+    const task = {
+      executionId: id,
+      intentId: id,
+      projectId: 'space-' + id,
+      humanTaskId: 'review',
+      orchestratorRunId: 'run-1',
+    };
+    await platform.controllerActivities.openEngineGate({ ...task, kind: 'approval' });
+    const setEdit = async (value) =>
+      pool.query(
+        "INSERT INTO process_records(execution_id,record_key,data) VALUES($1,'QEDIT#active',$2) ON CONFLICT(execution_id,record_key) DO UPDATE SET data=EXCLUDED.data",
+        [id, { state: value }],
+      );
+    const answer = () =>
+      platform.execution.answerHumanTask({
+        executionId: id,
+        humanTaskId: 'review',
+        status: 'answered',
+        answer: 'approve',
+        answeredBy: 'reviewer',
+      });
+    await setEdit(state);
+    const expected = { code: 'quorum_edit_active' };
+    await expect(answer()).rejects.toMatchObject(expected);
+    await expect(
+      platform.execution.updateExecution({ executionId: id, status: 'RUNNING' }),
+    ).rejects.toMatchObject(expected);
+    expect(await platform.outbox.claim({ executionId: id })).toHaveLength(0);
+    await setEdit('REJECTED');
+    await answer();
+    await setEdit(state);
+    await expect(platform.controllerActivities.resumeHumanTask(task)).rejects.toMatchObject(
+      expected,
+    );
+    expect((await platform.execution.getExecution(id)).status).toBe('WAITING');
+    await setEdit('CANCELLED');
+    expect((await platform.controllerActivities.resumeHumanTask(task)).gate.answer).toBe('approve');
+  },
+);

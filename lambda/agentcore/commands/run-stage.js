@@ -1042,6 +1042,7 @@ const runSensorsWithGraph = async ({
         sensorId: v.sensorId,
         kind: v.kind,
         severity: v.severity,
+        ...(v.plane ? { plane: v.plane, applicability: v.applicability } : {}),
         result: v.result,
         held: v.held,
         detail: v.detail,
@@ -2112,6 +2113,7 @@ const runStageAttempt = async (
     selectCli: selectStageCli = selectCli,
     getDriver: stageDriver = getDriver,
     createCliOutputSink: stageOutputSink = createCliOutputSink,
+    runStageCli = runChild,
     cliTimeoutMs = 0,
     credentialBindings = [],
     missingCredentialBindings = [],
@@ -3091,7 +3093,14 @@ const runStageAttempt = async (
   // env default; bare tier aliases (opus/sonnet) resolve to full region-prefixed
   // Bedrock ids. Resolved here (before the RUNNING write) so it's persisted on the
   // stage row + threaded to the MCP scope for read-time token pricing.
-  const model = resolveStageModel({ cliModels, tierModels, agentBlock, cli, env });
+  const model = resolveStageModel({
+    cliModels,
+    tierModels,
+    agentBlock,
+    cli,
+    env,
+    backend: deps.backend,
+  });
   const priorStageRow = await store.getStage(executionId, stageInstanceId).catch(() => null);
   const carriedCodeCommitRefs = carryCommitRefs(priorStageRow);
   if (priorStageRow?.aidlcRepoRef && aidlcRepoRef && priorStageRow.aidlcRepoRef !== aidlcRepoRef) {
@@ -4253,7 +4262,7 @@ const runStageAttempt = async (
     argc: invocation.args.length,
   });
   const spawnCli = () =>
-    runChild({
+    runStageCli({
       command: invocation.command,
       args: invocation.args,
       env: childEnv,
@@ -5267,7 +5276,7 @@ const runStageAttempt = async (
           claudeModel: model,
         });
         const spawnRepair = () =>
-          runChild({
+          runStageCli({
             command: repair.command,
             args: repair.args,
             env: { ...childEnv, ...repair.env },

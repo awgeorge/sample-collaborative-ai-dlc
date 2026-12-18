@@ -1,0 +1,136 @@
+name: Quorum Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Prepare, publish, verify or reconcile a Quorum release
+        type: choice
+        options:
+          [prepare, worker, applications, recover, rollback, history, reconcile, readiness, restore]
+        default: prepare
+        required: true
+      candidate_run_id:
+        description: Original successful prepare run ID for the target candidate
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: inputs.stage == 'prepare' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Build and scan the candidate without publication credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx create --name quorum --driver docker-container --use
+          trap 'docker buildx rm quorum' EXIT
+          cd "$GITHUB_WORKSPACE"
+          destination="$RUNNER_TEMP/quorum-candidate"
+          npm run package:quorum-release -- "$destination"
+          {
+            echo '### Quorum release candidate'
+            echo "Prepare run $GITHUB_RUN_ID"
+            echo '~~~'
+            (cd "$destination" && sha256sum release.json && cat release.json)
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: quorum-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quorum-candidate
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: >-
+      vars.QUORUM_RELEASES_ENABLED == 'true' &&
+      (inputs.stage == 'worker' || inputs.stage == 'applications' ||
+       inputs.stage == 'recover' || inputs.stage == 'rollback' ||
+       inputs.stage == 'history' || inputs.stage == 'reconcile' || inputs.stage == 'readiness' ||
+       (inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED == 'true')) &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: >-
+      ${{ inputs.stage == 'worker' && 'quorum-worker' ||
+      (inputs.stage == 'recover' || inputs.stage == 'rollback' ||
+      inputs.stage == 'history' || inputs.stage == 'reconcile') && 'quorum-zip-recovery' ||
+      (inputs.stage == 'restore' || inputs.stage == 'readiness') && 'quorum-pool-restore' ||
+      'quorum-applications' }}
+    runs-on: [self-hosted, linux, x64, quorum-release]
+    timeout-minutes: 45
+    concurrency:
+      group: quorum-publication
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        if: inputs.stage == 'restore' || inputs.stage == 'readiness'
+        with:
+          terraform_version: '1.15.0'
+          terraform_wrapper: false
+      - name: Check the source workflow, commit and run attempt
+        id: candidate
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        with:
+          script: |
+            const { candidateArtifact } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/quorum-release-workflow.mjs`
+            );
+            const candidate = await candidateArtifact(github, context, process.env.CANDIDATE_RUN_ID);
+            core.setOutput('name', candidate.name);
+            core.setOutput('revision', candidate.revision);
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.candidate.outputs.name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/quorum-candidate
+      - name: Verify the approved bytes and run the selected stage
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          QUORUM_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
+          QUORUM_RELEASE_FROM: ${{ vars.QUORUM_RELEASE_FROM }}
+          QUORUM_JOURNAL_ANCHOR: ${{ inputs.stage != 'worker' && vars.QUORUM_JOURNAL_ANCHOR || '' }}
+          QUORUM_JOURNAL_RECONCILIATION: ${{ inputs.stage == 'reconcile' && vars.QUORUM_JOURNAL_RECONCILIATION || '' }}
+          QUORUM_POOL_RESTORE_ENABLED: ${{ inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED || '' }}
+          QUORUM_DRAIN_BINDING: ${{ inputs.stage != 'worker' && inputs.stage != 'applications' && vars.QUORUM_DRAIN_BINDING || '' }}
+          QUORUM_RESTORE_BACKEND: ${{ (inputs.stage == 'restore' || inputs.stage == 'readiness') && vars.QUORUM_RESTORE_BACKEND || '' }}
+          QUORUM_RESTORE_TFVARS: ${{ (inputs.stage == 'restore' || inputs.stage == 'readiness') && vars.QUORUM_RESTORE_TFVARS || '' }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          QUORUM_RELEASE_BINDING: ${{ vars.QUORUM_RELEASE_BINDING }}
+          QUORUM_APPROVED_SHA256: ${{ vars.QUORUM_APPROVED_SHA256 }}
+        with:
+          script: |
+            const { publishFromActions } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/quorum-release-workflow.mjs`
+            );
+            await publishFromActions(core, context);

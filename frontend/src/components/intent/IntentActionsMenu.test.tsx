@@ -31,6 +31,56 @@ const openMenu = async () => {
 const menuItemNames = () => screen.getAllByRole('menuitem').map((item) => item.textContent?.trim());
 
 describe('IntentActionsMenu', () => {
+  it.each([false, true])(
+    'uses the controller cancellation boundary during GitHub recovery (%s)',
+    async (canCancel) => {
+      renderMenu({
+        intent: {
+          status: 'RUNNING',
+          title: 'Pending GitHub writes',
+          hostedCopilot: {
+            model: 'approved',
+            runVersion: 'v1',
+            gitRecovery: {
+              operation: 'publish',
+              repo: 'team/app',
+              confirmed: 1,
+              total: 2,
+              canCancel,
+            },
+          },
+        },
+      });
+      await openMenu();
+      const cancel = screen.getByRole('menuitem', { name: /Cancel run/ });
+      expect(cancel.getAttribute('aria-disabled') === 'true').toBe(!canCancel);
+    },
+  );
+
+  it('allows a hosted cancellation when the controller reports every lane parked', async () => {
+    renderMenu({
+      intent: {
+        status: 'RUNNING',
+        title: 'Parked units',
+        hostedCopilot: { model: 'approved', runVersion: 'v1', lanesParked: true },
+      },
+    });
+    await openMenu();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Cancel run' }));
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+  });
+
+  it('keeps cancellation and deletion disabled for an active hosted run', async () => {
+    renderMenu({
+      intent: { status: 'WAITING', title: 'Hosted', executionEnabled: true, agentCli: 'copilot' },
+    });
+    await openMenu();
+    for (const name of [/Cancel run/, /Delete intent/]) {
+      const item = screen.getByRole('menuitem', { name });
+      expect(item).toHaveAttribute('aria-disabled', 'true');
+      expect(item).toHaveTextContent('unavailable for hosted Copilot intents');
+    }
+  });
   it('keeps forbidden history actions disabled without invoking their handlers', async () => {
     const { handlers } = renderMenu({
       intent: {

@@ -1,39 +1,268 @@
+import assert from 'node:assert/strict';
+import { createHash, createPublicKey } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
+import {
+  azureApiConfiguration,
+  azureQuorumConfiguration,
+  intentTaskHub,
+} from '../lambda/azure-api/config.js';
+import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
+import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
+
+import { drainTarget } from './azure-release-identity.mjs';
+import { copyAzureFoundation } from './azure-terraform.mjs';
+import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
+import { intentFunctionTargets } from './package-azure-functions.mjs';
+import { verifyIntentDrainTarget } from './quorum-drain.mjs';
+import { verifyIntentBinding } from './publish-intent-release.mjs';
+import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
+import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
+
+function verifyIntentPlan(plan, managed) {
+  const binding = plan.output_changes.intent_deployment.after;
+  const publisher = plan.output_changes.intent_worker_publication.after;
+  assert.deepEqual(registryTarget(binding), registryTarget(publisher));
+  assert.equal(binding.publisher_id, publisher.client_id);
+  const template = plan.resource_changes.find(
+    (r) => r.type === 'azurerm_resource_group_template_deployment' && r.name === 'intent',
+  ).change.after;
+  const pool = JSON.parse(template.template_content).resources[0];
+  assert.equal(pool.name, new URL(binding.pool_origin).hostname.split('.')[0]);
+  const key = JSON.parse(template.parameters_content).publicKey.value;
+  assert.equal(
+    createHash('sha256').update(key).digest('hex'),
+    binding.pool_settings.public_key_sha256,
+  );
+  assert.equal(
+    createPublicKey({ format: 'der', type: 'spki', key: Buffer.from(key, 'base64') })
+      .asymmetricKeyDetails.namedCurve,
+    'prime256v1',
+  );
+  const sites = deploymentSites(binding, intentFunctionTargets);
+  const resources = plan.resource_changes.filter(
+    (resource) =>
+      resource.type === 'azurerm_function_app_flex_consumption' && resource.name === 'intent',
+  );
+  assert.equal(resources.length, managed ? sites.length : 0);
+  if (managed) {
+    verifyIntentDrainTarget(binding, plan.output_changes.intent_drain.after);
+    for (const { target, id, identity } of sites) {
+      const site = resources.find((resource) => resource.change.after.id === id).change.after;
+      const settings = binding.settings[target];
+      assert.deepEqual(site.app_settings, settings);
+      assert.equal(site.storage_user_assigned_identity_id, identity);
+      assert.equal(
+        site.storage_container_endpoint,
+        'https://' +
+          settings.AzureWebJobsStorage__accountName +
+          '.blob.core.windows.net/' +
+          target.slice('azure-intent-'.length) +
+          '-package',
+      );
+    }
+  }
+  for (const [role, hostname] of Object.entries(binding.hostnames)) {
+    const settings = binding.settings['azure-intent-' + role];
+    const flag = 'AZURE_INTENT_' + role.toUpperCase() + '_ENABLED';
+    assert.equal(settings[flag], 'false');
+    const config = intentHostConfiguration(
+      { ...settings, [flag]: 'true', WEBSITE_DEFAULT_HOSTNAME: hostname },
+      role.toUpperCase(),
+    );
+    assert.equal(config.clientId, settings.AzureWebJobsStorage__clientId);
+    assert.equal(
+      config.keyId,
+      binding.settings['azure-intent-controller'].INTENT_SESSION_SIGNING_KEY_ID,
+    );
+  }
+  const controller = binding.settings['azure-intent-controller'];
+  assert.equal(controller.INTENT_SESSION_POOL_ORIGIN, binding.pool_origin);
+  verifyIntentBinding(binding, {
+    worker_digest: binding.worker_digest,
+    runtime_version: controller.INTENT_RUNTIME_VERSION,
+  });
+  assert.equal(
+    controller.AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount,
+    managed ? '6' : undefined,
+  );
+  assert.deepEqual(intentTaskHub(controller), { name: 'IntentRunV1', account: 'aidlctestijobs' });
+}
+
+function verifyQuorumPlan(plan) {
+  const binding = plan.output_changes.quorum_deployment.after;
+  const publisher = plan.output_changes.quorum_worker_publication.after;
+  assert.deepEqual(registryTarget(publisher), registryTarget(binding));
+  journalTarget(binding);
+  const verifier = drainTarget(binding, plan.output_changes.quorum_drain.after);
+  assert.notEqual(verifier.client_id, publisher.client_id);
+  validatePoolSettings(binding.pool_settings);
+  const sites = deploymentSites(binding);
+  for (const { id, identity } of sites) {
+    const site = plan.resource_changes.find(
+      (resource) =>
+        resource.type === 'azurerm_function_app_flex_consumption' &&
+        resource.change.after.id === id,
+    );
+    assert.equal(site.change.after.storage_user_assigned_identity_id, identity);
+  }
+  const deployment = plan.resource_changes.find(
+    (resource) =>
+      resource.type === 'azurerm_resource_group_template_deployment' &&
+      resource.name === 'quorum' &&
+      resource.index === binding.worker_digest,
+  ).change.after;
+  const { publicKey, registry } = JSON.parse(deployment.parameters_content);
+  const pool = JSON.parse(deployment.template_content).resources[0];
+  assert.equal(registry.value, publisher.login_server);
+  assert.equal(
+    pool.properties.scaleConfiguration.maxConcurrentSessions,
+    binding.pool_settings.max_sessions,
+  );
+  assert.equal(poolTarget(binding, binding.worker_digest).split('/').at(-1), pool.name);
+  assert.ok(
+    pool.properties.customContainerTemplate.containers[0].image.includes(
+      '/quorum-worker@' + binding.worker_digest,
+    ),
+  );
+  assert.equal(
+    createHash('sha256').update(publicKey.value).digest('hex'),
+    binding.pool_settings.public_key_sha256,
+  );
+  const key = createPublicKey({
+    key: Buffer.from(publicKey.value, 'base64'),
+    type: 'spki',
+    format: 'der',
+  });
+  assert.equal(key.asymmetricKeyDetails.namedCurve, 'prime256v1');
+  const settings = (index) =>
+    plan.resource_changes.find(
+      (resource) =>
+        resource.type === 'azurerm_function_app_flex_consumption' &&
+        resource.name === 'applications' &&
+        resource.index === index,
+    ).change.after.app_settings;
+  const controller = settings('api');
+  const consent = settings('broker');
+  for (const [name, value] of Object.entries(plan.output_changes.quorum_controller_settings.after))
+    assert.equal(controller[name], value, name);
+  for (const [name, value] of Object.entries(plan.output_changes.quorum_consent_settings.after))
+    assert.equal(consent[name], value, name);
+  const configuration = azureApiConfiguration(controller);
+  assert.equal(configuration.managedIdentityClientId, controller.AzureWebJobsStorage__clientId);
+  assert.equal(consent.AZURE_BROKER_CLIENT_ID, consent.AzureWebJobsStorage__clientId);
+  assert.notEqual(consent.AZURE_KEY_VAULT_URL, consent.AZURE_COPILOT_TOKEN_VAULT_URL);
+  assert.equal(new URL(consent.COPILOT_OAUTH_REDIRECT_URI).origin, controller.APPLICATION_ORIGIN);
+  createCopilotAuthorization({
+    clientId: consent.COPILOT_OAUTH_CLIENT_ID,
+    clientSecretReference: {
+      name: consent.COPILOT_OAUTH_SECRET_NAME,
+      version: consent.COPILOT_OAUTH_SECRET_VERSION,
+    },
+    redirectUri: consent.COPILOT_OAUTH_REDIRECT_URI,
+    repository: {},
+    secrets: {},
+    tokenSecrets: {},
+  });
+  const host = plan.resource_changes.find(
+    (resource) =>
+      resource.type === 'azurerm_function_app_flex_consumption' && resource.name === 'quorum',
+  ).change.after;
+  assert.deepEqual(azureApiConfiguration(host.app_settings).binding, configuration.binding);
+  assert.equal(azureQuorumConfiguration(controller), undefined);
+  verifyDrainRoute('azure-api', controller, verifier, [binding.pool_origin]);
+  verifyDrainRoute('azure-quorum', host.app_settings, verifier, [binding.pool_origin]);
+  assert.equal(host.app_settings.AZURE_QUORUM_ENABLED, 'false');
+  // Exercise both parsers on copies of the mocked settings. There is no
+  // Functions registration, network client or enabled deployment here.
+  const api = azureQuorumConfiguration({ ...controller, AZURE_QUORUM_ENABLED: 'true' });
+  const model = quorumModelConfiguration(
+    {
+      ...host.app_settings,
+      AZURE_QUORUM_ENABLED: 'true',
+      QUORUM_MODEL_ORIGIN: 'https://' + host.default_hostname,
+    },
+    {
+      name: host.app_settings.QUORUM_HUB_NAME,
+      account: host.app_settings.QUORUM_STORAGE_ACCOUNT,
+    },
+  );
+  assert.ok(model.session);
+  assert.equal(model.taskHub.name, verifier.hub_name);
+  assert.equal(model.taskHub.account, verifier.storage_account);
+  assert.deepEqual(
+    api,
+    model,
+    'Controller and private Quorum host must resolve the same dispatch route',
+  );
+}
+
 const source = fileURLToPath(new URL('../infra/azure/', import.meta.url));
 const temporary = await mkdtemp(path.join(tmpdir(), 'aidlc-azure-validate-'));
-const run = (args) =>
+const run = (args, onEvent) =>
   new Promise((resolve, reject) => {
     const child = spawn('terraform', [`-chdir=${temporary}`, ...args], {
-      stdio: 'inherit',
+      stdio: onEvent ? ['ignore', 'pipe', 'inherit'] : 'inherit',
       shell: false,
     });
+    if (onEvent) {
+      const lines = createInterface({ input: child.stdout });
+      lines.on('line', (line) => {
+        try {
+          onEvent(JSON.parse(line));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    }
     child.once('error', reject);
-    child.once('exit', (code) =>
+    child.once('close', (code) =>
       code === 0 ? resolve() : reject(new Error(`Terraform validation exited with ${code}`)),
     );
   });
 try {
-  for (const name of [
-    'main.tf',
-    'variables.tf',
-    'outputs.tf',
-    'versions.tf',
-    '.terraform.lock.hcl',
-    'tests',
-  ])
-    await cp(path.join(source, name), path.join(temporary, name), { recursive: true });
+  await copyAzureFoundation(temporary);
+  await cp(path.join(source, 'tests'), path.join(temporary, 'tests'), { recursive: true });
   await writeFile(
     path.join(temporary, 'ci_backend_override.tf'),
     'terraform {\n  backend "local" {}\n}\n',
   );
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
-  await run(['test', '-filter=tests/foundation.tftest.hcl', '-no-color']);
+  let hostPlan, intentPlan, managedPlan;
+  await run(
+    [
+      'test',
+      '-filter=tests/foundation.tftest.hcl',
+      '-filter=tests/intent.tftest.hcl',
+      '-json',
+      '-verbose',
+    ],
+    (event) => {
+      if (event.test_plan) {
+        if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
+        if (event['@testrun'] === 'managed_intent_release') managedPlan = event.test_plan;
+        if (event['@testrun'] === 'intent_private_release') intentPlan = event.test_plan;
+      } else {
+        console.log(event['@message']);
+        if (event.diagnostic?.detail) console.error(event.diagnostic.detail);
+      }
+    },
+  );
+  assert.ok(hostPlan, 'Missing mocked Quorum host plan');
+  verifyQuorumPlan(hostPlan);
+  assert.ok(intentPlan, 'Missing mocked intent deployment');
+  verifyIntentPlan(intentPlan, false);
+  assert.ok(managedPlan, 'Missing managed intent deployment');
+  verifyIntentPlan(managedPlan, true);
+  console.log('Private intent host settings verified.');
+  console.log('Quorum host, controller and consent settings verified.');
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }
