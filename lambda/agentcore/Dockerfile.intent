@@ -12,6 +12,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-fund --no-audit \
     && test -x node_modules/@github/copilot-linux-x64/copilot \
     && npm cache clean --force
 COPY index.js runtime-version ./
+COPY checks/ ./checks/
 COPY mcp/gateway-proxy.js mcp/stdio-relay.js mcp/intent-document.py ./mcp/
 COPY prompts/mcp-execution-annex.md prompts/invoke-dialect-annex.md ./prompts/
 ENV RUNTIME_MCP_CREDENTIALS=gateway_only

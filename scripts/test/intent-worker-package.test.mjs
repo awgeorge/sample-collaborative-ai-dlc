@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, fork } from 'node:child_process';
 import { createServer, request } from 'node:https';
 import { privateIntentPost } from '../../lambda/agentcore/intent-private-http.js';
 import { once } from 'node:events';
@@ -46,6 +46,28 @@ test('the isolated worker starts from a reproducible standalone context with pin
       await readFile(new URL('../../lambda/agentcore/' + file, import.meta.url), 'utf8'),
     );
   }
+  const runner = 'checks/intent-check-runner.js';
+  assert.match(docker, /COPY checks\/ .\/checks\//);
+  for (const file of [runner, 'checks/lib.es2022.d.ts'])
+    assert.ok((await read('.dockerignore')).split('\n').includes('!' + file));
+  const child = fork(path.join(dir, runner), [], {
+    cwd: dir,
+    env: {},
+    execArgv: [],
+    timeout: 15000,
+  });
+  t.after(() => child.kill());
+  const result = once(child, 'message');
+  child.send([
+    ['src/example.ts', 'export const value: number = 42;'],
+    [
+      'test/example.test.ts',
+      'import {value} from "../src/example.js";export function testValue(){return value === 42;}',
+    ],
+  ]);
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 0);
+  assert.equal((await result)[0].status, 'passed');
   const { loadIntentWorker } = await import(pathToFileURL(path.join(dir, 'index.js')));
   const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const env = {

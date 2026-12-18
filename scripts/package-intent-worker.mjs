@@ -1,7 +1,7 @@
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { isBuiltin } from 'node:module';
-import { mkdir, readFile, copyFile, writeFile } from 'node:fs/promises';
+import { createRequire, isBuiltin } from 'node:module';
+import { mkdir, readdir, readFile, copyFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeCopilotRuntime } from './copilot-worker-runtime.mjs';
@@ -15,6 +15,7 @@ export async function packageIntentWorker(directory) {
   await mkdir(path.join(directory, 'prompts'), { recursive: true });
   const entries = {
     index: 'intent-worker-main.js',
+    'checks/intent-check-runner': 'checks/intent-check-runner.js',
     'mcp/gateway-proxy': 'mcp/gateway-proxy.js',
     'mcp/stdio-relay': 'mcp/stdio-relay.js',
   };
@@ -23,6 +24,23 @@ export async function packageIntentWorker(directory) {
     // jsonc-parser's UMD factory hides relative require calls from esbuild.
     // Bundle its static imports so lazy stage loading works outside the checkout.
     alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
+    // TypeScript probes an optional debugger dependency. The check subprocess
+    // runs without an inspector or source maps. Keep the external import ban.
+    plugins: [
+      {
+        name: 'no-compiler-debugger',
+        setup(builder) {
+          builder.onResolve({ filter: /^source-map-support$/ }, ({ importer }) =>
+            importer === createRequire(import.meta.url).resolve('typescript')
+              ? { path: 'debugger', namespace: 'disabled' }
+              : undefined,
+          );
+          builder.onLoad({ filter: /^debugger$/, namespace: 'disabled' }, () => ({
+            contents: 'export function install() {}',
+          }));
+        },
+      },
+    ],
     entryPoints: Object.entries(entries).map(([out, file]) => ({
       out,
       in: path.join(source, file),
@@ -34,7 +52,7 @@ export async function packageIntentWorker(directory) {
     bundle: true,
     metafile: true,
     banner: {
-      js: "import{createRequire}from'node:module';const require=createRequire(import.meta.url);",
+      js: "import{createRequire}from'node:module';const require=createRequire(import.meta.url);const __filename=require('node:url').fileURLToPath(import.meta.url);const __dirname=require('node:path').dirname(__filename);",
     },
     define: { 'process.env.WS_NO_BUFFER_UTIL': '"1"', 'process.env.WS_NO_UTF_8_VALIDATE': '"1"' },
   });
@@ -46,6 +64,13 @@ export async function packageIntentWorker(directory) {
   )
     throw new Error('Unexpected intent worker dependency');
   await writeCopilotRuntime(directory, 'aidlc-intent-worker');
+  // Bundled TypeScript locates its standard library beside its entry point.
+  const lib = path.dirname(createRequire(import.meta.url).resolve('typescript'));
+  const declarations = (await readdir(lib))
+    .filter((file) => /^lib\.(?:es|decorators)[\w.]+\.d\.ts$/.test(file))
+    .sort();
+  for (const file of declarations)
+    await copyFile(path.join(lib, file), path.join(directory, 'checks', file));
   const assets = [
     'intent-documents.txt',
     'mcp/intent-document.py',
@@ -59,6 +84,7 @@ export async function packageIntentWorker(directory) {
     'package.json',
     'package-lock.json',
     ...Object.keys(entries).map((s) => s + '.js'),
+    ...declarations.map((file) => 'checks/' + file),
     ...assets,
   ];
   // Bind the challenge to the generated code, launcher, prompts and dependency locks.

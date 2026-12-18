@@ -36,5 +36,10 @@
     },
     "hono": "4.13.18",
     "qs": "6.17.1"
+  },
+  "devDependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0",
+    "typescript": "6.0.3"
   }
 }
