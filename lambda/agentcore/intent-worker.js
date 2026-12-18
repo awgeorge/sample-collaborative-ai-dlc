@@ -1,3 +1,5 @@
+import { runIntentChecks } from './intent-check.js';
+import { checkProfile, checkSources, checkInputLimit } from '../shared/platform/intent-checks.js';
 import { prepareIssueFiles } from './intent-attachments.js';
 import { randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -374,7 +376,7 @@ export function createIntentWorker({
     if (blocked) return reply(403);
     if (route === '/intent/challenge')
       return dispatchId ? reply(409) : reply(200, { challenge, runtimeVersion, ...endpoints });
-    if (!['/intent/start', '/intent/result'].includes(route)) return reply(404);
+    if (!['/intent/start', '/intent/result', '/intent/check'].includes(route)) return reply(404);
     const operation = route.slice('/intent/'.length);
     try {
       const signature = req.headers['x-intent-signature'];
@@ -382,7 +384,11 @@ export function createIntentWorker({
         return reply(403);
       const bytes = await readHttpBytes(
         { body: Readable.toWeb(req) },
-        operation === 'start' ? intentSessionLimit : 256,
+        operation === 'start'
+          ? intentSessionLimit
+          : operation === 'check'
+            ? checkInputLimit + 1024
+            : 256,
       );
       if (
         !verify(
@@ -394,9 +400,29 @@ export function createIntentWorker({
       )
         return reply(403);
       const input = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes));
+      if (operation === 'check') {
+        // A verifier consumes the entire session. It cannot receive a grant,
+        // model claim, conversation, repository token, command or executable.
+        requireFields(input, ['dispatchId', 'runtimeVersion', 'profile', 'deadline', 'sources']);
+        if (dispatchId) return reply(409);
+        if (
+          input.runtimeVersion !== runtimeVersion ||
+          input.profile !== checkProfile ||
+          !/^[a-f0-9]{64}$/.test(input.dispatchId) ||
+          !Number.isSafeInteger(input.deadline) ||
+          input.deadline <= Date.now() ||
+          input.deadline > Date.now() + 60000
+        )
+          return reply(403);
+        checkSources(input.sources);
+        dispatchId = input.dispatchId;
+        const result = await runIntentChecks(input.sources);
+        if (Date.now() >= input.deadline) return reply(409);
+        return reply(200, { dispatchId, runtimeVersion, result });
+      }
       if (operation === 'result') {
         requireFields(input, ['dispatchId']);
-        if (!dispatchId || dispatchId !== input.dispatchId) return reply(409);
+        if (!output || !dispatchId || dispatchId !== input.dispatchId) return reply(409);
         return reply(200, output);
       }
       requireFields(input, [

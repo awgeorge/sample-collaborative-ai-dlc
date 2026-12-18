@@ -8,7 +8,7 @@ export const intentSessionLimit = checkpointLimit + 1024 * 1024;
 // the signer. A poll proof cannot authorize work, even in the same session.
 export function intentSessionProof(operation, challenge, body) {
   if (
-    !['start', 'result'].includes(operation) ||
+    !['start', 'result', 'check'].includes(operation) ||
     typeof challenge !== 'string' ||
     !/^[a-f0-9]{64}$/.test(challenge)
   )

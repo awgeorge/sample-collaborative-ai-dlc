@@ -185,3 +185,35 @@ it('retires a session that sees forwarded management credentials', async () => {
   expect((await f.send('start', f.start)).status).toBe(403);
   expect(f.execute).not.toHaveBeenCalled();
 });
+
+it('consumes a signed check in a fresh session with no author, claim, workspace or output channel', async () => {
+  const f = await fixture();
+  const request = {
+    profile: 'typescript-v1',
+    dispatchId: f.start.dispatchId,
+    runtimeVersion,
+    deadline: Date.now() + 30000,
+    sources: [
+      ['src/math.ts', 'export const value: number = 4;'],
+      [
+        'test/math.test.ts',
+        'import {value} from "../src/math.js";export function testValue(){return value === 4;}',
+      ],
+    ],
+  };
+  expect((await f.send('check', request, 'start')).status).toBe(403);
+  expect((await f.send('check', { ...request, deadline: 0 })).status).toBe(403);
+  expect((await f.send('check', { ...request, runtimeVersion: 'old' })).status).toBe(403);
+  expect((await f.send('check', { ...request, grant: f.start.grant })).status).toBe(400);
+  const responses = await Promise.all([f.send('check', request), f.send('check', request)]);
+  expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+  expect(await responses.find((r) => r.ok).json()).toEqual({
+    dispatchId: request.dispatchId,
+    runtimeVersion,
+    result: { status: 'passed', tests: 1, buildSha256: expect.stringMatching(/^[a-f0-9]{64}$/) },
+  });
+  expect((await f.send('start', f.start)).status).toBe(409);
+  expect((await f.send('result', { dispatchId: request.dispatchId })).status).toBe(409);
+  expect(f.prepareRuntime).not.toHaveBeenCalled();
+  expect(f.execute).not.toHaveBeenCalled();
+});
