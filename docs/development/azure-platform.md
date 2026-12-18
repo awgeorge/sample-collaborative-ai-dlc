@@ -47,7 +47,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
 | Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                           |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
-| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only                                                                                |
+| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft, discussion, artifact and hosted question editing with local recovery tests                | Review feedback rooms remain read-only                                                                                |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
 | Infrastructure          | Separate private PostgreSQL/Blob/Key Vault/ACR foundation, service identities, telemetry resources and Terraform lockfile                                                                   | No Functions, Yjs, dynamic-session, gateway or full web-delivery rollout is enabled                                   |
 
@@ -168,7 +168,9 @@ rejection and passive-reader revocation. A removed reader cannot keep receiving
 updates merely by staying connected without sending a frame. Permission
 lookups and output queues preserve wire order and close explicitly on lookup
 failure or backpressure. The AWS host's existing behavior is unchanged.
-Gate/answer rooms still cannot write.
+[Structured question rooms](#hosted-question-drafts-and-answer-recovery)
+allow stage contributors to edit while the question is open. Review feedback
+rooms remain read-only.
 
 These saves return `derived: false`: they never dispatch runtime derivation
 or inference. An explicit offline operator command can rebuild deterministic
@@ -626,8 +628,8 @@ registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
 other hosted tracker providers and hosted Codex credential integration,
-other canonical graph domains, gate/answer collaboration
-mutations and deployed Yjs/Web PubSub qualification; native
+other canonical graph domains, collaborative review feedback
+and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
 delivery and recovery parity; AWS extraction and full data/identity migration; backup,
 resilience and capacity rehearsals; and controlled release operations.
@@ -995,6 +997,36 @@ access. Platform administrators also need membership.
    new starts while existing work drains. An unmatched release hash also
    blocks new starts. Native execution, hidden test releases, autonomous
    stage approvals and PR-per-unit delivery are unavailable on this path.
+
+### Hosted question drafts and answer recovery
+
+While a hosted Copilot stage waits for a structured question, space members
+with stage `edit` permission can work on a shared answer. Other readers can
+follow changes. Submitting the answer still requires `decide`. Each question,
+including one in a parallel lane, has its own `intent-sq-{intentId}-{humanTaskId}`
+Yjs room. The host checks the pinned execution, current run, lane, parked
+stage, attempt and callback. Questions opened before the attempt field was
+added still require the original callback and current pending task.
+
+The dashboard flushes Yjs edits before saving a backup with
+`PUT /projects/{projectId}/intents/{intentId}/gates/{humanTaskId}/draft`.
+The hosted API stores one `answers` entry per question, with distinct
+`selectedOptions` from the offered choices, optional `freeText` and an
+optional top-level `agentNote`. Partial answers are valid. Each text field
+is limited to 20,000 characters and the saved JSON to 100,000 characters.
+The pending gate exposes `draftAnswer` on reload. The editor waits for sync
+and seeds only a new, untouched document, so a newer checkpoint or a
+deliberately cleared answer survives reconnect. Saving a draft creates no
+steering, approval or wake signal. Workers cannot read unfinished answers.
+
+Submission, cancellation and rewind clear drafts and close the affected
+rooms in the same transaction as the gate change. The API cleanup timer
+retries deletion of retired checkpoints every five minutes. History export
+omits question rooms and preserves the submitted answer on the gate.
+
+Update the API, private controller, worker gateway and Yjs host together
+before enabling edits. No SQL migration or new worker permission is needed.
+Keep the matching startup profile available for in-flight saves and answers.
 
 ### Hosted intent and gate attachments
 
@@ -1947,14 +1979,14 @@ The hosted startup profile also accepts gate answers for its route and
 commits the wake to the private controller’s outbox. Tests exercise the authenticated routes
 under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
 
-- `gates/{humanTaskId}/answer` accepts evaluated validations, solo reviews,
+- `gates/{humanTaskId}/answer` accepts worker questions, evaluated validations, solo reviews,
   section mode choices and batches.
   It checks current membership, pinned stage permissions and the offered
   choice. Only space owners can override, with a nonempty reason of at most
   300 characters. Optional steering commits with the answer and its signal.
   [Files on answers](#hosted-intent-and-gate-attachments) require the hosted
-  startup profile and a compatible run. Other gate kinds and collaborative
-  gate drafts stay disabled.
+  startup profile and a compatible run. Only structured worker questions
+  support the separate [draft PUT](#hosted-question-drafts-and-answer-recovery).
 - `artifacts/{artifactId}/quorum-edit` accepts a change description for a
   current document while the execution is parked or inactive. The request
   captures the logical key, document versions and downstream closure.

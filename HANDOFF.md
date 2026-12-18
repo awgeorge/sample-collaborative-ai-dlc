@@ -98,6 +98,10 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   branches after all repositories have delivered. Optional GitHub Issues
   integration imports an open issue, its discussion and supported files,
   posts delivery links and closes the issue after verifying all merges.
+- [Hosted question drafts](docs/development/azure-platform.md#hosted-question-drafts-and-answer-recovery)
+  support concurrent editing and recovery of unfinished answers. Stage
+  contributors can edit without gaining submission rights. A completed or
+  superseded gate closes its room and discards the draft.
 - [Hosted intent and gate attachments](docs/development/azure-platform.md#hosted-intent-and-gate-attachments)
   support manual uploads to drafts, individual questions and reviews.
   Each dispatch restores pinned files as read-only workspace references.
@@ -175,7 +179,7 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, other hosted trackers,
+- Remaining gate kinds, collaborative review feedback, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Remaining lifecycle/API parity.
@@ -231,7 +235,10 @@ and the visibility of cross-repository links before activation. Check the
 API download host allowlist and whether imported files may be shared with
 space readers and Copilot. History transfer rejects bundles containing
 private intent file records or pinned references. Earlier hosted runs retain
-text-only gates. Qualify upload limits and interruption recovery before activation.
+text-only gates. Their pending structured questions still support drafts
+while the original callback is current. Upgrade the Yjs host with the API,
+controller and gateway before enabling shared answers. Qualify upload
+limits and interruption recovery before activation.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -351,6 +358,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted question drafts through `ae2c02aa` passed 453 focused backend
+tests with local PostgreSQL and Azurite, 79 dashboard tests and three
+packaging checks on 2026-12-18. Two editors shared a question and a fresh
+Yjs server restored a checkpoint newer than the saved API draft. Tests
+also covered callback compatibility, stage permissions, lane isolation,
+late writes and cleanup retries. No deployed services were exercised.
 
 Hosted MarkItDown extraction through `7552c593` passed 376 focused backend
 tests with local PostgreSQL and Azurite, 117 dashboard tests, 33 packaging
