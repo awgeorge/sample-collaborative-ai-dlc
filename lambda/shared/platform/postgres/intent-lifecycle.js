@@ -8,6 +8,8 @@ import { createIntentRewind } from './intent-rewind.js';
 import { checkEditWindow } from './quorum-state.js';
 import { lockReviewer, requireWorkflowDecision } from './stage-decisions.js';
 
+const needsWorkflow = ({ enforce, member }) => enforce && member.membershipRole !== 'owner';
+
 // Resolve the run from locked state. The version only fences stale requests.
 // The caller never selects a controller route, credential or callback.
 export function createIntentLifecycle({
@@ -27,8 +29,8 @@ export function createIntentLifecycle({
   inventory,
   retireGate,
 }) {
-  function withRun({ projectId, intentId, userId, input }, change) {
-    return transaction(pool, async (db) => {
+  async function withRun({ projectId, intentId, userId, input }, change) {
+    const inspect = async (db) => {
       const reviewer = await lockReviewer(db, projectId, userId);
       const meta = await lock(db, intentId);
       if (
@@ -47,6 +49,16 @@ export function createIntentLifecycle({
         input.ifRunVersion !== intentRunVersion(meta)
       )
         throw conditionalFailure('The hosted run changed. Reload this intent.');
+      return { reviewer, meta };
+    };
+    // Catalog reads can require other pool connections. Hold no locks while
+    // resolving the pin, then authorize against live membership under lock.
+    const before = await transaction(pool, inspect);
+    const pinned = needsWorkflow(before.reviewer)
+      ? await loadPinnedLibrary(library, before.meta)
+      : null;
+    return transaction(pool, async (db) => {
+      const { reviewer, meta } = await inspect(db);
       const scope = intentScope({
         projectId,
         intentId,
@@ -58,9 +70,10 @@ export function createIntentLifecycle({
         throw conditionalFailure();
       const stage = run.plan.stages[run.index];
       const decide = async (stageIds) => {
-        if (!reviewer.enforce || reviewer.member.membershipRole === 'owner') return;
-        const { workflow } = await loadPinnedLibrary(library, meta);
-        await requireWorkflowDecision(db, roles, { meta, ...reviewer }, workflow, stageIds);
+        if (!needsWorkflow(reviewer)) return;
+        if (!pinned || !isDeepStrictEqual(before.meta, meta))
+          throw conditionalFailure('The intent changed during authorization');
+        await requireWorkflowDecision(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
       };
       await checkEditWindow(db, meta);
       return change({ db, meta, run, stage, actor: userId, decide });

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { filesFromCompatibilityFixture } from '../../aidlc-compatibility.js';
+import { generateStagePolicies } from '../../stage-responsibilities.js';
 import { buildReleaseBundle } from '../../aidlc-release.js';
 import { createDatabase, migrateDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
@@ -736,6 +737,76 @@ it('cancels only the displayed hosted run and fences pending and late work', asy
   expect(await f.step()).toEqual({ state: 'CANCELLED' });
 });
 
+it('requires decisions for every reached stage a rewind will replace', async () => {
+  const f = await hostedRun(true);
+  await f.step();
+  await f.step();
+  await f.complete();
+  await f.step();
+  await f.complete();
+  const { projectId, intentId } = f.scope;
+  const { userId, runVersion: ifRunVersion } = f;
+  await platform.membership.setStageRoleOverride({
+    spaceId: projectId,
+    actorId: owner,
+    override: true,
+  });
+  const placements = f.dispatch.mock.calls.map(([{ stage }], i) => ({
+    stageId: stage.stageId,
+    permissions: { decisionMakerRoles: [i ? 'product-owner' : 'developer'], contributorRoles: [] },
+  }));
+  const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
+  const { intentWorkflow } = createPostgresExecutionRepository(pool, {
+    binding: platform.binding,
+    intentLaunch,
+    library: { loadLibrary: async () => ({ workflow }) },
+    roles: {
+      members: async () => [
+        { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
+        { userId, membershipRole: 'member', effectiveRoles: ['developer'] },
+      ],
+    },
+  });
+  const request = { projectId, intentId, userId, input: { ifRunVersion } };
+  for (const action of ['cancel', 'recover', 'rewind']) {
+    const input =
+      action === 'rewind' ? { ifRunVersion, fromStageId: placements[0].stageId } : request.input;
+    await expect(intentWorkflow.lifecycle[action]({ ...request, input })).rejects.toMatchObject({
+      code: 'STAGE_PERMISSION_DENIED',
+    });
+  }
+  expect((await platform.execution.getExecution(intentId)).status).toBe('WAITING');
+});
+
+it('rechecks access after loading the pinned decision policy without holding a membership lock', async () => {
+  const f = await hostedRun();
+  const { projectId, intentId } = f.scope;
+  const { userId, runVersion: ifRunVersion } = f;
+  const { intentWorkflow } = createPostgresExecutionRepository(pool, {
+    binding: platform.binding,
+    intentLaunch,
+    library: {
+      async loadLibrary(selection) {
+        const resolved = await platform.library.loadLibrary(selection);
+        await platform.membership.change({
+          spaceId: projectId,
+          userId,
+          actorId: owner,
+          role: null,
+          before: await platform.membership.get(projectId, userId),
+          action: 'member-removed',
+        });
+        return resolved;
+      },
+    },
+  });
+  await expect(
+    intentWorkflow.lifecycle.cancel({ projectId, intentId, userId, input: { ifRunVersion } }),
+  ).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
+  expect((await platform.execution.getExecution(intentId)).status).toBe('CREATED');
+  expect(await f.signals()).toHaveLength(1);
+});
+
 it('closes a failed hosted attempt or cancels an undelivered start', async () => {
   const failed = await hostedRun();
   await failed.step();
@@ -746,6 +817,23 @@ it('closes a failed hosted attempt or cancels an undelivered start', async () =>
   expect((await fresh.post('cancel')).body.status).toBe('CANCELLED');
   expect(await fresh.step()).toEqual({ state: 'CANCELLED' });
   expect(fresh.dispatch).not.toHaveBeenCalled();
+});
+
+it('leaves a live outbox lease with its relay and retires a recovery overtaken by cancellation', async () => {
+  const f = await hostedRun();
+  const { intentId: executionId, route } = f.scope;
+  const [delivery] = await platform.outbox.claim({ executionId, intentRoute: route });
+  expect((await f.post('recover')).status).toBe(409);
+  await platform.outbox.acknowledge(delivery);
+  expect((await f.post('recover')).status).toBe(202);
+  expect((await f.post('cancel')).status).toBe(200);
+  const client = { taskHubName: taskHub.name, getStatus: vi.fn(), startNew: vi.fn() };
+  const workflow = createIntentClient({ client, taskHub, intent: controller });
+  expect(await deliverWorkflowSignals({ outbox: platform.outbox, workflow, executionId })).toEqual({
+    delivered: 2,
+  });
+  expect(client.startNew).not.toHaveBeenCalled();
+  expect((await f.signals()).filter((s) => s.signal_name === 'intent-start')).toHaveLength(1);
 });
 
 it('recovers a failed listener from the committed cursor without another worker or new run', async () => {
@@ -861,6 +949,40 @@ it('rewinds once, archives only affected work and rejects stale requests and cal
   expect((await f.signals()).filter((s) => s.signal_name === 'intent-start')).toHaveLength(2);
 });
 
+it('preserves the parked run during drain and requires the new starter’s own connection', async () => {
+  const f = await hostedRun();
+  await f.step();
+  await f.step();
+  await f.complete();
+  const { intentId, projectId } = f.scope;
+  const input = { fromStageId: f.dispatch.mock.calls[0][0].stage.stageId };
+  const saved = await platform.execution.getExecution(intentId);
+  const userId = await user();
+  await platform.membership.change({
+    spaceId: projectId,
+    userId,
+    actorId: owner,
+    role: 'member',
+    action: 'member-added',
+  });
+  const restart = () => f.post('rewind', input, api(userId));
+  expect((await restart()).body.code).toBe('COPILOT_RECONNECT_REQUIRED');
+  await connect(userId);
+  await withIntentDrain(pool, async () => {
+    expect((await restart()).body.code).toBe('INTENT_DRAINING');
+  });
+  expect(await platform.execution.getExecution(intentId)).toEqual(saved);
+  expect((await platform.execution.getHumanTask(intentId, saved.pendingHumanTaskId)).status).toBe(
+    'pending',
+  );
+  expect((await restart()).status).toBe(202);
+  expect(await platform.execution.getExecution(intentId)).toMatchObject({
+    startedBy: userId,
+    credentialBinding: { userId },
+    methodologyRelease: saved.methodologyRelease,
+  });
+});
+
 it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
   const f = await hostedRun(true);
   const profile = randomUUID();
@@ -933,6 +1055,18 @@ it('reuses the sealed upstream workspace and redeems only the new worker attempt
   const discarded = await work('FAILED', upstream);
   expect(await f.step()).toEqual({ state: 'FAILED' });
   const fromStageId = f.dispatch.mock.calls.at(-1)[0].stage.stageId;
+  // A missing upstream receipt must not fall back to the failed stage's workspace.
+  const jobKey = 'INTENT_JOB#' + upstream.dispatchId;
+  await pool.query(
+    "UPDATE process_records SET data=data-'checkpoint' WHERE execution_id=$1 AND record_key=$2",
+    [executionId, jobKey],
+  );
+  expect((await f.post('rewind', { fromStageId })).status).toBe(409);
+  expect((await platform.execution.getExecution(executionId)).status).toBe('FAILED');
+  await pool.query(
+    "UPDATE process_records SET data=jsonb_set(data,'{checkpoint}',$3::jsonb) WHERE execution_id=$1 AND record_key=$2",
+    [executionId, jobKey, upstream],
+  );
   const restarted = await f.post('rewind', { fromStageId });
   expect(restarted).toMatchObject({ status: 202, body: { steering: null } });
   const scope = {
@@ -957,6 +1091,35 @@ it('reuses the sealed upstream workspace and redeems only the new worker attempt
     ).status,
   ).toBe(200);
   expect(await step()).toEqual({ state: 'SUCCEEDED' });
+
+  // A second rewind from the first stage drops both prior workspaces.
+  // Its downstream attempt must earn a new approval, even after success.
+  const second = await f.post('rewind', {
+    ifRunVersion: restarted.body.intent.hostedCopilot.runVersion,
+    fromStageId: f.dispatch.mock.calls[0][0].stage.stageId,
+  });
+  expect(second.status).toBe(202);
+  const replacement = await platform.execution.getExecution(executionId);
+  const nextStep = () =>
+    controller.step(
+      { ...scope, orchestratorRunId: replacement.orchestratorRunId },
+      { activities: platform.controllerActivities, dispatch: f.dispatch },
+    );
+  await nextStep();
+  await nextStep();
+  const rebuilt = await work('SUCCEEDED', undefined);
+  await nextStep();
+  await nextStep();
+  await work('SUCCEEDED', rebuilt);
+  expect(await nextStep()).toEqual({ state: 'WAITING' });
+  const latest = await platform.execution.getExecution(executionId);
+  expect(latest.pendingHumanTaskId).not.toBe(gate.humanTaskId);
+  expect(
+    await platform.execution.getHumanTask(executionId, latest.pendingHumanTaskId),
+  ).toMatchObject({ stageAttempt: 2, status: 'pending' });
+  expect((await platform.execution.getHumanTask(executionId, gate.humanTaskId)).status).toBe(
+    'answered',
+  );
 });
 
 it('rolls back archival, stage retirement and a queued replacement together', async () => {
