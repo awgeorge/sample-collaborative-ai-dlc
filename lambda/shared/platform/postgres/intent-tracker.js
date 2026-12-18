@@ -44,7 +44,7 @@ export async function reconcileIssue({ ticket, owned, provider, put, clock, ids 
         record.availableAt = new Date(Date.parse(clock()) + 180000).toISOString();
         await put(db, record);
       }
-      return { pin: run.plan.githubIssue, scope, repositories, tracker };
+      return { pin: run.plan.githubIssue, bindings: run.plan.github, scope, repositories, tracker };
     });
   let failure;
   try {

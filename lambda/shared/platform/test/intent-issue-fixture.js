@@ -29,6 +29,7 @@ export function issueFixture(binding) {
       const comment = { id: comments.length + 1, body: JSON.parse(body).body };
       comments.push(comment);
       writes.push('comment');
+      faults.afterComment?.();
       if (faults.lostComment) throw new Error('private lost write');
       return Response.json(comment, { status: 201 });
     }

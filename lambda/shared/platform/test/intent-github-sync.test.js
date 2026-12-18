@@ -1,3 +1,4 @@
+import { deliveryView } from '../../final-delivery-view.js';
 import { it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { syncGitHubIssue } from '../intent-github-sync.js';
@@ -104,6 +105,10 @@ it.for(['denied', 'exhausted'])(
       status: 'succeeded',
       tracker: { due: false, state: 'BLOCKED' },
     });
+    const view = deliveryView({}, { ...record, hostedGitHub: true });
+    expect(view.issueSync).toBe('blocked');
+    expect(JSON.stringify(view)).not.toContain(record.tracker.marker);
+    expect(view).not.toHaveProperty('tracker');
     expect(remote.writes).toEqual([]);
     expect(put.mock.calls.at(-1)[1].eventType).toBe('v2.tracker.blocked');
     expect(JSON.stringify(put.mock.calls)).not.toContain('private credentials');

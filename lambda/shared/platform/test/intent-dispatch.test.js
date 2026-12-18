@@ -997,6 +997,18 @@ async function verifyDelivery(f, github, branch, repos) {
   expect(await tick()).toBe('done');
   expect((await delivery()).phase).toBe('cleanup');
   expect(remote.pulls).toHaveLength(2);
+  const tip = github.head(repos[1], 'main');
+  const previous = github.git(repos[1], ['rev-parse', 'main^']);
+  tracker.faults.afterComment = () =>
+    github.git(repos[1], ['update-ref', 'refs/heads/main', previous]);
+  expect(await tick()).toBe('retry');
+  expect(tracker.writes).toEqual(['comment', 'comment']);
+  expect(tracker.issue.state).toBe('open');
+  delete tracker.faults.afterComment;
+  github.git(repos[1], ['update-ref', 'refs/heads/main', tip]);
+  await deliveryDue(f);
+  expect(await tick()).toBe('done');
+  expect(await tick()).toBe('done');
   tracker.faults.lostClose = true;
   expect(await tick()).toBe('retry');
   expect(remote.deleted).toEqual([]);

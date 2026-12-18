@@ -213,6 +213,23 @@ export function createGitHubDelivery(access) {
       check((await head(update.name.slice('refs/heads/'.length))) === null);
     return 'removed';
   }
-  const syncIssue = (task, beforeWrite) => syncGitHubIssue(access, task, beforeWrite);
+  function syncIssue(task, beforeWrite) {
+    // A review pass and an issue update are separate timer claims. A force
+    // push can invalidate an earlier merge even between comment and close.
+    return syncGitHubIssue(access, task, async () => {
+      if (task.tracker.state === 'PR_MERGED') {
+        check(task.repositories.length === task.bindings.length);
+        for (const [i, row] of task.repositories.entries()) {
+          const binding = task.bindings[i];
+          validate(binding, row);
+          if (row.status === 'no_change') continue;
+          const reader = await repository(binding, 'read', 'read');
+          const verified = await inspect(reader, binding, row, row.pr.prNumber);
+          check(verified.prState === 'merged');
+        }
+      }
+      await beforeWrite();
+    });
+  }
   return { publish, cleanup, syncIssue };
 }

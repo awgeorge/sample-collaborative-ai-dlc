@@ -9,6 +9,14 @@ export const deliveryStatus = (repositories) => {
   return 'failed';
 };
 
+function issueStatus(tracker) {
+  if (tracker.state === 'BLOCKED') return 'blocked';
+  if (tracker.lastError) return 'retry';
+  if (tracker.state === 'COMPLETED') return 'closed';
+  if (tracker.state === 'WAITING_FOR_MERGE') return 'waiting';
+  return 'pending';
+}
+
 export const deliveryView = (meta, delivery) => {
   if (!delivery)
     return {
@@ -25,19 +33,7 @@ export const deliveryView = (meta, delivery) => {
       : null,
     leaseUntil: delivery.leaseUntil,
     ...(delivery.hostedGitHub && { githubPhase: delivery.phase }),
-    ...(delivery.hostedGitHub &&
-      delivery.tracker && {
-        issueSync:
-          delivery.tracker.state === 'BLOCKED'
-            ? 'blocked'
-            : delivery.tracker.lastError
-              ? 'retry'
-              : delivery.tracker.state === 'COMPLETED'
-                ? 'closed'
-                : delivery.tracker.state === 'WAITING_FOR_MERGE'
-                  ? 'waiting'
-                  : 'pending',
-      }),
+    ...(delivery.hostedGitHub && delivery.tracker && { issueSync: issueStatus(delivery.tracker) }),
     repositories: (delivery.repositories ?? []).map(
       ({
         repoId,
