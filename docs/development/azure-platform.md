@@ -1457,7 +1457,10 @@ stay local to the workspace. Sensors use conservative file coverage.
 
 **Editing the checkout.** New hosted Copilot plans with a code-generation
 stage (a workspace requirement or a `code-generation-plan` output) require
-a GitHub binding with `checks = "typescript-v1"` on **every** repository.
+a GitHub binding with `checks` on **every** repository. Set it to
+`typescript-v1` for dependency-free projects or `typescript-npm-v1` for
+projects using the approved npm packages. A run can use both profiles on
+different repositories.
 Startup returns `UNSUPPORTED_INTENT_PLAN` if any profile is missing.
 Artifact-only plans can still run without repositories. On other plans,
 an explicit profile also requires checks for that repository. The controller
@@ -1466,9 +1469,9 @@ their original tool set, including on recovery. Drain workers and deploy
 the API, controller, gateway and worker together before admitting new runs.
 This needs no schema migration.
 
-**Supported build and tests.** The first profile targets dependency-free
-TypeScript libraries. Use `src/**/*.ts` and `test/**/*.test.ts` with plain
-UTF-8, regular file modes, alphanumeric, underscore or hyphen name components
+**Supported build and tests.** Both profiles use `src/**/*.ts` and
+`test/**/*.test.ts` with plain UTF-8 and regular file modes. Use letters,
+digits, underscores or hyphens for name components
 and relative `.js` imports. Each test module must directly export at least
 one synchronous zero-argument function named `testName` or `test_name`.
 A passing test returns the boolean `true`. Existing tests must remain intact.
@@ -1484,19 +1487,57 @@ export function testSum() {
 
 The controller checks the pinned layout before author dispatch. Markdown,
 text, README, LICENSE, NOTICE and protected workflow files can accompany
-the source. Package manifests, build scripts, repository compiler settings,
-dependencies and other file formats are unsupported. The profile allows up
-to 100 TypeScript files, 128 KiB each, 1 MiB of serialized input per project,
-20 test modules and 200 tests. The worker bundles the compiler and standard
-declarations. It compiles with strict TypeScript targeting ES2022 and runs
+the source. Both profiles reject build scripts, repository compiler settings
+and other file formats. The npm profile also requires two package files
+described below. Each project allows up to 100 TypeScript files, 20 test
+modules and 200 tests. Each input file is limited to 128 KiB. The serialized
+input, including both package files when present, must fit in 1 MiB.
+
+The worker bundles the compiler and standard declarations. It compiles
+with strict TypeScript targeting ES2022 and runs
 the emitted modules in QuickJS WebAssembly without host APIs. The subprocess
 has a 12-second deadline and a 192 MiB old-space limit. The guest has a
 two-second execution budget, 32 MiB of memory and a 512 KiB stack limit.
 
+**Pinned npm dependencies.** Set `checks = "typescript-npm-v1"` on the
+repository entry in `intent_applications.github.repositories`. Commit a root
+`package.json` and npm `package-lock.json` with `lockfileVersion: 3` and a flat
+package graph.
+Use ES modules and import declared dependencies by package name. For example,
+a project using `import Decimal from 'decimal.js'` can declare
+
+```json
+{
+  "name": "sample-pricing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": { "decimal.js": "10.6.0" }
+}
+```
+
+The approved runtime packages are `decimal.js@10.6.0`, `zod@4.6.7`,
+`strip-ansi@7.2.0` and `ansi-regex@6.2.2`. Include at least one. The only
+optional development dependency is `typescript@6.0.3`. Selectors can use an
+exact version or prefix that same version with `^` or `~`. The lock must pin
+the exact versions, npm registry URLs, integrity hashes and transitive edges.
+For example, `strip-ansi` needs `ansi-regex` in the lock. Project code must
+declare `ansi-regex` directly to import it. Subpath imports, extra packages,
+aliases, workspaces, lifecycle scripts and registry overrides are unsupported.
+
+The worker image embeds the approved ES modules and type declarations.
+The worker never runs npm, fetches packages or loads a checkout's
+`node_modules`. The author can read both package files. Changing either
+file requires a new pinned source revision. The controller checks them
+against the original checkout and compares the worker's lockfile SHA-256
+with its own before storing the receipt. Changing the package set requires
+a reviewed catalog, matching worker lock and library digest, and a new
+coordinated release.
+
 Before human validation and publication the controller verifies each sealed
-project in a separate signed, single-use session. The verifier receives source
-files without the conversation, model grant or Git credentials. PostgreSQL
-records a `v2.git.checks` event and a receipt containing the exact tree,
+project in a separate signed, single-use session. The verifier receives the
+source and any required package files without the conversation, model grant
+or Git credentials. PostgreSQL records a `v2.git.checks` event and a receipt containing the exact tree,
 checkpoint digest, worker version, diff counts, result and passing test count.
 A completed build includes an output digest. Matching evidence can be reused
 for the same run and checkpoint. A lane and its integrated result require

@@ -1,6 +1,6 @@
 # Azure migration gap assessment
 
-**18 December 2026 · [awgeorge PR #1](https://github.com/awgeorge/sample-collaborative-ai-dlc/pull/1) · local follow-up through `71c5a3a3`, including `main` at `2416aad7`**
+**18 December 2026 · [awgeorge PR #1](https://github.com/awgeorge/sample-collaborative-ai-dlc/pull/1) · local follow-up through `bd1eb073`, including `main` at `2416aad7`**
 
 **Decision — keep hosted starts disabled.** The repository has a locally tested
 path for gated Copilot work with GitHub, a release-bound dashboard and
@@ -47,16 +47,17 @@ uses one document replica and requires capacity and failover measurements.
 ### 3. Prove what the worker can deliver
 
 The [governed runner](lambda/agentcore/checks/intent-check-runner.js) supports
-dependency-free TypeScript with synchronous tests. The author can preview
-checks through the [gateway](lambda/shared/platform/intent-mcp-http.js).
+dependency-free TypeScript and a [pinned npm package set](lambda/shared/platform/intent-check-npm.js)
+with synchronous tests. The author can preview checks through the
+[gateway](lambda/shared/platform/intent-mcp-http.js).
 The [controller](lambda/shared/platform/postgres/intent-github.js) verifies
 sealed unit and integrated trees independently before publication. Local
-fixtures cover a failing combined tree, protected tests, lost replies and
-multi-repository recovery.
+fixtures cover a failing combined tree, protected tests, lost replies,
+lockfile drift, undeclared imports and multi-repository recovery.
 
-Qualify this profile on a representative project in the managed pool. Verify
-the evidence against the published Git trees, resource bounds and network
-isolation. Projects needing package installation, custom build scripts or
+Qualify the selected profile on a representative project in the managed pool.
+Verify the evidence against published Git trees, package locks, resource bounds
+and network isolation. Projects needing package installation, custom build scripts or
 other toolchains still require a separately governed profile. Keep shell
 and credential access disabled.
 
