@@ -1,3 +1,6 @@
+import { intentExecutionDisabledReason } from '@/lib/intentActions';
+import { useHostedRecovery } from '@/components/intent/useHostedRecovery';
+import { IntentExecutionNotice } from '@/components/intent/IntentExecutionNotice';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useIntent } from '@/contexts/IntentContext';
@@ -122,6 +125,7 @@ function IntentOverview() {
   const [retryingLoad, setRetryingLoad] = useState(false);
   const { project } = useProjectCache(projectId);
   const { readOnly: spaceReadOnly, canManage } = useSpacePermissions();
+  const hosted = useHostedRecovery(detail?.intent, reload);
   const executionReason = intentExecutionDisabledReason(detail?.intent);
   const readOnly = spaceReadOnly || Boolean(executionReason);
 
@@ -210,9 +214,20 @@ function IntentOverview() {
   const failedStage = useMemo(
     () =>
       detail?.intent.status === 'FAILED'
-        ? (stageRows.find((row) => row.planned && row.state === 'FAILED') ?? null)
+        ? (stageRows.find(
+            (row) =>
+              row.planned &&
+              (row.state === 'FAILED' ||
+                (detail.intent.hostedCopilot?.runVersion &&
+                  row.stageId === detail.intent.currentStage)),
+          ) ?? null)
         : null,
-    [detail?.intent.status, stageRows],
+    [
+      detail?.intent.status,
+      detail?.intent.hostedCopilot?.runVersion,
+      detail?.intent.currentStage,
+      stageRows,
+    ],
   );
 
   const calloutDetail = useMemo(() => {
@@ -320,7 +335,7 @@ function IntentOverview() {
   // cancelling a run are decisions, so they still require stage permission.
   const recoveryStageId = failedStage?.stageId ?? intent.currentStage;
   const mayRecover =
-    intent.failure?.code !== 'section_aborted' ||
+    (!intent.hostedCopilot && intent.failure?.code !== 'section_aborted') ||
     !recoveryStageId ||
     mayControlStage(recoveryStageId);
   const activeStages = detail.stages.filter((stage) =>
@@ -332,6 +347,7 @@ function IntentOverview() {
       ? activeStages.every((stage) => mayControlStage(stage.stageId))
       : mayControlStage(intent.currentStage ?? firstNonAutomaticStageId));
   const outcomeActions = {
+    recover: canCancel ? hosted?.action : undefined,
     restartFromStage: failedStage
       ? {
           stageId: failedStage.stageId,
@@ -342,6 +358,7 @@ function IntentOverview() {
       : undefined,
     startAgain:
       !native &&
+      !intent.hostedCopilot &&
       ((intent.status === 'FAILED' && !failedStage) ||
         (intent.status === 'CREATED' && derived.stalled))
         ? {
@@ -389,6 +406,7 @@ function IntentOverview() {
         )}
 
         <IntentExecutionNotice intent={intent} />
+        {hosted?.notice}
         <IntentPageHeader
           intent={intent}
           lastActivityAt={lastActivityAt}
@@ -399,6 +417,8 @@ function IntentOverview() {
             <>
               <DiscussButton entityType="intent" entityTitle={intent.title || 'Intent'} />
               <IntentActionsMenu
+                key={intent.hostedCopilot?.runVersion}
+                extraItems={canCancel ? hosted?.item : null}
                 intent={intent}
                 onConfiguration={() => setConfigurationOpen(true)}
                 onReshape={() => setReshapeOpen(true)}
@@ -428,6 +448,7 @@ function IntentOverview() {
         )}
 
         <IntentOutcomeCallout
+          key={intent.hostedCopilot?.runVersion}
           detail={calloutDetail}
           lastActivityAt={lastActivityAt}
           links={{
@@ -495,5 +516,3 @@ function IntentOverview() {
     </div>
   );
 }
-import { intentExecutionDisabledReason } from '@/lib/intentActions';
-import { IntentExecutionNotice } from '@/components/intent/IntentExecutionNotice';

@@ -32,6 +32,7 @@ import { UnitLaneBoard, isFanoutActive } from '@/components/intent/UnitLaneBoard
 import { AgentProgressCard } from '@/components/intent/AgentProgressCard';
 import { IntentOutcomeCallout } from '@/components/intent/IntentOutcomeCallout';
 import { IntentPageHeader } from '@/components/intent/IntentPageHeader';
+import { useHostedRecovery } from '@/components/intent/useHostedRecovery';
 import { IntentExecutionNotice } from '@/components/intent/IntentExecutionNotice';
 import { isNativeIntent } from '@/lib/nativeIntent';
 import { describeFailure } from '@/lib/failureReasons';
@@ -231,6 +232,7 @@ export default function IntentView() {
   // too; hiding the button just avoids a guaranteed 403).
   const { project } = useProjectCache(projectId ?? null);
   const { readOnly: spaceReadOnly, canManage } = useSpacePermissions();
+  const hosted = useHostedRecovery(detail?.intent, reload);
   const executionReason = intentExecutionDisabledReason(detail?.intent);
   const readOnly = spaceReadOnly || Boolean(executionReason);
   const canDelete = canManage ?? project?.userRole === 'owner';
@@ -286,7 +288,13 @@ export default function IntentView() {
   // plan setup, or a stranded CREATED hand-off) still require a full start.
   const failedStage =
     detail?.intent.status === 'FAILED'
-      ? (stageRows.find((stage) => stage.planned && stage.state === 'FAILED') ?? null)
+      ? (stageRows.find(
+          (stage) =>
+            stage.planned &&
+            (stage.state === 'FAILED' ||
+              (detail.intent.hostedCopilot?.runVersion &&
+                stage.stageId === detail.intent.currentStage)),
+        ) ?? null)
       : null;
   const recover = async (action: () => Promise<void>) => {
     if (!projectId || !intentId) return;
@@ -448,7 +456,7 @@ export default function IntentView() {
   const reshapeBlockedReason = spaceReadOnly ? VIEW_ONLY_REASON : reshapeDisabledReason(intent);
   const canReshape = reshapeBlockedReason === undefined;
   const mayRecover =
-    intent.failure?.code !== 'section_aborted' ||
+    (!intent.hostedCopilot && intent.failure?.code !== 'section_aborted') ||
     !(failedStage?.stageId ?? intent.currentStage) ||
     mayControlStage(failedStage?.stageId ?? intent.currentStage);
   // Pre-stage progress: before any stage row exists, init-ws lifecycle events
@@ -466,7 +474,8 @@ export default function IntentView() {
   const derived = deriveIntentStatus(intent, { lastActivityAt, gates });
   // The only runs this page puts a recovery line above the work for: a failed
   // one and a hand-off that never started.
-  const needsRecovery = isFailed || (intent.status === 'CREATED' && derived.stalled);
+  const needsRecovery =
+    isFailed || ((intent.status === 'CREATED' || Boolean(hosted)) && derived.stalled);
   const isCredentialFailure =
     isFailed && Boolean(intent.failure?.code && CREDENTIAL_FAILURE_CODES.has(intent.failure.code));
   const credentialSettingsPath = isCredentialFailure
@@ -478,6 +487,7 @@ export default function IntentView() {
     : null;
   const workPath = `/space/${projectId}/intent/${intentId}`;
   const recoveryActions = {
+    recover: canCancel ? hosted?.action : undefined,
     restartFromStage: failedStage
       ? {
           stageId: failedStage.stageId,
@@ -487,18 +497,20 @@ export default function IntentView() {
         }
       : undefined,
     // Starting again replays a workflow, which a native intent does not have.
-    startAgain: native
-      ? undefined
-      : {
-          pending: starting,
-          disabled: readOnly || starting || !mayRecover,
-          onClick: () => void handleStartAgain(),
-        },
+    startAgain:
+      native || intent.hostedCopilot
+        ? undefined
+        : {
+            pending: starting,
+            disabled: readOnly || starting || !mayRecover,
+            onClick: () => void handleStartAgain(),
+          },
   };
 
   return (
     <div className="flex flex-col gap-6">
       <IntentExecutionNotice intent={intent} />
+      {hosted?.notice}
       <IntentPageHeader
         intent={intent}
         lastActivityAt={lastActivityAt}
@@ -524,6 +536,8 @@ export default function IntentView() {
             )}
             <DiscussButton entityType="intent" entityTitle={intent.title || 'Intent'} />
             <IntentActionsMenu
+              key={intent.hostedCopilot?.runVersion}
+              extraItems={canCancel ? hosted?.item : null}
               intent={intent}
               onConfiguration={() => setConfigurationOpen(true)}
               onReshape={() => setReshapeOpen(true)}
@@ -555,6 +569,7 @@ export default function IntentView() {
           Restart, as the failure box always did. */}
       {!reviewGateId && needsRecovery && (
         <IntentOutcomeCallout
+          key={intent.hostedCopilot?.runVersion}
           detail={withStageFailure(detail)}
           lastActivityAt={lastActivityAt}
           actions={recoveryActions}

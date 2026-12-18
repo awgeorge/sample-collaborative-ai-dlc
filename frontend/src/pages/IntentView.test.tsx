@@ -87,6 +87,7 @@ const get = vi.fn();
 const start = vi.fn();
 const rewind = vi.fn();
 const answerGate = vi.fn();
+const recoverHosted = vi.fn();
 const repair = vi.fn();
 const exportWorkflow = vi.fn();
 const cancel = vi.fn();
@@ -103,6 +104,7 @@ vi.mock('@/services/intents', () => ({
     start: (...a: unknown[]) => start(...a),
     rewind: (...a: unknown[]) => rewind(...a),
     answerGate: (...a: unknown[]) => answerGate(...a),
+    recover: (...a: unknown[]) => recoverHosted(...a),
     repair: (...a: unknown[]) => repair(...a),
     exportWorkflow: (...a: unknown[]) => exportWorkflow(...a),
     cancel: (...a: unknown[]) => cancel(...a),
@@ -3371,6 +3373,7 @@ describe('IntentView — Work header, recovery line and actions', () => {
       stages: [],
     });
     cancel.mockReset();
+    recoverHosted.mockReset();
     del.mockReset();
     start.mockReset();
     rewind.mockReset();
@@ -3831,6 +3834,76 @@ describe('IntentView — Work header, recovery line and actions', () => {
     const products = await screen.findByText('Work products');
     expect(pr.compareDocumentPosition(products) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
     expect(screen.queryByText('SUCCEEDED')).toBeNull();
+  });
+
+  const hostedCopilot = { model: 'approved', runVersion: 'v1' };
+
+  it('fences cancellation of the displayed hosted run', async () => {
+    get.mockResolvedValue({
+      ...baseDetail({ status: 'WAITING', hostedCopilot, pendingHumanTaskId: 'h1' }),
+      gates: [waitingGate('h1', 1)],
+    });
+    cancel.mockResolvedValue(baseDetail({ status: 'CANCELLED' }).intent);
+    renderAt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Intent actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Cancel run' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel run' }));
+    expect(cancel).toHaveBeenCalledWith('p1', 'i1', 'v1');
+  });
+
+  it('requests listener recovery for the existing run without starting or rewinding', async () => {
+    get.mockResolvedValue(baseDetail({ status: 'RUNNING', hostedCopilot }));
+    recoverHosted.mockResolvedValue({});
+    renderAt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Intent actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Recover run' }));
+    expect(await screen.findByText(/Recovery requested/)).toBeInTheDocument();
+    expect(recoverHosted).toHaveBeenCalledWith('p1', 'i1', 'v1');
+    expect(start).not.toHaveBeenCalled();
+    expect(rewind).not.toHaveBeenCalled();
+  });
+
+  it('reports a stale hosted hand-off without falling back to a restart', async () => {
+    const old = new Date(Date.now() - DAY).toISOString();
+    get.mockResolvedValue(
+      baseDetail({ status: 'CREATED', hostedCopilot, createdAt: old, updatedAt: old }),
+    );
+    recoverHosted.mockRejectedValue(new Error('Reload this run'));
+    renderAt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Recover run' }));
+    expect(await screen.findByText('Reload this run')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart workflow' })).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    expect(rewind).not.toHaveBeenCalled();
+  });
+
+  it('rewinds a failed hosted worker even if its last stage update still says running', async () => {
+    compiled.mockResolvedValue({
+      graph: { nodes: [{ stageId: 'reverse-engineering', phasePath: '01', order: 1 }], edges: [] },
+    });
+    get.mockResolvedValue({
+      ...baseDetail({ status: 'FAILED', currentStage: 'reverse-engineering', hostedCopilot }),
+      stages: [
+        {
+          stageInstanceId: 'si-re',
+          stageId: 'reverse-engineering',
+          state: 'RUNNING',
+          phase: 'inception',
+        },
+      ],
+    });
+    rewind.mockResolvedValue({});
+    renderAt();
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Restart from Reverse Engineering' }),
+    );
+    const dialog = await screen.findByRole('alertdialog');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Restart from this stage' }));
+    expect(rewind).toHaveBeenCalledWith('p1', 'i1', {
+      fromStageId: 'reverse-engineering',
+      ifRunVersion: 'v1',
+    });
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('confirms Cancel run in an AlertDialog instead of window.confirm', async () => {

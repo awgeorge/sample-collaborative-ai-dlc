@@ -89,7 +89,7 @@ export interface Intent {
   /** Omitted by legacy hosts; false explicitly disables execution controls. */
   executionEnabled?: boolean;
   /** A single hosted worker profile, separate from the AWS CLI picker. */
-  hostedCopilot?: { model: string };
+  hostedCopilot?: { model: string; runVersion?: string };
   /** Imported or foreign-host history whose authored state cannot be changed here. */
   readOnly?: boolean;
   configurationPending?: boolean;
@@ -1529,8 +1529,16 @@ export const intentsService = {
       projectId,
       api.post<Intent>(`/projects/${projectId}/intents/${intentId}/start`, input ?? {}),
     ),
-  cancel: (projectId: string, intentId: string) =>
-    listWrite(projectId, api.post<Intent>(`/projects/${projectId}/intents/${intentId}/cancel`, {})),
+  cancel: (projectId: string, intentId: string, ifRunVersion?: string) =>
+    listWrite(
+      projectId,
+      api.post<Intent>(
+        `/projects/${projectId}/intents/${intentId}/cancel`,
+        ifRunVersion ? { ifRunVersion } : {},
+      ),
+    ),
+  recover: (projectId: string, intentId: string, ifRunVersion: string) =>
+    api.post<Intent>(`/projects/${projectId}/intents/${intentId}/recover`, { ifRunVersion }),
   exportWorkflow: (projectId: string, intentId: string, harness?: NativeExportHarness) =>
     api.post<NativeWorkflowExport>(
       `/projects/${projectId}/intents/${intentId}/export`,
@@ -1547,7 +1555,7 @@ export const intentsService = {
   rewind: (
     projectId: string,
     intentId: string,
-    input: { fromStageId: string; guidance?: string },
+    input: { fromStageId: string; guidance?: string; ifRunVersion?: string },
   ) =>
     api.post<{ intent: Intent; steering: IntentSteering | null }>(
       `/projects/${projectId}/intents/${intentId}/rewind`,

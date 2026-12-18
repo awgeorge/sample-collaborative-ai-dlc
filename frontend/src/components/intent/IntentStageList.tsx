@@ -468,6 +468,7 @@ function StageRow({
     (mayControlStage(row.stageId) ||
       (!readOnly &&
         detail?.intent.status === 'FAILED' &&
+        !detail.intent.hostedCopilot &&
         detail.intent.failure?.code !== 'section_aborted')) &&
     row.planned &&
     row.state === 'FAILED' &&
@@ -554,7 +555,13 @@ function StageRow({
           Retry failed: {retryError}
         </p>
       )}
-      {selected && <StageDetail row={row} durationInHeading={!!duration} />}
+      {selected && (
+        <StageDetail
+          key={detail?.intent.hostedCopilot?.runVersion}
+          row={row}
+          durationInHeading={!!duration}
+        />
+      )}
     </div>
   );
 }

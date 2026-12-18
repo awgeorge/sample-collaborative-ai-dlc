@@ -71,6 +71,21 @@ describe('intentsService request paths', () => {
     });
   });
 
+  it('sends the displayed hosted run version only on the scoped lifecycle requests', async () => {
+    const version = { ifRunVersion: 'current' };
+    await intentsService.recover('p1', 'i1', version.ifRunVersion);
+    await intentsService.cancel('p1', 'i1', version.ifRunVersion);
+    const rewind = { ...version, fromStageId: 'plan', guidance: 'Review the new scope' };
+    await intentsService.rewind('p1', 'i1', rewind);
+    await intentsService.cancel('p1', 'i1');
+    expect(post.mock.calls).toEqual([
+      ['/projects/p1/intents/i1/recover', version],
+      ['/projects/p1/intents/i1/cancel', version],
+      ['/projects/p1/intents/i1/rewind', rewind],
+      ['/projects/p1/intents/i1/cancel', {}],
+    ]);
+  });
+
   it('outputs — lazy transcript with pane + cursor params', async () => {
     await intentsService.outputs('p1', 'i1');
     expect(get).toHaveBeenCalledWith('/projects/p1/intents/i1/outputs');

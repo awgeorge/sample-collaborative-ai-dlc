@@ -335,6 +335,7 @@ export function StageDetail({
       (!readOnly &&
         row.planned &&
         detail?.intent.status === 'FAILED' &&
+        !detail.intent.hostedCopilot &&
         detail.intent.failure?.code !== 'section_aborted' &&
         REWINDABLE_STATUSES.has(detail.intent.status)));
 

@@ -59,6 +59,7 @@ export interface IntentOutcomeActions {
   restartFromStage?: IntentOutcomeAction & { stageId: string };
   /** Run the plan again from the beginning. */
   startAgain?: IntentOutcomeAction;
+  recover?: IntentOutcomeAction;
   /** Re-send a recorded answer whose callback failed (`intent.resumeRequired`). */
   resume?: IntentOutcomeAction;
   /** Inspect or retry publication after success (secondary). */
@@ -462,7 +463,13 @@ export function IntentOutcomeCallout({
             : intent.orchestratorStartedAt
               ? `Stalled while preparing the workspace — no activity for ${age}`
               : `Stalled before ${beforeItRan} — never picked up, no activity for ${age}`;
-        action = restartAction();
+        action = actions.recover ? (
+          <ActionButton action={actions.recover} variant="default" icon={Play}>
+            Recover run
+          </ActionButton>
+        ) : (
+          restartAction()
+        );
       } else if (intent.status === 'CREATED') {
         kind = 'created';
         const age = ageLabel(intent.createdAt ?? intent.updatedAt, now);

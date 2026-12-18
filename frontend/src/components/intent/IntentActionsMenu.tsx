@@ -34,6 +34,7 @@ import {
   HISTORY_READ_ONLY_REASON,
   HOSTED_ACTION_UNAVAILABLE,
   intentManagementDisabledReason,
+  intentExecutionDisabledReason,
 } from '@/lib/intentActions';
 
 /** Mirrors lambda/intents/index.js handleCancelIntent: anything else is a 409. */
@@ -164,7 +165,10 @@ function runActionItems({ intent, onCancel, onDelete, variant }: IntentRunAction
   const cancel = onCancel ? intentCancelAction(intent.status) : null;
   const remove = onDelete ? intentDeleteAction(intent.status, { canDelete: true }) : null;
   if (cancel)
-    cancel.disabledReason = intentManagementDisabledReason(intent) ?? cancel.disabledReason;
+    cancel.disabledReason =
+      (intent.hostedCopilot?.runVersion
+        ? intentExecutionDisabledReason(intent)
+        : intentManagementDisabledReason(intent)) ?? cancel.disabledReason;
   if (remove?.allowed && intent.readOnly) remove.disabledReason = HISTORY_READ_ONLY_REASON;
   else if (remove?.allowed && (intent.hostedCopilot || intent.agentCli === 'copilot'))
     remove.disabledReason = HOSTED_ACTION_UNAVAILABLE;

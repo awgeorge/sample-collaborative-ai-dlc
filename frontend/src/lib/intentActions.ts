@@ -16,8 +16,8 @@ export function intentExecutionDisabledReason(
   return undefined;
 }
 
-// Hosted execution enables draft setup, start and gate answers. Management
-// operations such as cancellation and reshaping have separate contracts.
+// Hosted lifecycle controls require a run version. Reshaping, deletion
+// and Quorum edits remain unavailable on this profile.
 export function intentManagementDisabledReason(
   intent?: Pick<Intent, 'executionEnabled' | 'readOnly' | 'hostedCopilot' | 'agentCli'> | null,
 ): string | undefined {
