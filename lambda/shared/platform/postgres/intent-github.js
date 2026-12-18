@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildEventRow } from '../../v2-process-keys.js';
 import { conditionalFailure, membershipAccessGeneration } from '../contracts.js';
-import { intentGitBranch } from '../intent-github.js';
+import { intentGitBranch, UnsupportedGitHubSnapshot } from '../intent-github.js';
 import { intentKey } from '../intent-workflow.js';
 import { requireIntentAccess } from './access.js';
 import { checkEditWindow } from './quorum-state.js';
@@ -134,11 +134,23 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
           ))
       )
         throw conditionalFailure();
-    } catch {
+    } catch (error) {
       // Never store provider bodies or exception text in the workflow.
       return current(git.scope, async (context) => {
         const { db, run, meta } = context;
         if (!isDeepStrictEqual(run.github, github)) return running;
+        if (
+          error instanceof UnsupportedGitHubSnapshot &&
+          ['checkout', 'prepare'].includes(git.kind)
+        ) {
+          const cursor = run.section?.lanes.find((l) => l.slug === run.section.merging?.unitSlug);
+          return sections.failed(
+            { ...context, cursor },
+            git.kind === 'checkout'
+              ? 'The pinned GitHub source cannot be safely checkpointed'
+              : 'The GitHub changes include a protected workflow or unsupported file',
+          );
+        }
         let canCancel = true;
         for (const lane of run.section?.lanes ?? []) {
           if (lane.state !== 'RUNNING') continue;

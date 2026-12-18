@@ -227,6 +227,7 @@ it('restores controller-owned GitHub snapshots without remotes and retains track
     await writeFile(join(dir, 'untracked.log'), 'ignored');
     await writeFile(join(dir, 'source'), 'keep');
   }
+  await writeFile(join(workspaceDir, 'shared-notes'), 'retain outside repositories');
   const capture = () =>
     captureIntentCheckpoint({
       root,
@@ -235,6 +236,7 @@ it('restores controller-owned GitHub snapshots without remotes and retains track
       github: { repos: multiple, source: checkpoint },
     });
   const result = await capture();
+  expect(result.entries.map(([name]) => name)).toContain('workspace/shared-notes');
   for (const repo of multiple) {
     const names = result.entries.map(([name]) => name);
     expect(names).toContain('workspace/' + repo + '/source');

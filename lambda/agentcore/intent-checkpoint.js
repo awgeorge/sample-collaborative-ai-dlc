@@ -21,6 +21,8 @@ const runGit = promisify(execFile);
 async function filterHostedFiles(root, repos, source, entries) {
   const keep = new Set(source.entries.map(([name]) => name));
   const workspaceDir = path.join(root, 'workspace');
+  const targets = repoTargetDirs({ repos, workspaceDir });
+  const prefixes = targets.map(({ targetDir }) => path.relative(root, targetDir) + '/');
   const privateDir = await mkdtemp(path.join(root, 'index-'));
   try {
     const options = {
@@ -34,7 +36,7 @@ async function filterHostedFiles(root, repos, source, entries) {
       maxBuffer: checkpointLimit,
     };
     await runGit('git', ['init', '--template=', '--bare', privateDir], options);
-    for (const { targetDir } of repoTargetDirs({ repos, workspaceDir })) {
+    for (const { targetDir } of targets) {
       const { stdout } = await runGit(
         'git',
         [
@@ -55,7 +57,8 @@ async function filterHostedFiles(root, repos, source, entries) {
     await rm(privateDir, { recursive: true, force: true });
   }
   return entries.filter(
-    ([name, kind]) => kind === 'dir' || name.startsWith('conversation/') || keep.has(name),
+    ([name, kind]) =>
+      kind === 'dir' || keep.has(name) || !prefixes.some((prefix) => name.startsWith(prefix)),
   );
 }
 

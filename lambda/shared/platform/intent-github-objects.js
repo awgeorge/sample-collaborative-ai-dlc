@@ -8,6 +8,7 @@ import {
   validateEntry,
 } from './intent-checkpoint.js';
 import { readHttpJson } from './http.js';
+import { UnsupportedGitHubSnapshot } from './intent-github.js';
 
 const failed = () => new Error('GitHub repository verification failed');
 function check(value) {
@@ -27,7 +28,8 @@ const root = (repo, multi) => (multi ? 'workspace/' + repoCheckoutPath(repo) + '
 function pathAllowed(path) {
   // The worker excludes runtime directories on capture. Never silently
   // interpret their absence as a deletion from the tracked source.
-  check(!/(^|\/)(\.git|\.aidlc|\.kiro|\.kiro-data|\.opencode-data|node_modules)(\/|$)/i.test(path));
+  if (/(^|\/)(\.git|\.aidlc|\.kiro|\.kiro-data|\.opencode-data|node_modules)(\/|$)/i.test(path))
+    throw new UnsupportedGitHubSnapshot();
 }
 
 function files(checkpoint, prefix) {
@@ -148,32 +150,31 @@ export function createGitHubObjects(access) {
       const { tree, repo } = pins[i];
       check(repo === binding.repo);
       const source = await request('trees/' + sha(tree) + '?recursive=1');
-      check(
-        source.sha === tree &&
-          source.truncated === false &&
-          Array.isArray(source.tree) &&
-          source.tree.length + entries.size <= checkpointEntries,
-      );
+      check(source.sha === tree && Array.isArray(source.tree));
+      if (source.truncated || source.tree.length + entries.size > checkpointEntries)
+        throw new UnsupportedGitHubSnapshot();
+      check(source.truncated === false);
       const prefix = root(repo, bindings.length > 1);
       const blobs = [];
       for (const file of source.tree) {
         const { path, type, mode, size } = file;
         const name = prefix + path;
-        validateEntry(name, 'file');
+        try {
+          validateEntry(name, 'file');
+        } catch {
+          throw new UnsupportedGitHubSnapshot();
+        }
         pathAllowed(path);
         if (type === 'tree' && mode === '040000') continue;
-        check(
-          type === 'blob' &&
-            ['100644', '100755'].includes(mode) &&
-            Number.isSafeInteger(size) &&
-            size >= 0,
-        );
+        if (type !== 'blob' || !['100644', '100755'].includes(mode))
+          throw new UnsupportedGitHubSnapshot();
+        check(Number.isSafeInteger(size) && size >= 0);
         remaining -= Math.ceil(size / 3) * 4 + Buffer.byteLength(name) + 24;
-        check(remaining >= 0);
+        if (remaining < 0) throw new UnsupportedGitHubSnapshot();
         blobs.push(file);
       }
       check(gitTreeId(blobs) === tree);
-      for (const { path, sha: id, size, mode } of blobs) {
+      async function download({ path, sha: id, size, mode }) {
         const name = prefix + path;
         const parts = name.split('/');
         for (let n = 2; n < parts.length; n++) {
@@ -184,9 +185,16 @@ export function createGitHubObjects(access) {
         check(data.encoding === 'base64' && data.sha === id && typeof data.content === 'string');
         const bytes = Buffer.from(data.content, 'base64');
         check(bytes.length === size && blobSha(bytes) === id);
-        checkContent(bytes);
+        try {
+          checkContent(bytes);
+        } catch {
+          throw new UnsupportedGitHubSnapshot();
+        }
         entries.set(name, [name, mode === '100755' ? 'exec' : 'file', bytes.toString('base64')]);
       }
+      // Keep large source trees from opening an unbounded set of requests.
+      for (let start = 0; start < blobs.length; start += 4)
+        await Promise.all(blobs.slice(start, start + 4).map(download));
     }
     return [...entries.keys()].toSorted().map((name) => entries.get(name));
   }
@@ -223,11 +231,12 @@ export function createGitHubObjects(access) {
       // in the ancestry of the target.
       if (tree === base.tree && !other) return { sha: base.sha, tree };
       for (const path of new Set([...original.keys(), ...current.keys()])) {
-        if (/^\.github\/workflows\//i.test(path))
-          check(
-            original.get(path)?.sha === current.get(path)?.sha &&
-              original.get(path)?.mode === current.get(path)?.mode,
-          );
+        if (
+          /^\.github\/workflows\//i.test(path) &&
+          (original.get(path)?.sha !== current.get(path)?.sha ||
+            original.get(path)?.mode !== current.get(path)?.mode)
+        )
+          throw new UnsupportedGitHubSnapshot();
       }
       const entries = [];
       for (const { content, ...item } of current.values()) {

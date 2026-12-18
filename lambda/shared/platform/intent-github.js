@@ -5,6 +5,9 @@ import { PlatformError, requireFields, requireIdentifier } from './contracts.js'
 const invalid = () =>
   new PlatformError('INVALID_INTENT_PROFILE', 'Invalid hosted GitHub binding', 503);
 
+// A pinned tree that cannot be checkpointed will never improve on retry.
+export class UnsupportedGitHubSnapshot extends Error {}
+
 // Configuration is shared by admission and the private controller. A space
 // editor cannot grant the project access to another installation or repo.
 export function intentGitHubBindings(env) {

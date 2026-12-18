@@ -20,6 +20,7 @@ import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
 import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
 import { createGitHubObjects } from '../shared/platform/intent-github-objects.js';
+import { UnsupportedGitHubSnapshot } from '../shared/platform/intent-github.js';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 class InvalidEvidence extends Error {}
@@ -396,7 +397,11 @@ export function createAzureIntentDispatcher({
 
   async function saveWorkspace(scope, checkpoint) {
     const { stageInstanceId, dispatchId } = checkpoint;
-    validateCheckpoint(checkpoint, dispatchId);
+    try {
+      validateCheckpoint(checkpoint, dispatchId);
+    } catch {
+      throw new UnsupportedGitHubSnapshot();
+    }
     const bytes = Buffer.from(
       JSON.stringify({
         dispatchId,

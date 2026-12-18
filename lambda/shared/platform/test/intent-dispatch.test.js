@@ -303,6 +303,26 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
   };
 }
 
+it('stops an unsupported pinned source without queuing workers or retrying GitHub', async ({
+  onTestFinished,
+}) => {
+  const repos = ['sample/app'];
+  const f = await setup(undefined, undefined, undefined, [{}], repos);
+  const github = await githubFixture(f.scope.projectId, repos);
+  onTestFinished(github.cleanup);
+  githubBindings.push(...github.bindings);
+  f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
+  github.faults.truncated = true;
+  await f.start();
+  const attempts = github.fetchImpl.mock.calls.length;
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  expect((await f.read()).failureReason).toContain('cannot be safely checkpointed');
+  expect(github.fetchImpl).toHaveBeenCalledTimes(attempts);
+  expect(github.writes).toEqual([]);
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(await f.tick()).toBe('idle');
+});
+
 it('recovers an uploaded park after session loss and resumes with a new grant and the same thread', async () => {
   const f = await setup();
   await f.start();
