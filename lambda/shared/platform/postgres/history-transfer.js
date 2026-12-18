@@ -251,6 +251,7 @@ const authorityNames = new Set([
   'credentiallease',
   'invocationgrant',
   'gatewaygrant',
+  'traceparent',
   'doctoken',
   'uploadurl',
   'downloadurl',

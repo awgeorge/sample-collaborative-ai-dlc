@@ -639,7 +639,7 @@ export function createPostgresExecutionRepository(
     },
     async listQuorumEdits(executionId) {
       const { rows } = await pool.query(
-        "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%' ORDER BY record_key",
+        "SELECT data-'traceparent' AS data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'QEDIT#%' ORDER BY record_key",
         [requireIdentifier(executionId, 'executionId')],
       );
       return rows.map(value);
@@ -650,7 +650,7 @@ export function createPostgresExecutionRepository(
         const meta = await getExecution(executionId, undefined, db);
         const { rows } = await db.query(
           `WITH selected AS (
-            SELECT data,record_key FROM process_records WHERE execution_id=$1
+            SELECT data-'traceparent' AS data,record_key FROM process_records WHERE execution_id=$1
               AND ($2 OR record_key NOT LIKE 'OUTPUT#%') ORDER BY record_key LIMIT 10001
           ), bounded AS (
             SELECT *,count(*) OVER() AS count,sum(octet_length(data::text)) OVER() AS bytes FROM selected

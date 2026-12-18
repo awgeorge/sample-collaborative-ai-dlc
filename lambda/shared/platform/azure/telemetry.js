@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { ROOT_CONTEXT, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import {
@@ -111,6 +112,7 @@ export function createTelemetry(service, env = process.env) {
   const { base, environment, ratio } = configuration(env);
   const resource = resourceFromAttributes({
     'service.name': service,
+    'service.instance.id': randomUUID(),
     'deployment.environment.name': environment,
   });
   const options = (signal) => ({
@@ -175,8 +177,8 @@ export function createTelemetry(service, env = process.env) {
         resume(value) {
           const ancestor = parentContext(value);
           if (!ancestor) return;
-          if (span) span.addLink({ context: ancestor });
-          else context = trace.setSpanContext(ROOT_CONTEXT, ancestor);
+          if (span || trace.getSpanContext(context)) return;
+          context = trace.setSpanContext(ROOT_CONTEXT, ancestor);
         },
         traceparent() {
           const { traceId, spanId, traceFlags } = open().spanContext();
@@ -233,9 +235,18 @@ export function createTelemetry(service, env = process.env) {
           operation,
           async () => {
             const response = await handler(request, ...args);
+            if (!operation.startsWith('api.') || [401, 403].includes(response.status))
+              return response;
             const traceId = traceFields().traceparent?.split('-')[1];
             return traceId
-              ? { ...response, headers: { ...response.headers, 'X-AIDLC-Trace-Id': traceId } }
+              ? {
+                  ...response,
+                  headers: {
+                    ...response.headers,
+                    'X-AIDLC-Trace-Id': traceId,
+                    'Access-Control-Expose-Headers': 'X-AIDLC-Trace-Id',
+                  },
+                }
               : response;
           },
           { kind: SpanKind.SERVER },

@@ -36,8 +36,10 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
         (
           await db.query(
             `WITH pending AS (
-           SELECT w.id, e.project_id, r.data->>'traceparent' AS traceparent FROM workflow_outbox w JOIN executions e USING(execution_id)
+           SELECT w.id, e.project_id, CASE WHEN w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
+             THEN q.data->>'traceparent' ELSE r.data->>'traceparent' END AS traceparent FROM workflow_outbox w JOIN executions e USING(execution_id)
            LEFT JOIN process_records r ON r.execution_id=w.execution_id AND r.record_key='INTENT#'||w.run_id
+           LEFT JOIN process_records q ON q.execution_id=w.execution_id AND q.record_key='QEDIT#'||(w.payload->>'editId')
            WHERE w.delivered_at IS NULL
            AND CASE WHEN $8::text IS NOT NULL THEN
              NOT $7::boolean AND w.signal_name IN ('intent-start','intent-cancelled','intent-stage-completed','human-task-answered')
@@ -45,13 +47,11 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
              AND r.data#>>'{scope,route}'=$8 AND r.data#>>'{scope,projectId}'=e.project_id
              AND r.data#>>'{scope,intentId}'=e.execution_id AND r.data#>>'{scope,orchestratorRunId}'=w.run_id
            WHEN w.signal_name IN ('quorum-edit-requested','quorum-edit-decided')
-             THEN EXISTS (
-               SELECT 1 FROM process_records q
-               WHERE q.execution_id=w.execution_id AND e.data->'platform'=$5::jsonb
+             THEN (
+               e.data->'platform'=$5::jsonb
                  AND (e.data#>>'{migration,historical}') IS DISTINCT FROM 'true'
                  AND e.project_id=w.payload->>'projectId'
                  AND e.execution_id=w.payload->>'intentId'
-                 AND q.record_key='QEDIT#'||(w.payload->>'editId')
                  AND q.data->>'workflowRunId'=w.run_id
                  AND (q.data->>'dispatchRoute') IS NOT DISTINCT FROM $6::text
              )

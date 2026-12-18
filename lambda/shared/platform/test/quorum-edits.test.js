@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { generateStagePolicies } from '../../stage-responsibilities.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -728,4 +729,30 @@ it('recovers missed timers across restarts and releases a parked gate only on th
   expect((await answer()).status).toBe('approved');
   await platform.controllerActivities.resumeHumanTask(task);
   expect((await platform.execution.getExecution(executionId)).status).toBe('RUNNING');
+});
+
+it('rejoins the requested edit in the outbox, model and approval without publishing its parent', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const api = c.host('api');
+  const model = c.host('model');
+  const f = await api.run('api.request', () => pending());
+  expect(f.signal.traceparent).toMatch(/^00-/);
+  const plan = await model.run('quorum.model', f.review);
+  const decision = await api.run('api.request', () => f.decide());
+  const { intentId } = f.scope;
+  const records = await platform.execution.getExecutionRecords(intentId);
+  const edits = await platform.execution.listQuorumEdits(intentId);
+  expect(JSON.stringify([f.input, f.edit, plan, decision, edits, records])).not.toContain(
+    'traceparent',
+  );
+  await c.shutdown();
+  const spans = c.spans();
+  expect(spans).toHaveLength(3);
+  const rootSpan = spans.find((s) => !s.parentSpanId);
+  expect(f.signal.traceparent).toBe(['00', rootSpan.traceId, rootSpan.spanId, '01'].join('-'));
+  expect(
+    spans.filter((s) => s.traceId === rootSpan.traceId && s.parentSpanId === rootSpan.spanId),
+  ).toHaveLength(2);
 });

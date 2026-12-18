@@ -1,3 +1,4 @@
+import { traceFields, resumeTrace } from '../telemetry.js';
 import { createHash } from 'node:crypto';
 import { artifactLogicalKeyFromRow } from '../../artifact-identity.js';
 import { isExecutionActive } from '../../artifact-impact.js';
@@ -186,6 +187,7 @@ export function createQuorumEdits({
       if (!meta || meta.intentId !== input.intentId) throw conditionalFailure();
       const edit = await readEdit(db, input, input.editId, quorum?.route);
       if (edit.workflowRunId !== input.runId) throw conditionalFailure('Quorum workflow changed');
+      resumeTrace(edit);
       return run(db, meta, edit);
     });
   };
@@ -248,6 +250,7 @@ export function createQuorumEdits({
         editor.meta.intentId !== input.intentId
       )
         throw conditionalFailure();
+      resumeTrace(edit);
       if (edit.state !== phase) return replay ? replay(edit) : null;
       requireOpenPhase(edit, clock());
       const state = await reviewed(db, input, editor.meta, edit);
@@ -326,6 +329,7 @@ export function createQuorumEdits({
             now,
           }),
           ...(await captureDispatch(db, quorum, meta, actor.userId, now)).fields,
+          ...traceFields(),
           workflowRunId: ids(),
           intentRunId: meta.orchestratorRunId ?? null,
           intentStatus: meta.status,
@@ -356,6 +360,7 @@ export function createQuorumEdits({
       return transaction(pool, async (db) => {
         const editor = await lockEditor(db, scope, actor);
         const edit = await readEdit(db, scope, editId, quorum?.route);
+        resumeTrace(edit);
         if (edit.state !== 'AWAITING_APPROVAL')
           throw conditionalFailure('Quorum is not awaiting approval');
         requireOpenPhase(edit, clock());
