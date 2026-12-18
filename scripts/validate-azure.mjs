@@ -21,6 +21,7 @@ import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-au
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
 import { drainTarget } from './azure-release-identity.mjs';
+import { checkBootstrapBinding } from './azure-bootstrap-database.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
 import { intentFunctionTargets } from './package-azure-functions.mjs';
@@ -364,6 +365,20 @@ try {
   verifyIntentPlan(intentPlan, false);
   assert.ok(managedPlan, 'Missing managed intent deployment');
   verifyIntentPlan(managedPlan, true);
+  const bootstrap = checkBootstrapBinding(managedPlan.output_changes.platform_bootstrap.after);
+  assert.equal(bootstrap.principals['intent-drain'], '99999999-8888-0000-0000-000000000002');
+  assert.equal(bootstrap.principals['intent-controller'], '99999999-0000-0000-0000-000000000005');
+  const assignment = managedPlan.resource_changes.find(
+    (resource) => resource.type === 'azurerm_role_assignment' && resource.name === 'catalog_seed',
+  ).change.after;
+  assert.equal(assignment.principal_id, bootstrap.publisher.object_id);
+  const prefix = createHash('sha256')
+    .update(JSON.stringify(['platform-catalog', 'immutable-objects']))
+    .digest('hex');
+  assert.equal(
+    assignment.condition,
+    `(@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringLike '${prefix}/*')`,
+  );
   assert.ok(dashboardPlan, 'Missing dashboard deployment');
   verifyIntentPlan(dashboardPlan, true);
   const api = dashboardPlan.resource_changes.find(

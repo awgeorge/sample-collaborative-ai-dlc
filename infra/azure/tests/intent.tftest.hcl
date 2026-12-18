@@ -558,6 +558,10 @@ run "reject_unversioned_github_key" {
 run "managed_intent_release" {
   command = plan
   variables {
+    platform_bootstrap = {
+      admin_client_id = "77777777-8888-0000-0000-000000000000"
+      publisher       = { client_id = "77777777-8888-0000-0000-000000000001", object_id = "77777777-8888-0000-0000-000000000002" }
+    }
     telemetry               = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
     intent_drain_verifier   = { client_id = "99999999-8888-0000-0000-000000000001", object_id = "99999999-8888-0000-0000-000000000002" }
     intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
@@ -1061,4 +1065,15 @@ run "reject_unpinned_collaboration" {
     }
   }
   expect_failures = [var.collaboration]
+}
+
+run "reject_shared_catalog_publisher" {
+  command = plan
+  variables {
+    platform_bootstrap = {
+      admin_client_id = "77777777-8888-0000-0000-000000000000"
+      publisher       = { client_id = "77777777-8888-0000-0000-000000000001", object_id = "99999999-0000-0000-0000-000000000001" }
+    }
+  }
+  expect_failures = [azurerm_role_assignment.catalog_seed]
 }
