@@ -1,3 +1,8 @@
+import { createCollaborationAccess } from '../collaboration.js';
+import { PostgresStore } from '../../../yjs-server/postgres-store.js';
+import { createPlatformCollaborationServer } from '../../../yjs-server/platform-service.js';
+import { readConfig } from '../../../yjs-server/config.js';
+import { connectClient } from '../../../yjs-server/test/helpers.js';
 import { pinAnswerFiles } from '../postgres/intent-gate-files.js';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { createAzuriteBlobStore } from '../azure/blob.js';
@@ -2328,6 +2333,116 @@ async function questionFiles(onTestFinished) {
     });
   return { ...f, ...storage, call, humanTaskId, base, path, reserve, upload, answer };
 }
+
+it('merges two hosted answer editors, recovers on a cold Yjs host and retires access after submission', async ({
+  onTestFinished,
+}) => {
+  const f = await openQuestion();
+  const { host, blobs } = await fileHost(onTestFinished);
+  const { projectId, intentId } = f.scope;
+  const docName = 'intent-sq-' + intentId + '-' + f.humanTaskId;
+  const secret = randomUUID();
+  const identity = {
+    validateAccessToken: async (userId) => ({
+      userId,
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }),
+  };
+  // Match the independent document service. It has no intent launch configuration.
+  const service = {
+    ...(await createPostgresPlatform({
+      pool,
+      provider: 'local',
+      binding: host.binding,
+      blobs: host.blobs,
+    })),
+    identity,
+  };
+  const access = createCollaborationAccess(service, { secret });
+  const target = { docName, sub: f.userId, scope: 'intent:' + intentId };
+  const viewer = await user();
+  await platform.membership.change({
+    spaceId: projectId,
+    userId: viewer,
+    actorId: owner,
+    role: 'viewer',
+    action: 'member-added',
+  });
+  expect(await access.lookup(target)).toMatchObject({ read: true, write: true });
+  expect(await access.lookup({ ...target, sub: viewer })).toMatchObject({
+    read: true,
+    write: false,
+  });
+  for (const change of [
+    { sub: other },
+    { scope: 'intent:' + randomUUID() },
+    { docName: docName + '-bad' },
+  ])
+    expect(await access.lookup({ ...target, ...change })).toMatchObject({
+      read: false,
+      write: false,
+    });
+  expect(
+    (await access.lookup({ ...target, docName: docName.replace('intent-sq-', 'intent-review-') }))
+      .write,
+  ).toBe(false);
+  const store = new PostgresStore({ pool, blobs });
+  const start = async () => {
+    const server = createPlatformCollaborationServer({
+      platform: service,
+      store,
+      secret,
+      id: randomUUID(),
+      allowLoopback: true,
+      config: {
+        ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
+        port: 0,
+        saveMs: 25,
+        shutdownMs: 2000,
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    await server.listen();
+    onTestFinished(() => server.close());
+    return server;
+  };
+  const join = async (server, userId) => {
+    const signed = await access.issueToken(await identity.validateAccessToken(userId), {
+      projectId,
+      intentId,
+    });
+    const client = await connectClient(server, docName, { user: userId, token: signed.token });
+    onTestFinished(() => client.close());
+    return client;
+  };
+  const server = await start();
+  const a = await join(server, owner);
+  const b = await join(server, f.userId);
+  const text = (client) => client.doc.getText('freeText:1');
+  a.doc.getText('agentNote').insert(0, 'Shared note');
+  text(a).insert(0, 'Owner');
+  text(b).insert(0, 'Member');
+  await expect.poll(() => text(a).toString()).toContain('Member');
+  await expect.poll(() => text(b).toString()).toContain('Owner');
+  await a.flush();
+  const agreed = text(a).toString();
+  expect(text(b).toString()).toBe(agreed);
+  expect((await f.save(draft(agreed))).status).toBe(200);
+  // A checkpoint after the last REST save wins on a cold reconnect.
+  text(a).insert(0, 'Latest ');
+  await a.flush();
+  a.close();
+  b.close();
+  await server.close();
+  const restored = await join(await start(), f.userId);
+  expect(text(restored).toString()).toBe('Latest ' + agreed);
+  expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
+  expect((await f.read()).draftAnswer).toEqual(draft(agreed));
+  expect((await f.call(f.path + '/answer', 'POST', { answer: 'done' })).status).toBe(200);
+  expect((await access.lookup(target)).read).toBe(false);
+  text(restored).insert(0, 'late');
+  await expect.poll(() => restored.ws.readyState).toBe(3);
+});
 
 it('binds selected files to the submitted question and preserves them on the immutable answer', async ({
   onTestFinished,

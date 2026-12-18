@@ -720,6 +720,7 @@ export function createPostgresExecutionRepository(
       saveMeta: (db, meta) => saveMeta(db, indexedMeta(meta)),
     }),
     ...createHumanTaskRepository({
+      getExecution,
       intentLaunch,
       library,
       roles,

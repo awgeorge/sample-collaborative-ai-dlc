@@ -131,9 +131,30 @@ export function createCollaborationAccess(platform, { secret, clock = Date.now }
             action: 'decide',
           }),
         };
-      } else if (!(await platform.execution.getHumanTask(intentId, target))) return denied;
-      // Gate/answer documents still require the canonical answer and durable
-      // signal path before their rooms may accept edits.
+      }
+      if (stage.kind === 'sq') {
+        if (!owned) return denied;
+        try {
+          const stageId = await platform.execution.questionDraftStage(meta, target);
+          return {
+            ...access,
+            write:
+              access.write &&
+              (await platform.authorization.stage({
+                meta,
+                userId: sub,
+                stageIds: [stageId],
+                action: 'edit',
+              })),
+          };
+        } catch (error) {
+          if (error instanceof PlatformError && [400, 403, 404, 409].includes(error.statusCode))
+            return denied;
+          throw error;
+        }
+      }
+      // Review feedback is a separate document with no draft write path.
+      if (!(await platform.execution.getHumanTask(intentId, target))) return denied;
       return readOnly;
     },
   });

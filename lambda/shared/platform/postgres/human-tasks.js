@@ -74,6 +74,8 @@ async function hostedGateOwner(db, read, meta, gate, intentRoute) {
   if (
     run?.scope?.route !== intentRoute ||
     run.scope.projectId !== meta.projectId ||
+    (meta.intentOAuthClientId &&
+      run.copilot?.binding?.oauthClientId !== meta.intentOAuthClientId) ||
     run.scope.intentId !== meta.intentId ||
     run.scope.orchestratorRunId !== meta.orchestratorRunId ||
     (sectionReview
@@ -198,6 +200,7 @@ function checkedDraft(input, questions) {
 }
 
 export function createHumanTaskRepository({
+  getExecution,
   intentLaunch,
   library,
   roles,
@@ -360,6 +363,24 @@ export function createHumanTaskRepository({
           });
         }
         return insertGate(db, meta, item, park);
+      });
+    },
+    // The independent Yjs host has no launch credentials. Validate the
+    // captured route and client against the live run in one read snapshot.
+    async questionDraftStage(meta, humanTaskId) {
+      return transaction(pool, async (db) => {
+        await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const current = await getExecution(meta.intentId, undefined, db);
+        if (
+          !current ||
+          current.projectId !== meta.projectId ||
+          current.orchestratorRunId !== meta.orchestratorRunId ||
+          current.intentRoute !== meta.intentRoute ||
+          current.intentOAuthClientId !== meta.intentOAuthClientId
+        )
+          throw conditionalFailure();
+        const { stage } = await draftTarget(db, read, current, humanTaskId);
+        return stage.stageId;
       });
     },
     async saveHumanTaskDraft({ projectId, intentId, humanTaskId, userId, input }) {
