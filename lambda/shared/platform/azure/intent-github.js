@@ -1,0 +1,86 @@
+import { CryptographyClient } from '@azure/keyvault-keys';
+import { githubApiBase, githubFetch } from '../../git-providers/github-instance.js';
+import { intentGitHubBindings, requireGitHubBinding } from '../intent-github.js';
+import { readHttpJson } from '../http.js';
+import { keyReference } from './grants.js';
+
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const unavailable = () => new Error('Hosted GitHub access unavailable');
+
+// GitHub App signing is separate from both session grants and Copilot OAuth.
+// Never give the worker a reusable key, an installation token or a signed URL.
+export function createIntentGitHubAccess({
+  env,
+  credential,
+  signer,
+  fetcher = fetch,
+  clock = Date.now,
+}) {
+  const bindings = intentGitHubBindings(env);
+  if (!bindings) return;
+  const keyId = env.INTENT_GITHUB_APP_KEY_ID;
+  const app = env.INTENT_GITHUB_APP_ID;
+  const key = keyReference(keyId);
+  if (
+    !/^[1-9]\d{0,15}$/.test(app ?? '') ||
+    keyId !== key.origin + '/keys/' + key.name + '/' + key.version ||
+    [env.INTENT_SESSION_SIGNING_KEY_ID, env.QUORUM_SESSION_SIGNING_KEY_ID].includes(keyId)
+  )
+    throw unavailable();
+  const client =
+    signer ?? new CryptographyClient(keyId, credential, { retryOptions: { maxRetries: 0 } });
+  return async (projectId, binding, contents) => {
+    requireGitHubBinding(bindings, projectId, binding);
+    if (!['read', 'write'].includes(contents)) throw unavailable();
+    try {
+      const now = Math.floor(clock() / 1000);
+      const input =
+        encode({ alg: 'RS256', typ: 'JWT' }) +
+        '.' +
+        encode({ iat: now - 60, exp: now + 480, iss: app });
+      const { signature } = await client.signData('RS256', Buffer.from(input));
+      const jwt = input + '.' + Buffer.from(signature).toString('base64url');
+      const response = await githubFetch(
+        fetcher,
+        githubApiBase() + '/app/installations/' + binding.installationId + '/access_tokens',
+        {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(15000),
+          headers: {
+            Authorization: 'Bearer ' + jwt,
+            Accept: 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            repository_ids: [binding.repositoryId],
+            permissions: { contents },
+          }),
+        },
+      );
+      if (response.status !== 201) {
+        await response.body?.cancel();
+        throw unavailable();
+      }
+      const {
+        token,
+        permissions,
+        repositories,
+        expires_at: expires,
+      } = await readHttpJson(response, 128 * 1024);
+      if (
+        typeof token !== 'string' ||
+        !token ||
+        !(Date.parse(expires) > clock()) ||
+        permissions?.contents !== contents ||
+        repositories?.length !== 1 ||
+        repositories[0].id !== binding.repositoryId ||
+        repositories[0].full_name !== binding.repo
+      )
+        throw unavailable();
+      return { token, fetchImpl: fetcher };
+    } catch {
+      throw unavailable();
+    }
+  };
+}
