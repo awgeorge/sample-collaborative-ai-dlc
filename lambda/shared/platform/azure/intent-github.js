@@ -13,13 +13,17 @@ export function createIntentGitHubAccess({
   env,
   credential,
   signer,
+  issueReader = false,
   fetcher = fetch,
   clock = Date.now,
 }) {
   const bindings = intentGitHubBindings(env);
   if (!bindings) return;
-  const keyId = env.INTENT_GITHUB_APP_KEY_ID;
-  const app = env.INTENT_GITHUB_APP_ID;
+  if (issueReader && !bindings.some((b) => b.issueReaderInstallationId)) return;
+  const keyId = issueReader ? env.INTENT_GITHUB_READER_KEY_ID : env.INTENT_GITHUB_APP_KEY_ID;
+  const app = issueReader ? env.INTENT_GITHUB_READER_APP_ID : env.INTENT_GITHUB_APP_ID;
+  if (issueReader && (keyId === env.INTENT_GITHUB_APP_KEY_ID || app === env.INTENT_GITHUB_APP_ID))
+    throw unavailable();
   const key = keyReference(keyId);
   if (
     !/^[1-9]\d{0,15}$/.test(app ?? '') ||
@@ -30,14 +34,22 @@ export function createIntentGitHubAccess({
   const client =
     signer ?? new CryptographyClient(keyId, credential, { retryOptions: { maxRetries: 0 } });
   return async (projectId, binding, contents, pullRequests) => {
-    requireGitHubBinding(bindings, projectId, binding);
-    if (
+    const issueGrant = contents === 'issues:read' || contents === 'issues:write';
+    requireGitHubBinding(bindings, projectId, binding, issueGrant);
+    if (issueGrant) {
+      if (pullRequests !== undefined || contents !== (issueReader ? 'issues:read' : 'issues:write'))
+        throw unavailable();
+    } else if (
+      issueReader ||
       !['read', 'write'].includes(contents) ||
       (pullRequests !== undefined && !['read', 'write'].includes(pullRequests)) ||
       (contents === 'write' && pullRequests === 'write')
     )
       throw unavailable();
-    const requested = { contents, ...(pullRequests && { pull_requests: pullRequests }) };
+    const requested = issueGrant
+      ? { issues: issueReader ? 'read' : 'write' }
+      : { contents, ...(pullRequests && { pull_requests: pullRequests }) };
+    const installation = issueReader ? binding.issueReaderInstallationId : binding.installationId;
     try {
       const now = Math.floor(clock() / 1000);
       const input =
@@ -48,7 +60,7 @@ export function createIntentGitHubAccess({
       const jwt = input + '.' + Buffer.from(signature).toString('base64url');
       const response = await githubFetch(
         fetcher,
-        githubApiBase() + '/app/installations/' + binding.installationId + '/access_tokens',
+        githubApiBase() + '/app/installations/' + installation + '/access_tokens',
         {
           method: 'POST',
           redirect: 'error',

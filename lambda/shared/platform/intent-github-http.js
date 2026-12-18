@@ -2,6 +2,13 @@ import { githubApiBase, githubFetch } from '../git-providers/github-instance.js'
 import { isSafeRef } from '../repo-validation.js';
 import { readHttpBytes, readHttpJson } from './http.js';
 
+export class GitHubRequestError extends Error {
+  constructor(status) {
+    super('GitHub repository request failed');
+    this.status = status;
+  }
+}
+
 export function verifyGitHub(value) {
   if (!value) throw new Error('GitHub repository verification failed');
 }
@@ -28,15 +35,15 @@ export function githubRepository(binding, { token, fetchImpl }) {
       if (response.status !== (method === 'POST' && !graphql ? 201 : 200)) {
         await response.body?.cancel();
         if (missing && response.status === 404) return null;
-        verifyGitHub(false);
+        throw new GitHubRequestError(response.status);
       }
       if (!list) return await readHttpJson(response, limit);
       const items = JSON.parse(await readHttpBytes(response, limit));
       verifyGitHub(Array.isArray(items));
       return { items, more: /rel="next"/.test(response.headers.get('link') ?? '') };
-    } catch {
+    } catch (error) {
       // No response bodies, tokens or transport details leave this boundary.
-      throw new Error('GitHub repository request failed');
+      throw new GitHubRequestError(error instanceof GitHubRequestError ? error.status : undefined);
     }
   }
   async function head(branch) {

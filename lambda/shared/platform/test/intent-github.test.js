@@ -136,3 +136,46 @@ it('separates PR publication, polling and branch cleanup permissions', async () 
   expect(signer.signData).not.toHaveBeenCalled();
   await expect(access(projectId, binding, 'write', 'read')).rejects.toThrow();
 });
+
+it('separates read-only issue imports from controller issue writes and preserves existing Git grants', async () => {
+  const issueBinding = { ...binding, issueReaderInstallationId: 789 };
+  const settings = {
+    ...env,
+    INTENT_GITHUB_REPOSITORIES: JSON.stringify([issueBinding]),
+    INTENT_GITHUB_READER_APP_ID: '222',
+    INTENT_GITHUB_READER_KEY_ID: env.INTENT_GITHUB_APP_KEY_ID.replace('/github/', '/reader/'),
+  };
+  expect(bindIntentGitHub(meta, intentGitHubBindings(settings))).toEqual([binding]);
+  for (const issueReader of [true, false]) {
+    const grant = issueReader ? 'read' : 'write';
+    const { signer, fetcher, value } = app({ permissions: { issues: grant, metadata: 'read' } });
+    const access = createIntentGitHubAccess({ env: settings, signer, fetcher, issueReader });
+    await expect(access(projectId, binding, 'issues:' + grant)).rejects.toThrow();
+    await expect(
+      access(projectId, issueBinding, issueReader ? 'issues:write' : 'issues:read'),
+    ).rejects.toThrow();
+    if (issueReader) await expect(access(projectId, binding, 'read')).rejects.toThrow();
+    expect(signer.signData).not.toHaveBeenCalled();
+    expect((await access(projectId, issueBinding, 'issues:' + grant)).token).toBe(value);
+    const [url, opts] = fetcher.mock.calls[0];
+    expect(url).toContain('/installations/' + (issueReader ? 789 : 456) + '/');
+    expect(JSON.parse(opts.body)).toEqual({
+      repository_ids: [123],
+      permissions: { issues: grant },
+    });
+    const wider = app({ permissions: { issues: grant, contents: 'read' } });
+    await expect(
+      createIntentGitHubAccess({ env: settings, issueReader, signer, fetcher: wider.fetcher })(
+        projectId,
+        issueBinding,
+        'issues:' + grant,
+      ),
+    ).rejects.toThrow();
+  }
+  expect(() =>
+    createIntentGitHubAccess({
+      env: { ...settings, INTENT_GITHUB_READER_APP_ID: settings.INTENT_GITHUB_APP_ID },
+      issueReader: true,
+    }),
+  ).toThrow();
+});

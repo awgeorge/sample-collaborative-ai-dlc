@@ -17,13 +17,24 @@ export function intentGitHubBindings(env) {
     if (!Array.isArray(entries) || !entries.length) throw invalid();
     const seen = new Set();
     return entries.map((entry) => {
-      requireFields(entry, ['projectId', 'repo', 'repositoryId', 'installationId', 'baseBranch']);
+      requireFields(entry, [
+        'projectId',
+        'repo',
+        'repositoryId',
+        'installationId',
+        'baseBranch',
+        'issueReaderInstallationId',
+      ]);
       const { projectId, repo, repositoryId, installationId, baseBranch } = entry;
       requireIdentifier(projectId, 'projectId');
       if (
         !isValidRepoPath(repo) ||
         !/^[a-zA-Z0-9-]+\/[\w.-]+$/.test(repo) ||
         ![repositoryId, installationId].every((id) => Number.isSafeInteger(id) && id > 0) ||
+        (entry.issueReaderInstallationId !== undefined &&
+          (!Number.isSafeInteger(entry.issueReaderInstallationId) ||
+            entry.issueReaderInstallationId < 1 ||
+            entry.issueReaderInstallationId === installationId)) ||
         !isSafeRef(baseBranch) ||
         baseBranch.startsWith('aidlc/') ||
         baseBranch
@@ -62,11 +73,20 @@ export function bindIntentGitHub(meta, bindings) {
       'Each repository needs an approved GitHub binding for this project',
       409,
     );
-  return selected;
+  return selected.map(gitBinding);
 }
 
-export function requireGitHubBinding(bindings, projectId, binding) {
-  if (binding.projectId !== projectId || !bindings.some((b) => isDeepStrictEqual(b, binding)))
+// Adding an issue reader must not retarget or invalidate existing Git pins.
+function gitBinding({ issueReaderInstallationId: _reader, ...git }) {
+  return git;
+}
+
+export function requireGitHubBinding(bindings, projectId, binding, issues = false) {
+  if (
+    binding.projectId !== projectId ||
+    (issues && !binding.issueReaderInstallationId) ||
+    !bindings.some((b) => isDeepStrictEqual(issues ? b : gitBinding(b), binding))
+  )
     throw invalid();
 }
 
