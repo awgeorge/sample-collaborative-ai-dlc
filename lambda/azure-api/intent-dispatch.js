@@ -19,6 +19,7 @@ import {
 import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
 import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
+import { createGitHubDelivery } from '../shared/platform/intent-github-delivery.js';
 import { createGitHubObjects } from '../shared/platform/intent-github-objects.js';
 import { UnsupportedGitHubSnapshot } from '../shared/platform/intent-github.js';
 
@@ -461,5 +462,13 @@ export function createAzureIntentDispatcher({
     if (input.scope.route !== route) throw new TypeError('Intent route changed');
     return workers.accept(input, profile);
   };
-  return Object.assign(dispatch, { reconcile, route, integrate, ...(objects && { repository }) });
+  const delivery = githubAccess && createGitHubDelivery(githubAccess);
+  const reconcileDelivery = () =>
+    platform.controllerActivities.intentWorkflow.reconcileDelivery(route, delivery);
+  return Object.assign(dispatch, {
+    reconcile,
+    route,
+    integrate,
+    ...(objects && { repository, reconcileDelivery }),
+  });
 }

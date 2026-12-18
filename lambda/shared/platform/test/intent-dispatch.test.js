@@ -1,3 +1,4 @@
+import { deliveryFixture } from './intent-delivery-fixture.js';
 import { artifact as sampleArtifact } from './artifact-fixture.js';
 import { githubFixture } from './intent-github-fixture.js';
 import { intentGitBranch } from '../intent-github.js';
@@ -588,7 +589,16 @@ it.for([false, true])(
           answered: true,
           before: true,
         });
-        const sent = JSON.stringify(github.fetchImpl.mock.calls);
+        const remote = deliveryFixture(github);
+        const tick = () => f.make({ githubAccess: remote.access }).reconcileDelivery();
+        expect(await tick()).toBe('done');
+        expect(remote.pulls).toHaveLength(1);
+        remote.merge(remote.pulls[0]);
+        await deliveryDue(f);
+        expect(await tick()).toBe('done');
+        expect(await tick()).toBe('done');
+        expect(remote.deleted).toEqual([repo]);
+        const sent = JSON.stringify([github.fetchImpl.mock.calls, remote.pulls]);
         for (const token of f.tokens.values()) expect(sent).not.toContain(token);
       }
       const artifact = await platform.knowledge.getArtifactContent(f.scope, {
@@ -904,7 +914,73 @@ it.for([false, true])(
         expect(github.git(repo, ['rev-list', '--count', 'main'])).toBe('1');
       }
       expect(f.execute).toHaveBeenCalledTimes(5);
+      await verifyDelivery(f, github, branch, repos);
     }
   },
   30000,
 );
+
+async function verifyDelivery(f, github, branch, repos) {
+  const remote = deliveryFixture(github);
+  // Rebuild the dispatcher from persisted state for every tick.
+  const tick = () => f.make({ githubAccess: remote.access }).reconcileDelivery();
+  const delivery = async () => (await f.execution.getExecutionRecords(f.executionId)).deliveries[0];
+  expect(await delivery()).toMatchObject({ phase: 'publishing', status: 'in_progress' });
+  expect(await f.intent.reconcileDelivery('other', {})).toBe('idle');
+  let concurrent;
+  remote.access.mockImplementationOnce(async (...args) => {
+    concurrent = await tick();
+    return remote.access(...args);
+  });
+  expect(await tick()).toBe('done');
+  expect(concurrent).toBe('idle');
+  github.faults.lostCreate = repos[1];
+  expect(await tick()).toBe('retry');
+  expect(await delivery()).toMatchObject({ phase: 'publishing', status: 'partial' });
+  expect((await f.read()).status).toBe('SUCCEEDED');
+  expect(remote.pulls).toHaveLength(2);
+  expect(await tick()).toBe('idle');
+  remote.merge(remote.pulls[0], true);
+  remote.pulls[1].state = 'closed';
+  await deliveryDue(f);
+  expect(await tick()).toBe('done');
+  expect(await tick()).toBe('done');
+  expect(await delivery()).toMatchObject({
+    phase: 'tracking',
+    repositories: [{ prState: 'merged' }, { prState: 'closed' }],
+  });
+  expect(remote.deleted).toEqual([]);
+  remote.merge(remote.pulls[1]);
+  await deliveryDue(f);
+  expect(await tick()).toBe('done');
+  expect(await tick()).toBe('done');
+  expect((await delivery()).phase).toBe('cleanup');
+  expect(remote.pulls).toHaveLength(2);
+  github.faults.lostDelete = repos[0];
+  expect(await tick()).toBe('retry');
+  expect(await tick()).toBe('done');
+  expect(await delivery()).toMatchObject({
+    phase: 'cleanup',
+    repositories: [{ cleanup: 'retry' }, { cleanup: 'removed' }],
+  });
+  await deliveryDue(f);
+  expect(await tick()).toBe('done');
+  expect(await tick()).toBe('idle');
+  expect(await delivery()).toMatchObject({
+    phase: 'complete',
+    repositories: [{ cleanup: 'removed' }, { cleanup: 'removed' }],
+  });
+  expect(remote.deleted).toEqual(repos);
+  for (const repo of repos) {
+    expect(github.head(repo, branch)).toBeNull();
+    expect(github.git(repo, ['for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main');
+    expect(github.git(repo, ['show', 'main:c'])).toBe('c');
+  }
+}
+
+function deliveryDue(f) {
+  return pool.query(
+    "UPDATE process_records SET data=data || $2::jsonb WHERE execution_id=$1 AND record_key LIKE 'DELIVERY#%'",
+    [f.executionId, { availableAt: '2000-01-01' }],
+  );
+}

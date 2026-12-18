@@ -19,7 +19,7 @@ export async function beginGitPublication({ db, run }, checkpoint, put, clock) {
   return running;
 }
 
-async function authorize({ db, meta, run }) {
+export async function authorizeGitHub({ db, meta, run }) {
   await checkEditWindow(db, meta);
   if (run.copilot) {
     const { member } = await requireIntentAccess(db, meta, meta.startedBy, 'write');
@@ -34,7 +34,7 @@ async function authorize({ db, meta, run }) {
 export function createGitProgress({ current, read, put, saveMeta, ids, clock, advance, sections }) {
   async function inspect(context) {
     const { run } = context;
-    await authorize(context);
+    await authorizeGitHub(context);
     const { scope, github, plan, section } = run;
     const { pins, seed, pending, heads, initial } = github;
     const bindings = plan.github;
@@ -120,7 +120,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         // A superseded controller must never issue a fresh branch mutation.
         const allowed = await current(git.scope, async (context) => {
           if (!isDeepStrictEqual(context.run.github, github)) return false;
-          await authorize(context);
+          await authorizeGitHub(context);
           return true;
         });
         if (allowed !== true) throw conditionalFailure();
@@ -186,7 +186,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
     return current(git.scope, async (context) => {
       const { db, run } = context;
       if (!isDeepStrictEqual(run.github, github)) return running;
-      await authorize(context);
+      await authorizeGitHub(context);
       const state = run.github;
       if (context.meta.hostedGitRecovery)
         context.meta = await saveMeta(db, { ...context.meta, hostedGitRecovery: null });

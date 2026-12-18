@@ -626,16 +626,23 @@ it('runs the worker timer only for the matching intent task hub and dispatcher',
   const h = await host(f);
   expect(h.functions['intent-workers']).toBeUndefined();
   const reconcile = vi.fn(async () => 'idle');
-  const dispatchIntent = Object.assign(f.dispatch, { route: f.scope.route, reconcile });
+  const reconcileDelivery = vi.fn(async () => 'idle');
+  const dispatchIntent = Object.assign(f.dispatch, {
+    route: f.scope.route,
+    reconcile,
+    reconcileDelivery,
+  });
   h.register({ dispatchIntent });
   const timer = h.functions['intent-workers'];
   expect(timer).toMatchObject({ schedule: '*/10 * * * * *', useMonitor: true });
   h.client.taskHubName = 'OtherHub';
   await timer.handler({}, {});
   expect(reconcile).not.toHaveBeenCalled();
+  expect(reconcileDelivery).not.toHaveBeenCalled();
   h.client.taskHubName = h.taskHub.name;
   await timer.handler({}, {});
   expect(reconcile).toHaveBeenCalledTimes(4);
+  expect(reconcileDelivery).toHaveBeenCalledOnce();
   expect(() => h.register({ dispatchIntent, taskHub: { ...h.taskHub, name: 'OtherHub' } })).toThrow(
     'route',
   );

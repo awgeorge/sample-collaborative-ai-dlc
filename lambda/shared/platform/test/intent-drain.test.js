@@ -99,6 +99,11 @@ it('includes parked runs, unknown and stopping jobs and undelivered answers, exc
       UPDATE workflow_outbox SET delivered_at=now();
       UPDATE process_records SET data='{"state":"done"}' WHERE record_key LIKE 'INTENT_JOB#%'`);
     expect(await inspect()).toMatchObject({ runs: 0, jobs: 0, signals: 0 });
+    await pool.query(`INSERT INTO process_records(execution_id,record_key,data) VALUES
+      ('real','DELIVERY#waiting','{"hostedGitHub":true,"lease":null,"availableAt":"2100-01-01"}'),
+      ('real','DELIVERY#active','{"hostedGitHub":true,"lease":"id","availableAt":"2100-01-01"}'),
+      ('real','DELIVERY#expired','{"hostedGitHub":true,"lease":"id","availableAt":"2000-01-01"}')`);
+    expect(await inspect()).toMatchObject({ jobs: 1 });
     await pool.query('ALTER TABLE process_records DISABLE TRIGGER intent_admission_guard');
     await expect(inspect()).rejects.toThrow(/admission/);
   });

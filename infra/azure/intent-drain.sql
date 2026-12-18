@@ -45,7 +45,9 @@ SELECT
     WHERE coalesce(status,'') NOT IN ('SUCCEEDED','CANCELLED','FAILED')
        OR data->>'status' IS DISTINCT FROM status) AS runs,
   (SELECT count(*)::integer FROM public.process_records j JOIN live USING (execution_id)
-    WHERE starts_with(j.record_key, 'INTENT_JOB#') AND j.data->>'state' IS DISTINCT FROM 'done') AS jobs,
+    WHERE (starts_with(j.record_key, 'INTENT_JOB#') AND j.data->>'state' IS DISTINCT FROM 'done')
+       OR (starts_with(j.record_key,'DELIVERY#') AND j.data->>'hostedGitHub'='true'
+           AND j.data->>'lease' IS NOT NULL AND (j.data->>'availableAt')::timestamptz > now())) AS jobs,
   (SELECT count(*)::integer FROM public.workflow_outbox w JOIN live USING (execution_id)
     WHERE w.delivered_at IS NULL AND (w.signal_name LIKE 'intent-%' OR
       EXISTS (SELECT FROM runs r WHERE r.execution_id=w.execution_id AND r.record_key='INTENT#'||w.run_id

@@ -1,3 +1,4 @@
+import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
 import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
@@ -71,6 +72,8 @@ export function createIntentWorkflowRepository({
     return { meta, run };
   }
 
+  const delivery = createIntentDelivery({ pool, binding, load, read, put, ids, clock });
+
   async function schedule(input) {
     const scope = intentScope(input);
     const before = await transaction(pool, async (db) => {
@@ -116,7 +119,7 @@ export function createIntentWorkflowRepository({
           executionId: scope.intentId,
           sk: key(scope),
           scope,
-          plan,
+          plan: plan.github && !restart ? { ...plan, githubDelivery: 1 } : plan,
           index: 0,
           round: 0,
           copilot,
@@ -403,6 +406,7 @@ export function createIntentWorkflowRepository({
     if (status === 'FAILED' && (run.section || meta.pendingHumanTaskId))
       await retireGate(context, 'execution-failed');
     const now = clock();
+    if (status === 'SUCCEEDED' && run.plan.githubDelivery === 1) await delivery.begin(db, run);
     const saved = await saveMeta(db, {
       ...meta,
       status,
@@ -775,6 +779,7 @@ export function createIntentWorkflowRepository({
         abort,
       }),
     workers,
+    reconcileDelivery: delivery.reconcile,
     schedule,
     cancel,
     completeStage: (input, result) => completeStage(input, result),

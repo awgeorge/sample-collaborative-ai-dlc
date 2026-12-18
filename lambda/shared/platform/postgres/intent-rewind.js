@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import { buildEventRow, buildSteeringRow, executionTypeStateIndex } from '../../v2-process-keys.js';
+import {
+  deliveryKey,
+  buildEventRow,
+  buildSteeringRow,
+  executionTypeStateIndex,
+} from '../../v2-process-keys.js';
 import {
   conditionalFailure,
   PlatformError,
@@ -228,6 +233,15 @@ export function createIntentRewind({
         !isDeepStrictEqual(run.plan.github, bindIntentGitHub(meta, intentLaunch.github))
       )
         throw conditionalFailure('The GitHub repository binding changed');
+      if (run.plan.githubDelivery === 1) {
+        const delivery = await read(
+          executionId,
+          deliveryKey(executionId, meta.orchestratorRunId).sk,
+          db,
+        );
+        if (delivery?.lease && delivery.availableAt > clock())
+          throw conditionalFailure('GitHub delivery is in progress. Retry rewind shortly.');
+      }
       const { stages } = run.plan;
       const { restart, touched, sections, fromStageId } = await snapshot(context, read, requested);
       const { index } = restart;

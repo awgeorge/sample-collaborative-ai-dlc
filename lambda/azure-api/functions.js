@@ -104,6 +104,8 @@ export function registerIntentController({
         const results = await Promise.all(
           Array.from({ length: 4 }, () => dispatchIntent.reconcile()),
         );
+        if ((await dispatchIntent.reconcileDelivery?.()) === 'retry')
+          context.warn('GitHub delivery reconciliation pending');
         if (results.includes('retry')) context.warn('Intent worker reconciliation pending');
       },
     });
