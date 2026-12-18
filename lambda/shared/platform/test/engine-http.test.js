@@ -1213,6 +1213,40 @@ it('requires stage ownership for writes and fails closed for unavailable graph o
   expect(writeFiles).not.toHaveBeenCalled();
 });
 
+it('keeps unsubmitted answers out of worker task and record reads', async () => {
+  const { scope, ownership, token } = await graphFixture();
+  const executionId = scope.intentId;
+  const { humanTaskId } = await platform.execution.createHumanTask({
+    executionId,
+    kind: 'question',
+    stageInstanceId: ownership.stageInstanceId,
+    ownership,
+    unitSlug: 'api',
+    sectionIndex: 0,
+  });
+  await pool.query(
+    'UPDATE process_records SET data=data || $3::jsonb WHERE execution_id=$1 AND record_key=$2',
+    [
+      executionId,
+      'HUMAN#' + humanTaskId,
+      { draftAnswer: { agentNote: 'private draft' }, draftSavedBy: 'author', draftSavedAt: 'now' },
+    ],
+  );
+  expect(await platform.execution.getHumanTask(executionId, humanTaskId)).toHaveProperty(
+    'draftAnswer',
+  );
+  for (const [name, args] of [
+    ['getHumanTask', [executionId, humanTaskId]],
+    ['getExecutionRecords', [executionId]],
+  ]) {
+    const reply = await invokeGraph({ grant: token, op: 'store.' + name, args });
+    expect(reply.ok).toBe(true);
+    const gate = name === 'getHumanTask' ? reply.result : reply.result.humanTasks[0];
+    expect(gate.humanTaskId).toBe(humanTaskId);
+    expect(Object.keys(gate).some((k) => k.startsWith('draft'))).toBe(false);
+  }
+});
+
 it('preserves a controller wait across stage progress and lane questions', async () => {
   const { scope, ownership, token } = await graphFixture();
   const executionId = scope.intentId;

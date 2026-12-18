@@ -1,3 +1,4 @@
+import { mapHumanTask } from '../intent-detail-dto.js';
 import { MAX_ATTACHMENT_BYTES } from '../intent-attachment-keys.js';
 import { randomUUID } from 'node:crypto';
 import { mapIntent, mapSteering } from '../intent-dto.js';
@@ -397,6 +398,19 @@ export function createApplicationHttp({
       const input = await readHttpJson(request);
       const started = await launch.start({ projectId, intentId, userId: user.userId, input });
       return result(intentDto(started));
+    }
+    const gateDraft = method === 'PUT' && /^gates\/([^/]+)\/draft$/.exec(part);
+    if (gateDraft) {
+      if (!launch) return unavailable();
+      await access(projectId, user, 'write');
+      const gate = await platform.execution.saveHumanTaskDraft({
+        projectId,
+        intentId,
+        humanTaskId: segment(gateDraft[1]),
+        userId: user.userId,
+        input: await readHttpJson(request, 400 * 1024),
+      });
+      return result(mapHumanTask(gate));
     }
     const workflowAction =
       method === 'POST' &&

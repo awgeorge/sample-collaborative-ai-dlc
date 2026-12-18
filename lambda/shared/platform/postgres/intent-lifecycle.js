@@ -7,7 +7,7 @@ import { intentRunVersion, intentScope, intentSignalId } from '../intent-workflo
 import { transaction } from './database.js';
 import { createIntentRewind } from './intent-rewind.js';
 import { checkEditWindow } from './quorum-state.js';
-import { lockReviewer, requireWorkflowDecision } from './stage-decisions.js';
+import { lockReviewer, requireWorkflowAccess } from './stage-decisions.js';
 
 const needsWorkflow = ({ enforce, member }) => enforce && member.membershipRole !== 'owner';
 
@@ -104,7 +104,7 @@ export function createIntentLifecycle({
         if (!needsWorkflow(reviewer)) return;
         if (!pinned || !isDeepStrictEqual(before.meta, meta))
           throw conditionalFailure('The intent changed during authorization');
-        await requireWorkflowDecision(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
+        await requireWorkflowAccess(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
       };
       await checkEditWindow(db, meta);
       return change({

@@ -1,3 +1,4 @@
+import { validGateDraft, withoutGateDraft } from '../../gate-draft.js';
 import { commitGateFiles } from './intent-gate-files.js';
 import { stageFor } from './intent-cursor.js';
 import {
@@ -15,7 +16,7 @@ import {
 } from '../../validation-approval.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
-import { forbidden, lockReviewer, requireStageDecision } from './stage-decisions.js';
+import { forbidden, lockReviewer, requireStageAccess } from './stage-decisions.js';
 import { checkEditWindow } from './quorum-state.js';
 import { stageOwnerHash } from './stage-lifecycle.js';
 import { batchDecision, batchEvent, prepareBatch } from './batch-approval.js';
@@ -62,7 +63,7 @@ const matchesAttempt = (stage, gate) =>
 const ownsQuestion = (stage, gate) =>
   stage?.stageCallbackId === gate.stageCallbackId && stage.pendingHumanTaskId === gate.humanTaskId;
 
-// Uploads and submitted decisions must address the same live cursor.
+// Uploads, drafts and submitted decisions must address the same live cursor.
 async function hostedGateOwner(db, read, meta, gate, intentRoute) {
   const sectionReview = gate.batchEvidenceHash || gate.ladderPlanHash;
   const run = await read(meta.executionId, 'INTENT#' + gate.orchestratorRunId, db);
@@ -90,14 +91,7 @@ async function hostedGateOwner(db, read, meta, gate, intentRoute) {
   );
 }
 
-export async function requireFileGate(
-  db,
-  { read, library, roles },
-  meta,
-  reviewer,
-  humanTaskId,
-  route,
-) {
+async function pendingHostedGate(db, read, meta, humanTaskId, route) {
   const gate = await read(meta.intentId, 'HUMAN#' + humanTaskId, db);
   if (
     !gate ||
@@ -120,7 +114,19 @@ export async function requireFileGate(
     )
       throw conditionalFailure();
   }
-  await requireStageDecision(
+  return { gate, stage, question, section };
+}
+
+export async function requireFileGate(
+  db,
+  { read, library, roles },
+  meta,
+  reviewer,
+  humanTaskId,
+  route,
+) {
+  const { gate, stage, section } = await pendingHostedGate(db, read, meta, humanTaskId, route);
+  await requireStageAccess(
     db,
     { library, roles },
     { ...reviewer, meta },
@@ -130,7 +136,69 @@ export async function requireFileGate(
   return { gate, stage };
 }
 
+// A hosted question is tied to one worker callback. Older rows have no
+// attempt field, but still require the current cursor and parked stage.
+async function draftTarget(db, read, meta, humanTaskId) {
+  requireIdentifier(humanTaskId, 'humanTaskId');
+  if (
+    !meta.intentRoute ||
+    !meta.intentOAuthClientId ||
+    meta.agentCli !== 'copilot' ||
+    !meta.methodologyRelease ||
+    meta.methodologyReleaseTest ||
+    meta.configurationPending
+  )
+    throw conditionalFailure('This execution does not support shared answers');
+  const { gate, stage, question } = await pendingHostedGate(
+    db,
+    read,
+    meta,
+    humanTaskId,
+    meta.intentRoute,
+  );
+  if (
+    !question ||
+    stage?.state !== 'WAITING_FOR_HUMAN' ||
+    stage.orchestratorRunId !== meta.orchestratorRunId ||
+    !sameLane(gate, stage)
+  )
+    throw conditionalFailure('Question is no longer active');
+  let questions = gate.questions;
+  if (typeof questions === 'string') {
+    try {
+      questions = JSON.parse(questions);
+    } catch {
+      questions = null;
+    }
+  }
+  if (!Array.isArray(questions) || !questions.length)
+    throw new PlatformError('gate_not_question', 'Only structured questions have draft answers');
+  return { gate, stage, questions };
+}
+
+function checkedDraft(input, questions) {
+  requireFields(input, ['answers', 'agentNote']);
+  const { draft, error } = validGateDraft(input, questions.length);
+  if (error) throw new PlatformError('invalid_gate_draft', error);
+  for (const [index, entry] of input.answers.entries()) {
+    requireFields(entry, ['selectedOptions', 'freeText']);
+    const selected = entry.selectedOptions;
+    const question = questions[index];
+    if (
+      new Set(selected).size !== selected.length ||
+      (question?.type === 'single' && selected.length > 1) ||
+      selected.some((i) => i >= (question?.options?.length ?? 0))
+    )
+      throw new PlatformError('invalid_gate_draft', 'Choose options offered by this question');
+  }
+  for (const text of [draft.agentNote, ...draft.answers.map((a) => a.freeText)])
+    if (text && (!text.isWellFormed() || text.includes('\0')))
+      throw new PlatformError('invalid_gate_draft', 'Expected valid question text');
+  return draft;
+}
+
 export function createHumanTaskRepository({
+  intentLaunch,
   library,
   roles,
   pool,
@@ -276,6 +344,7 @@ export function createHumanTaskRepository({
         if (ownership) {
           item.stageCallbackId = ownership.stageCallbackId;
           const stage = await read(input.executionId, `STAGE#${input.stageInstanceId}`, db);
+          if (meta.intentRoute && item.kind === 'question') item.stageAttempt = stage.attempt ?? 0;
           await put(db, {
             ...stage,
             state: 'WAITING_FOR_HUMAN',
@@ -291,6 +360,31 @@ export function createHumanTaskRepository({
           });
         }
         return insertGate(db, meta, item, park);
+      });
+    },
+    async saveHumanTaskDraft({ projectId, intentId, humanTaskId, userId, input }) {
+      return transaction(pool, async (db) => {
+        const reviewer = await lockReviewer(db, projectId, userId);
+        const meta = await lock(db, intentId);
+        if (
+          !intentLaunch ||
+          meta.projectId !== projectId ||
+          meta.intentId !== intentId ||
+          meta.intentRoute !== intentLaunch.route ||
+          meta.intentOAuthClientId !== intentLaunch.oauthClientId
+        )
+          throw conditionalFailure('The question belongs to another host');
+        const { gate, questions } = await draftTarget(db, read, meta, humanTaskId);
+        await requireStageAccess(
+          db,
+          { library, roles },
+          { ...reviewer, meta },
+          [gate.stageInstanceId],
+          null,
+          'edit',
+        );
+        const draftAnswer = checkedDraft(input, questions);
+        return put(db, { ...gate, draftAnswer, draftSavedBy: userId, draftSavedAt: clock() });
       });
     },
     async answerHumanTask(input, review) {
@@ -346,7 +440,7 @@ export function createHumanTaskRepository({
           const override = choice === 'override-and-approve';
           if (override && reviewer.member.membershipRole !== 'owner') throw forbidden();
           if (!override || review.steering)
-            await requireStageDecision(
+            await requireStageAccess(
               db,
               { library, roles },
               { ...reviewer, meta },
@@ -361,7 +455,7 @@ export function createHumanTaskRepository({
           (input.ifStageCallbackId != null && input.ifStageCallbackId !== callback) ||
           (input.stageInstanceId != null && input.stageInstanceId !== gate.stageInstanceId) ||
           ((sectionReview || gate.stageAttempt != null) &&
-            !gate.laneGate &&
+            !(callback ? gate.unitSlug : gate.laneGate) &&
             meta.pendingHumanTaskId !== gate.humanTaskId) ||
           (runId && (meta.orchestratorRunId !== runId || !active(meta)))
         )
@@ -405,7 +499,7 @@ export function createHumanTaskRepository({
           ? await commitGateFiles(db, put, meta, gate, stage, review.attachmentIds, clock())
           : null;
         const updated = {
-          ...gate,
+          ...withoutGateDraft(gate),
           ...(files?.length && { attachments: files }),
           status: input.status,
           answer: input.answer ?? null,

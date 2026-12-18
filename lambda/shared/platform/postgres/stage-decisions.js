@@ -22,12 +22,13 @@ export async function lockReviewer(db, projectId, userId) {
 export const forbidden = () =>
   new PlatformError('STAGE_PERMISSION_DENIED', 'You do not have permission for this decision', 403);
 
-export async function requireStageDecision(
+export async function requireStageAccess(
   db,
   { library, roles },
   { meta, member, enforce, userId },
   instances,
   sectionGate,
+  action = 'decide',
 ) {
   if (!enforce || isNativeExecution(meta)) return;
   const role = member.membershipRole;
@@ -52,15 +53,23 @@ export async function requireStageDecision(
     const byKey = new Map(rows.map((row) => [row.record_key, row.stage_id]));
     stageIds = keys.map((key) => byKey.get(key));
   }
-  return requireWorkflowDecision(db, roles, { meta, userId, member }, resolved.workflow, stageIds);
+  return requireWorkflowAccess(
+    db,
+    roles,
+    { meta, userId, member },
+    resolved.workflow,
+    stageIds,
+    action,
+  );
 }
 
-export async function requireWorkflowDecision(
+export async function requireWorkflowAccess(
   db,
   roles,
   { meta, userId, member },
   workflow,
   stageIds,
+  action = 'decide',
 ) {
   const role = member.membershipRole;
   const allowed = await evaluateStageAccess({
@@ -68,7 +77,7 @@ export async function requireWorkflowDecision(
     stageIds,
     userId,
     role,
-    action: 'decide',
+    action,
     loadMembers: async () => {
       if (!roles)
         throw new PlatformError(

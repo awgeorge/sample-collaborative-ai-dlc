@@ -1,3 +1,4 @@
+import { withoutGateDraft } from '../../gate-draft.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
@@ -488,7 +489,7 @@ export function createIntentWorkflowRepository({
       );
       for (const { data: gate } of pending.rows)
         await put(db, {
-          ...gate,
+          ...withoutGateDraft(gate),
           status: 'superseded',
           supersededAt: clock(),
           supersededBy,
@@ -511,7 +512,7 @@ export function createIntentWorkflowRepository({
         throw conditionalFailure();
       if (gate.status === 'pending')
         await put(db, {
-          ...gate,
+          ...withoutGateDraft(gate),
           status: 'superseded',
           supersededAt: clock(),
           supersededBy,

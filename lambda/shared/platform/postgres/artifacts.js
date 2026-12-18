@@ -20,7 +20,7 @@ import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
 import { applyQuorumDocuments } from './quorum-documents.js';
 import { createQuorumEdits } from './quorum-edits.js';
 import { checkEditWindow } from './quorum-state.js';
-import { lockReviewer, requireStageDecision } from './stage-decisions.js';
+import { lockReviewer, requireStageAccess } from './stage-decisions.js';
 import { buildEventRow, buildSteeringRow } from '../../v2-process-keys.js';
 import { mapSteering } from '../../intent-dto.js';
 import {
@@ -347,7 +347,7 @@ export function createPostgresArtifactRepository(
     return { ...reviewer, meta };
   };
   const authorizeHeads = (db, editor, heads) =>
-    requireStageDecision(
+    requireStageAccess(
       db,
       { library, roles },
       editor,

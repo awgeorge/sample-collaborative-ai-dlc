@@ -1,3 +1,4 @@
+import { withoutGateDraft } from '../gate-draft.js';
 import { issueInputChunk } from './intent-issue-input.js';
 import { createStoreGateway } from '../engine-data/store-gateway.js';
 import { createNamespaceDispatch } from '../engine-data/gateway-common.js';
@@ -39,13 +40,23 @@ export function createEngineDataHttp({
       'Trusted verification keys and live retirement checks are required',
       503,
     );
+  const workerStore = {
+    ...execution,
+    getHumanTask: async (...args) => withoutGateDraft(await execution.getHumanTask(...args)),
+    async getExecutionRecords(...args) {
+      const records = await execution.getExecutionRecords(...args);
+      return records?.humanTasks
+        ? { ...records, humanTasks: records.humanTasks.map(withoutGateDraft) }
+        : records;
+    },
+  };
   const verify = (token) => verifyGatewayGrant(token, { publicKeyFor, isRetired });
   const createGateway = (verifyGrant) =>
     createNamespaceDispatch(
       {
         'store.': createStoreGateway({
           verifyGrant,
-          createStore: () => execution,
+          createStore: () => workerStore,
           atomicStageWrites: true,
           audit,
           env: { RUNTIME_MCP_CREDENTIALS: 'gateway_only' },

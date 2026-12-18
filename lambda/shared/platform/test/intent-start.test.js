@@ -756,6 +756,124 @@ async function hostedRun(twoStages = false, parallel = false, options) {
   };
 }
 
+const structuredQuestions = JSON.stringify([
+  { text: 'Colour?', type: 'single', options: [{ label: 'Green' }, { label: 'Blue' }] },
+  { text: 'Features?', type: 'multi', options: [{ label: 'Offline' }] },
+]);
+const draft = (freeText) => ({
+  answers: [{ selectedOptions: [1] }, { selectedOptions: [], freeText }],
+  agentNote: 'Shared note',
+});
+async function openQuestion() {
+  const f = await hostedRun();
+  await f.step();
+  await f.step();
+  const { humanTaskId } = await platform.execution.createHumanTask({
+    ...f.worker(),
+    kind: 'question',
+    questions: structuredQuestions,
+  });
+  const path = f.resource + '/gates/' + humanTaskId;
+  const save = (input, as = f.call) => as(path + '/draft', 'PUT', input);
+  const read = () => platform.execution.getHumanTask(f.scope.intentId, humanTaskId);
+  return { ...f, save, read, path, humanTaskId };
+}
+
+it('restores a shared question draft without answering, steering or waking the worker', async () => {
+  const f = await openQuestion();
+  const input = draft('first');
+  const before = await f.signals();
+  expect((await f.save(input, api(f.userId, false))).status).toBe(501);
+  expect((await f.save(input, api(other))).status).toBe(403);
+  expect((await f.save(input)).body).toMatchObject({
+    status: 'pending',
+    draftAnswer: input,
+    answer: null,
+  });
+  expect((await f.save(draft('second'), api(owner))).status).toBe(200);
+  const detail = await api(f.userId)(f.resource);
+  expect(detail.body.gates).toContainEqual(
+    expect.objectContaining({ humanTaskId: f.humanTaskId, draftAnswer: draft('second') }),
+  );
+  expect(await f.signals()).toEqual(before);
+  expect(await f.read()).toMatchObject({
+    draftSavedBy: owner,
+    draftAnswer: draft('second'),
+    status: 'pending',
+  });
+  const [answer, racing] = await Promise.all([
+    f.call(f.path + '/answer', 'POST', { answer: { answers: input.answers } }),
+    f.save(draft('late')),
+  ]);
+  expect(answer).toMatchObject({ status: 200, body: { draftAnswer: null, status: 'answered' } });
+  expect([200, 409]).toContain(racing.status);
+  expect((await f.save(input)).status).toBe(409);
+  const saved = await f.read();
+  expect(saved.answer).toEqual({ answers: input.answers });
+  expect(saved).not.toHaveProperty('draftAnswer');
+  expect(saved).not.toHaveProperty('draftSavedBy');
+  expect((await f.signals()).filter((s) => s.signal_name === 'human-task-answered')).toHaveLength(
+    1,
+  );
+});
+
+it('keeps invalid drafts and retired attempts out of the question record', async () => {
+  const f = await openQuestion();
+  const input = draft('saved');
+  expect((await f.save(input)).status).toBe(200);
+  for (const invalid of [
+    { answers: [] },
+    { ...input, agentNote: 'x'.repeat(20001) },
+    draft('x'.repeat(20001)),
+    draft('invalid\0text'),
+    { ...input, answeredBy: other },
+    { ...input, attachmentIds: [] },
+    ...[[0, 1], [0, 0], [2], [-1]].map((selectedOptions) => ({
+      answers: [{ selectedOptions }, input.answers[1]],
+    })),
+  ])
+    expect((await f.save(invalid)).status).toBe(400);
+  expect((await f.read()).draftAnswer).toEqual(input);
+  expect((await f.post('cancel')).status).toBe(200);
+  expect((await f.save(input)).status).toBe(409);
+  expect(await f.read()).not.toHaveProperty('draftAnswer');
+});
+
+it('permits a contributor to draft while reserving submission for a decision maker', async () => {
+  const f = await openQuestion();
+  const { projectId } = f.scope;
+  await platform.membership.setStageRoleOverride({
+    spaceId: projectId,
+    actorId: owner,
+    override: true,
+  });
+  const placements = [
+    {
+      stageId: f.dispatch.mock.calls[0][0].stage.stageId,
+      permissions: { decisionMakerRoles: ['product-owner'], contributorRoles: ['developer'] },
+    },
+  ];
+  const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
+  let effectiveRoles = ['developer'];
+  const execution = createPostgresExecutionRepository(pool, {
+    binding: platform.binding,
+    intentLaunch,
+    library: { loadLibrary: async () => ({ workflow }) },
+    roles: {
+      members: async () => [
+        { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
+        { userId: f.userId, membershipRole: 'member', effectiveRoles },
+      ],
+    },
+  });
+  const as = api(f.userId, true, { ...platform, execution });
+  expect((await f.save(draft('partial'), as)).status).toBe(200);
+  expect((await as(f.path + '/answer', 'POST', { answer: 'final' })).status).toBe(403);
+  effectiveRoles = [];
+  expect((await f.save(draft('denied'), as)).status).toBe(403);
+  expect((await f.read()).draftAnswer).toEqual(draft('partial'));
+});
+
 it('cancels only the displayed hosted run and fences pending and late work', async () => {
   const f = await hostedRun();
   expect((await f.post('cancel', {}, api(f.userId, false))).status).toBe(501);
@@ -1708,6 +1826,59 @@ it('retires an old DAG before re-promotion and never recycles a returning lane a
   const fresh = await f.records();
   expect(fresh.units.map((u) => u.slug).toSorted()).toEqual(['a', 'new']);
   expect(fresh.stages.find((s) => s.unitSlug === 'a').attempt).toBe(1);
+});
+
+it.for(['answer', 'rewind'])('keeps concurrent lane drafts separate on %s', async (action) => {
+  const f = await hostedLanes();
+  const { intentId: executionId } = f.scope;
+  const path = (id) => f.resource + '/gates/' + id;
+  const save = (id, value) => f.call(path(id) + '/draft', 'PUT', draft(value));
+  const validation = await f.pending('a');
+  expect((await save(validation.humanTaskId, 'invalid')).status).toBe(409);
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('gated');
+  const [b, c] = await Promise.all(
+    f.dispatch.mock.calls.slice(-2).map(async ([{ stage, ownership }]) => {
+      const { stageInstanceId, unitSlug, sectionIndex } = stage;
+      const { humanTaskId } = await platform.execution.createHumanTask({
+        executionId,
+        stageInstanceId,
+        unitSlug,
+        sectionIndex,
+        ownership,
+        kind: 'question',
+        questions: structuredQuestions,
+      });
+      await controller.completeStage(f.scope, {
+        stageInstanceId,
+        stageCallbackId: ownership.stageCallbackId,
+        state: 'WAITING_FOR_HUMAN',
+      });
+      return humanTaskId;
+    }),
+  );
+  await f.drive();
+  const responses = await Promise.all([save(b, 'left'), save(c, 'right')]);
+  expect(responses.map((r) => r.status)).toEqual([200, 200]);
+  expect((await f.pending('b')).draftAnswer).toEqual(draft('left'));
+  expect((await f.pending('c')).draftAnswer).toEqual(draft('right'));
+  if (action === 'answer') {
+    const reply = await f.call(path(b) + '/answer', 'POST', {
+      answer: { answers: draft('submitted').answers },
+    });
+    expect(reply.status, reply.body.error).toBe(200);
+    await f.drive();
+    expect(f.dispatch.mock.calls.at(-1)[0].resumeHumanTaskId).toBe(b);
+    expect((await f.pending('c')).draftAnswer).toEqual(draft('right'));
+    expect((await save(c, 'still available')).status).toBe(200);
+  } else {
+    const response = await f.post('rewind', { fromStageId: f.first.stageId });
+    expect(response.status, response.body.error).toBe(202);
+    expect((await f.records()).humanTasks.some((t) => t.draftAnswer)).toBe(false);
+    expect((await save(c, 'stale')).status).toBe(409);
+  }
+  expect((await save(b, 'stale')).status).toBe(409);
 });
 
 it('offers rewind only at a fully parked lane boundary and withdraws it on the first answer', async () => {
