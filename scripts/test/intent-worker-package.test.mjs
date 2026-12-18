@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { packageIntentWorker } from '../package-intent-worker.mjs';
+import { packageIntentWorker, verifyWorkerLibraries } from '../package-intent-worker.mjs';
 
 test('the isolated worker starts from a reproducible standalone context with pinned CLI and document converter', async (t) => {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'intent build '));
@@ -59,6 +59,12 @@ test('the isolated worker starts from a reproducible standalone context with pin
   );
   for (const file of [runner, 'checks/npm-approval.json', 'checks/lib.es2022.d.ts'])
     assert.ok((await read('.dockerignore')).split('\n').includes('!' + file));
+  const changed = JSON.parse(await read('checks/npm-approval.json'));
+  changed.packages.additional = changed.packages.zod;
+  await assert.rejects(
+    verifyWorkerLibraries(changed, path.join(dir, runner)),
+    /Packaged npm import check failed/,
+  );
   const child = fork(path.join(dir, runner), [], {
     cwd: dir,
     env: {},

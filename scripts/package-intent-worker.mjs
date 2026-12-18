@@ -2,9 +2,10 @@ import {
   verifiedCatalog,
   standardDeclarations,
 } from '../lambda/agentcore/checks/intent-npm-catalog.js';
+import { runIntentChecks } from '../lambda/agentcore/intent-check.js';
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { createRequire, isBuiltin } from 'node:module';
+import { isBuiltin } from 'node:module';
 import { mkdir, readFile, copyFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,12 +14,53 @@ import { writeCopilotRuntime } from './copilot-worker-runtime.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const source = path.join(root, 'lambda/agentcore');
 
+// Exercise every approved entry point and its types together in the actual
+// packaged guest. Never import a proposed library into the packaging process.
+export async function verifyWorkerLibraries({ profile, packages }, runner) {
+  const dependencies = {};
+  const rows = {};
+  const imports = [];
+  const names = [];
+  for (const [name, pin] of Object.entries(packages)) {
+    if (name === 'typescript') continue;
+    dependencies[name] = pin.version;
+    rows['node_modules/' + name] = {
+      version: pin.version,
+      integrity: pin.integrity,
+      dependencies: pin.dependencies,
+      resolved: `https://registry.npmjs.org/${name}/-/${name}-${pin.version}.tgz`,
+    };
+    const id = 'library' + names.length;
+    imports.push(`import * as ${id} from ${JSON.stringify(name)};`);
+    names.push(id);
+  }
+  const sources = [
+    ['package.json', JSON.stringify({ type: 'module', dependencies })],
+    [
+      'package-lock.json',
+      JSON.stringify({
+        lockfileVersion: 3,
+        requires: true,
+        packages: { '': { dependencies }, ...rows },
+      }),
+    ],
+    ['src/libraries.ts', imports.join('\n') + `\nexport const libraries = [${names.join(',')}];`],
+    [
+      'test/libraries.test.ts',
+      'import { libraries } from "../src/libraries.js";\nexport function testLibraries(){return libraries.every(lib => Object.keys(lib).length > 0);}',
+    ],
+  ];
+  const result = await runIntentChecks(sources, { profile, runner });
+  if (result.status !== 'passed' || result.tests !== 1)
+    throw new Error('Packaged npm import check failed: ' + result.status);
+}
+
 // Each subprocess is its own entry point. Keep paths used by import.meta.url
 // and include the prompt assets read when run-stage is first loaded.
 export async function packageIntentWorker(directory) {
-  const { libraries, bytes: approval } = verifiedCatalog();
+  const { libraries, catalog, bytes: approval } = verifiedCatalog();
   await mkdir(path.join(directory, 'prompts'), { recursive: true });
-  const compiler = createRequire(path.join(source, 'checks/package.json')).resolve('typescript');
+  const compiler = path.join(root, 'node_modules/typescript/lib/typescript.js');
   const entries = {
     index: 'intent-worker-main.js',
     'checks/intent-check-runner': 'checks/intent-check-runner.js',
@@ -29,7 +71,7 @@ export async function packageIntentWorker(directory) {
     absWorkingDir: root,
     // jsonc-parser's UMD factory hides relative require calls from esbuild.
     // Bundle its static imports so lazy stage loading works outside the checkout.
-    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
+    alias: { typescript: compiler, 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     // TypeScript probes an optional debugger dependency. The check subprocess
     // runs without an inspector or source maps. Keep the external import ban.
     plugins: [
@@ -82,6 +124,7 @@ export async function packageIntentWorker(directory) {
   await writeFile(path.join(directory, 'checks/npm-approval.json'), approval);
   for (const file of declarations)
     await copyFile(path.join(lib, file), path.join(directory, 'checks', file));
+  await verifyWorkerLibraries(catalog, path.join(directory, 'checks/intent-check-runner.js'));
   const assets = [
     'intent-documents.txt',
     'mcp/intent-document.py',
