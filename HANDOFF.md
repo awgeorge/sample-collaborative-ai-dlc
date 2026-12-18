@@ -85,8 +85,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 - Trusted PostgreSQL activities for opening engine gates, resuming saved answers,
   enforcing pinned sensors on sequential and lane validations, issuing approval
   and override receipts, checking batch integration and recording approved learnings.
-- Opt-in Durable Functions orchestration for pinned sequential plans.
-  The controller handles callbacks, questions, revisions and approvals.
+- Opt-in Durable Functions orchestration for pinned sequential and parallel plans.
+  The controller schedules ready units, keeps lane questions independent,
+  checks approvals and joins sealed workspaces before downstream dispatch.
   Local tests exercise signed single-use workers, cancellation, grant
   retirement and workspace recovery from immutable Blob checkpoints.
 - Opt-in governed Copilot stages with a separate private Functions broker,
@@ -133,10 +134,10 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   rules; bounded projections and inactive historical transfer.
 - Catalog authoring, immutable pins, release registry/channels/custom-fork
   decisions and loopback-only reviewed-bundle publication tooling.
-- Opt-in dashboard configuration and startup of sequential Copilot intents.
+- Opt-in dashboard configuration and startup of Copilot intents.
   Configured drafts capture an immutable methodology release and project
   settings. Trusted controller activities handle admission, cancellation,
-  listener recovery and rewind.
+  listener recovery and multi-lane rewind.
 - Single-tenant Entra verifier/MSAL facade; separate per-user Copilot consent,
   binding/revocation code; Key Vault signing and grant retirement adapters.
 - Production Yjs protocol with PostgreSQL leases/Blob checkpoints and local
@@ -161,8 +162,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, parallel scheduling, multi-lane rewind
-  and autonomous stage approvals.
+- Remaining gate kinds and drafts, repository integration for hosted parallel
+  sections and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
@@ -192,7 +193,7 @@ restricts execution grants to reads. A worker can establish or repeat its own
 stage claim. The controller must claim a replacement callback before
 dispatching a new worker for a parked stage.
 
-The [sequential intent host](docs/development/azure-platform.md#durable-functions-intent-orchestration)
+The [intent host](docs/development/azure-platform.md#durable-functions-intent-orchestration)
 uses a separate task hub from Quorum. Its entry point is trusted controller
 code with a dedicated dispatcher. The [dashboard startup profile](docs/development/azure-platform.md#creating-and-starting-hosted-intents)
 defaults to disabled. It requires a registered methodology, matching
@@ -201,7 +202,10 @@ activated application release. Keep the API hash in sync after rollback.
 The [hosted lifecycle controls](docs/development/azure-platform.md#hosted-cancellation-listener-recovery-and-rewind)
 use the displayed run version. Recover an interrupted listener on its original
 run. A stage rewind requires active admission and the new starter's connection.
-Upgrade the API, dashboard, controller and broker together for nonzero attempts.
+The [hosted lane scheduler](docs/development/azure-platform.md#hosted-parallel-lanes-and-multi-lane-rewind)
+supports dashboard starts for projects without configured repositories.
+Restarting a unit stage affects every lane and may reset the whole section.
+Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
 [isolated dispatch guide](docs/development/azure-platform.md#isolated-intent-workers)
 covers the job lease, signed pool protocol and recovery after worker loss.
@@ -244,7 +248,7 @@ sensor plane and applicability. These fields are additive and need no SQL
 migration. Older gates remain readable and resumable but cannot issue new
 approvals through this activity.
 
-[Parallel review](docs/development/azure-platform.md#parallel-review) distinguishes
+[Parallel review](docs/development/azure-platform.md#parallel-review)
 covers independent lane approvals, the solo review and the choice between
 gated batches and autonomous lanes. Refresh the promoted plan after consuming
 the choice. Batch decisions leave unit state to the scheduler.
@@ -319,6 +323,15 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted parallel scheduling and multi-lane rewind through `ac10fa36`
+passed 291 focused platform tests on loopback PostgreSQL and Azurite,
+448 dashboard tests and 25 packaging and publication tests on 2026-12-18.
+The dashboard type check and build passed. Coverage includes independent
+questions, wave revisions, lost replies, changed dependency plans, partial
+repository evidence, parked siblings and retained workspace recovery.
+Durable delivery and provider calls were simulated. Live deployment and
+Git integration remain outstanding.
 
 Hosted cancellation, listener recovery and rewind through `736199c1`
 passed 234 focused platform tests on loopback PostgreSQL and Azurite,
