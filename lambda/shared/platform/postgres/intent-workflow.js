@@ -1,4 +1,4 @@
-import { createIssueFiles } from './intent-issue-files.js';
+import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
@@ -75,9 +75,24 @@ export function createIntentWorkflowRepository({
     return { meta, run };
   }
 
-  const issueFiles =
+  const drafts =
+    intentLaunch &&
+    createIntentDrafts({
+      issueSource,
+      intentLaunch,
+      pool,
+      binding,
+      library,
+      ids,
+      clock,
+      lock,
+      insertExecution,
+      saveMeta,
+    });
+  const files =
     blobs &&
-    createIssueFiles({
+    createIntentFiles({
+      drafts,
       pool,
       blobs,
       issues: intentLaunch?.issues,
@@ -126,8 +141,8 @@ export function createIntentWorkflowRepository({
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
     }
     if (!restart && meta.attachments?.length) {
-      if (!issueFiles) throw conditionalFailure();
-      await issueFiles.capture(db, meta, plan);
+      if (!files) throw conditionalFailure();
+      await files.capture(db, meta, plan);
     }
     if (!restart && meta.source) await issueSource.capture(db, meta, plan);
     const copilot =
@@ -223,6 +238,7 @@ export function createIntentWorkflowRepository({
         meta.pendingAttachmentUploads?.length
       )
         throw conditionalFailure();
+      await files?.requireSettled(db, meta);
       if (!meta.prompt?.trim())
         throw new PlatformError('INTENT_PROMPT_REQUIRED', 'Provide a prompt before starting');
       return { draft: meta };
@@ -767,21 +783,8 @@ export function createIntentWorkflowRepository({
     complete: completeStage,
   });
   return Object.freeze({
-    drafts:
-      intentLaunch &&
-      createIntentDrafts({
-        issueSource,
-        intentLaunch,
-        pool,
-        binding,
-        library,
-        ids,
-        clock,
-        lock,
-        insertExecution,
-        saveMeta,
-      }),
-    issueFiles,
+    drafts,
+    files,
     issues: intentLaunch?.issues,
     start: intentLaunch && start,
     lifecycle:

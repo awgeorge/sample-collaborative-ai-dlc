@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_BYTES } from '../intent-attachment-keys.js';
 import { randomUUID } from 'node:crypto';
 import { mapIntent, mapSteering } from '../intent-dto.js';
 import { artifactHistoryDto, artifactVersionDto } from '../artifact-dto.js';
@@ -48,7 +49,7 @@ export function createApplicationHttp({
   const issues = platform.controllerActivities?.intentWorkflow?.issues;
   const projectDto = (project, member) => ({
     ...project,
-    intentAttachmentUploads: false,
+    intentAttachmentUploads: Boolean(launch?.files),
     ...(issues && { trackers: issues.trackers(project) }),
     userRole: member.membershipRole,
     permissions: spacePermissions(member.membershipRole),
@@ -279,9 +280,22 @@ export function createApplicationHttp({
     if (!intentMatch) return null;
     const intentId = segment(intentMatch[1]);
     const part = intentMatch[2] ?? '';
-    if (launch?.issueFiles && part.startsWith('attachments') && !params.has('humanTaskId')) {
-      const files = launch.issueFiles;
+    if (launch?.files && part.startsWith('attachments') && !params.has('humanTaskId')) {
+      const files = launch.files;
       const scope = { projectId, intentId, userId: user.userId };
+      if (part === 'attachments/upload' && method === 'POST') {
+        const uploads = await files.reserve(scope, await readHttpJson(request));
+        const base = `/projects/${encodeURIComponent(projectId)}/intents/${encodeURIComponent(intentId)}/attachments`;
+        return result({
+          uploads: uploads.map((file) => ({
+            ...file,
+            transport: 'application',
+            contentType: file.mimeType,
+            fields: {},
+            url: base + '/' + file.attachmentId + '/content',
+          })),
+        });
+      }
       if (part === 'attachments/import' && method === 'GET')
         return result(await files.importFiles(scope));
       if (part === 'attachments/import' && method === 'POST') {
@@ -304,6 +318,17 @@ export function createApplicationHttp({
         });
       }
       const file = /^attachments\/([a-f0-9-]{36})(\/content)?$/.exec(part);
+      if (file?.[2] && method === 'PUT') {
+        await access(projectId, user, 'write');
+        const mimeType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+        await files.upload(
+          scope,
+          file[1],
+          mimeType,
+          await readHttpBytes(request, MAX_ATTACHMENT_BYTES),
+        );
+        return result(null, 204);
+      }
       if (file?.[2] && method === 'GET')
         return { status: 200, binary: await files.download(scope, file[1]) };
       if (file && !file[2] && method === 'DELETE') {

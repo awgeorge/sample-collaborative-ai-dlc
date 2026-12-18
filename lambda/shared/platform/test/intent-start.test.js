@@ -24,6 +24,7 @@ import { artifact } from './artifact-fixture.js';
 import { createIntentCopilotAuthorization } from '../postgres/intent-copilot.js';
 import { gatewayPolicyDigest } from '../../gateway-grant.js';
 
+const objects = new Map();
 const taskHub = { name: 'IntentRunV1', account: 'sampleijobs' };
 const intentLaunch = {
   model: 'selected-model',
@@ -53,7 +54,7 @@ beforeAll(async () => {
     await readFile(new URL('../../../../infra/azure/intent-drain.sql', import.meta.url), 'utf8'),
   );
   await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
-  const objects = new Map();
+
   platform = await createPostgresPlatform({
     intentLaunch: { ...intentLaunch, github: approvedRepos, issues },
     provider: 'local',
@@ -514,15 +515,18 @@ function api(userId, enabled = true, host = platform) {
       },
     },
   });
-  return async (path, method = 'GET', body) => {
+  return async (path, method = 'GET', body, contentType) => {
     const response = await handle(
       new Request('https://api.invalid/api' + path, {
         method,
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture' },
-        ...(body !== undefined && { body: JSON.stringify(body) }),
+        headers: {
+          'Content-Type': contentType ?? 'application/json',
+          Authorization: 'Bearer fixture',
+        },
+        ...(body !== undefined && { body: contentType ? body : JSON.stringify(body) }),
       }),
     );
-    if (response.body instanceof Uint8Array) return response;
+    if (response.status === 204 || response.body instanceof Uint8Array) return response;
     return { status: response.status, body: JSON.parse(response.body) };
   };
 }
@@ -1924,7 +1928,7 @@ it('imports only the pinned source, retires removed files and seals the selected
     throw new Error('lost acknowledgement');
   });
   await expect(
-    host.controllerActivities.intentWorkflow.issueFiles.importFiles(
+    host.controllerActivities.intentWorkflow.files.importFiles(
       { projectId, intentId: draft.body.id, userId },
       input.attachmentId,
     ),
@@ -1932,10 +1936,10 @@ it('imports only the pinned source, retires removed files and seals the selected
   expect((await call(files)).body.attachments).toEqual([]);
   now += 301000;
   retireReservation.mockRejectedValueOnce(new Error('private provider error'));
-  await expect(host.controllerActivities.intentWorkflow.issueFiles.cleanup()).rejects.toMatchObject(
-    { code: 'FILE_CLEANUP_PENDING' },
-  );
-  await host.controllerActivities.intentWorkflow.issueFiles.cleanup();
+  await expect(host.controllerActivities.intentWorkflow.files.cleanup()).rejects.toMatchObject({
+    code: 'FILE_CLEANUP_PENDING',
+  });
+  await host.controllerActivities.intentWorkflow.files.cleanup();
   await expect(blobs.get({ projectId, intentId: draft.body.id }, lost.ref)).rejects.toMatchObject({
     code: 'BLOB_REFERENCE_UNAVAILABLE',
   });
@@ -1964,7 +1968,7 @@ it('imports only the pinned source, retires removed files and seals the selected
   expect((await remove(0)).status).toBe(409);
   expect((await remove(1)).body).toEqual({ attachmentRevision: 2, attachments: [] });
   expect((await call(info.body.url)).status).toBe(404);
-  await host.controllerActivities.intentWorkflow.issueFiles.cleanup();
+  await host.controllerActivities.intentWorkflow.files.cleanup();
   const next = (await submit()).body.attachment;
   expect(next.attachmentId).not.toBe(first.attachmentId);
   const configure = await api(userId)(item, 'PATCH', {
@@ -1996,4 +2000,128 @@ it('imports only the pinned source, retires removed files and seals the selected
   expect((await blobs.get({ projectId, intentId: draft.body.id }, pin.ref)).toString()).toBe(
     'expected',
   );
+});
+
+async function fileHost(onTestFinished) {
+  const connectionString = process.env.PLATFORM_TEST_BLOB_CONNECTION;
+  const containerName = 'uploads-' + randomUUID();
+  const container =
+    BlobServiceClient.fromConnectionString(connectionString).getContainerClient(containerName);
+  await container.create();
+  onTestFinished(() => container.delete());
+  const blobs = createAzuriteBlobStore({ connectionString, containerName });
+  let now = Date.now();
+  const put = vi.fn(blobs.put);
+  // The suite publishes its workflow catalog to memory. Exercise the real
+  // Blob adapter for everything outside that catalog.
+  const get = (scope, ref, options) =>
+    scope.projectId === 'platform-catalog' ? objects.get(ref) : blobs.get(scope, ref, options);
+  const host = await createPostgresPlatform({
+    intentLaunch,
+    pool,
+    blobs: { ...blobs, put, get },
+    clock: () => new Date(now).toISOString(),
+    provider: 'local',
+    binding: platform.binding,
+  });
+  return {
+    host,
+    blobs,
+    put,
+    advance: (ms) => {
+      now += ms;
+    },
+  };
+}
+
+const note = { filename: 'details.txt', mimeType: 'text/plain', size: 5 };
+it('reserves authenticated draft uploads, rejects unsafe content and pins only complete files at launch', async ({
+  onTestFinished,
+}) => {
+  const { host, blobs } = await fileHost(onTestFinished);
+  const { request } = await prepared();
+  const { intentId, projectId, userId } = request;
+  await connect(userId);
+  const call = api(userId, true, host);
+  const resource = '/projects/' + projectId + '/intents/' + intentId;
+  const files = resource + '/attachments';
+  const reserve = (attachments) => call(files + '/upload', 'POST', { attachments });
+  expect((await call('/projects/' + projectId)).body.intentAttachmentUploads).toBe(true);
+  expect(
+    (await api(other, true, host)(files + '/upload', 'POST', { attachments: [note] })).status,
+  ).toBe(403);
+  for (const invalid of [
+    { filename: '../x.txt' },
+    { size: 0 },
+    { mimeType: 'text/html' },
+    { attachmentId: randomUUID() },
+  ])
+    expect((await reserve([{ ...note, ...invalid }])).status).toBe(400);
+  const { uploads } = (await reserve([note, { ...note, filename: 'extra.txt' }])).body;
+  const [a, b] = uploads;
+  expect(a).toMatchObject({ transport: 'application', contentType: 'text/plain', expiresIn: 300 });
+  expect(a.url).toBe(files + '/' + a.attachmentId + '/content');
+  expect(JSON.stringify(a)).not.toContain('ref');
+  const send = (file, body = 'hello', as = call) => as(file.url, 'PUT', body, file.contentType);
+  expect((await send(a, 'hello', api(owner, true, host))).status).toBe(404);
+  expect((await send(a, 'oops')).status).toBe(400);
+  expect((await send(a, 'hi\0!!')).status).toBe(400);
+  expect((await call(a.url, 'PUT', 'hello', 'text/html')).status).toBe(415);
+  expect((await call(a.url)).status).toBe(404);
+  const start = () => call(resource + '/start', 'POST', request.input);
+  expect((await start()).status).toBe(409);
+  expect((await Promise.all([send(a), send(a), send(b)])).map((r) => r.status)).toEqual([
+    204, 204, 204,
+  ]);
+  expect((await send(a, 'other')).status).toBe(409);
+  const current = (await call(files)).body;
+  expect(current.attachmentRevision).toBe(2);
+  expect(current.attachments).toHaveLength(2);
+  expect((await call(a.url)).body.toString()).toBe('hello');
+  expect((await start()).status).toBe(200);
+  expect((await reserve([note])).status).toBe(409);
+  expect((await send(a)).status).toBe(409);
+  const { rows } = await pool.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'INTENT#%'",
+    [intentId],
+  );
+  expect(rows[0].data.plan.issueFiles).toHaveLength(2);
+  for (const pin of rows[0].data.plan.issueFiles)
+    expect((await blobs.get(request, pin.ref)).toString()).toBe('hello');
+});
+
+it('releases capacity on cancellation and retires interrupted uploads after expiry', async ({
+  onTestFinished,
+}) => {
+  const { host, blobs, put, advance } = await fileHost(onTestFinished);
+  const { request } = await prepared();
+  const { intentId, projectId, userId } = request;
+  const call = api(userId, true, host);
+  const files = '/projects/' + projectId + '/intents/' + intentId + '/attachments';
+  const reserve = (attachments) => call(files + '/upload', 'POST', { attachments });
+  const { uploads } = (await reserve([note])).body;
+  const [file] = uploads;
+  expect(
+    (await reserve(Array.from({ length: 5 }, () => ({ ...note, size: 5 * 1024 * 1024 })))).status,
+  ).toBe(409);
+  expect(
+    (await call(files + '/' + file.attachmentId + '?attachmentRevision=0', 'DELETE')).status,
+  ).toBe(200);
+  expect((await call(file.url, 'PUT', 'hello', file.contentType)).status).toBe(409);
+  const [second] = (await reserve([note])).body.uploads;
+  let stored;
+  put.mockImplementationOnce(async (...args) => {
+    stored = await blobs.put(...args);
+    advance(301000);
+    return stored;
+  });
+  expect((await call(second.url, 'PUT', 'hello', second.contentType)).status).toBe(409);
+  await host.controllerActivities.intentWorkflow.files.cleanup();
+  expect((await call(files)).body.attachments).toEqual([]);
+  await expect(blobs.get(request, stored.ref)).rejects.toMatchObject({
+    code: 'BLOB_REFERENCE_UNAVAILABLE',
+  });
+  expect(
+    (await reserve(Array.from({ length: 5 }, () => ({ ...note, size: 5 * 1024 * 1024 })))).status,
+  ).toBe(200);
 });

@@ -43,7 +43,7 @@ if (platform.files)
     handler: async () => {
       await Promise.all([
         platform.files.cleanup(),
-        platform.controllerActivities.intentWorkflow.issueFiles?.cleanup(),
+        platform.controllerActivities.intentWorkflow.files?.cleanup(),
       ]);
     },
   });
