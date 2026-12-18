@@ -35,7 +35,7 @@ export function deploymentSites(binding, targets = functionTargets) {
 
 // Discover SCM only from the authenticated resource. Never follow a custom
 // hostname, redirect or a status URL returned by the upload endpoint.
-function scmHost({ id, identity, target }, site) {
+export function scmHost({ id, identity, target }, site, state = 'Stopped') {
   const { properties: app } = site;
   const hostname = app.defaultHostName;
   const scm = hostname?.replace('.', '.scm.');
@@ -44,7 +44,7 @@ function scmHost({ id, identity, target }, site) {
   const identities = Object.keys(site.identity?.userAssignedIdentities ?? {});
   if (
     site.id?.toLowerCase() !== id.toLowerCase() ||
-    app.state !== 'Stopped' ||
+    app.state !== state ||
     app.publicNetworkAccess !== 'Disabled' ||
     !app.httpsOnly ||
     !/^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.azurewebsites\.net$/.test(hostname) ||
@@ -60,6 +60,12 @@ function scmHost({ id, identity, target }, site) {
   )
     throw new Error('Expected the stopped private Flex site and identity for ' + target);
   return scm;
+}
+
+export function deploymentOutcome(properties, operation) {
+  if (properties?.deploymentId !== operation) throw new Error('Mismatched deployment ID');
+  if (properties.status === 'RuntimeSuccessful') return true;
+  if (['BuildFailed', 'BuildAborted', 'RuntimeFailed'].includes(properties.status)) return false;
 }
 
 // A null ID records the interval between authorizing the POST and durably
@@ -125,7 +131,7 @@ export async function deployAzureFunctions({
   const targets = verifyIntentSite ? intentFunctionTargets : functionTargets;
   const sites = deploymentSites(binding, targets);
   validateOperations(resume, completed, targets);
-  validateOperations(supersede);
+  validateOperations(supersede, false, targets);
   if (
     (restorePool || verifyDrain || verifier || preview || reconcile) &&
     (!verifier || typeof verifyDrain !== 'function')
@@ -185,10 +191,8 @@ export async function deployAzureFunctions({
       const response = await arm(site, '/deploymentStatus/' + operation);
       if (!response.ok) throw new Error('Unable to verify ' + site.target);
       const { properties } = await response.json();
-      if (properties.deploymentId !== operation) throw new Error('Mismatched deployment ID');
-      if (properties.status === 'RuntimeSuccessful') return true;
-      if (['BuildFailed', 'BuildAborted', 'RuntimeFailed'].includes(properties.status))
-        return false;
+      const outcome = deploymentOutcome(properties, operation);
+      if (outcome !== undefined) return outcome;
       if (preview || reconcile)
         throw new Error('Outstanding OneDeploy operation for ' + site.target);
       if (

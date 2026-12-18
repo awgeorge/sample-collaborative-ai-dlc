@@ -1,6 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
+import { intentSiteControls, manageIntentSites } from './intent-lifecycle.mjs';
+import { verifyIntentDrainTarget, withVerifiedIntentDrain } from './quorum-drain.mjs';
 import { createHash } from 'node:crypto';
 import { intentTaskHub } from '../lambda/azure-api/config.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
+import { intentRuntimeVersion } from '../lambda/shared/platform/azure/intent-routes.js';
 import { canonicalJson } from '../lambda/shared/workflow-checkpoint.js';
 import { federatedCredential, releaseGroup, uuid } from './azure-release-identity.mjs';
 import {
@@ -196,6 +200,47 @@ export function verifyIntentBinding(binding, release) {
   return poolTarget(binding, release.worker_digest, 'intent');
 }
 
+export const intentStages = [
+  'worker',
+  'applications',
+  'readiness',
+  'drain',
+  'activate',
+  'rollback',
+];
+export const intentMaintenance = (stage) =>
+  ['readiness', 'drain', 'activate', 'rollback'].includes(stage);
+
+// Only the worker image, capacity, pool and matching runtime may change.
+// Rebuild the permitted source binding and compare it with the protected
+// output as well as the release journal before using either pool.
+function rollbackSource(binding, source, record) {
+  const settings = structuredClone(binding.settings);
+  const controller = settings['azure-intent-controller'];
+  controller.INTENT_SESSION_POOL_ORIGIN = record.pool_origin;
+  controller.INTENT_RUNTIME_VERSION = intentRuntimeVersion(
+    source.settings['azure-intent-controller'].INTENT_RUNTIME_VERSION,
+  );
+  const expected = {
+    ...binding,
+    settings,
+    worker_digest: record.worker_digest,
+    pool_origin: record.pool_origin,
+    pool_settings: record.pool_settings,
+  };
+  if (
+    !isDeepStrictEqual(source, expected) ||
+    source.pool_settings.public_key_sha256 !== binding.pool_settings.public_key_sha256 ||
+    source.pool_settings.copilot_egress !== binding.pool_settings.copilot_egress
+  )
+    throw new Error('Unverified intent rollback source');
+  verifyIntentBinding(source, {
+    worker_digest: record.worker_digest,
+    runtime_version: controller.INTENT_RUNTIME_VERSION,
+  });
+  return source;
+}
+
 export async function publishIntentRelease({
   stage,
   directory,
@@ -208,11 +253,15 @@ export async function publishIntentRelease({
   fetcher = fetch,
   registryTransport,
   journalTransport,
+  drainCredential,
+  drainDatabase,
   wait,
   log,
 }) {
   const publish = stage === 'worker';
-  if (!publish && stage !== 'applications') throw new Error('Unknown intent release stage');
+  if (!intentStages.includes(stage)) throw new Error('Unknown intent release stage');
+  const lifecycle = intentMaintenance(stage);
+  const rollback = stage === 'rollback';
   const registry = registryTarget(binding);
   const { release, image } = await verifyIntentRelease(directory, revision, approvedHash);
   const { worker_digest, runtime_version } = release;
@@ -228,6 +277,18 @@ export async function publishIntentRelease({
       throw new Error('Expected a dedicated intent worker publisher');
   } else {
     pool = verifyIntentBinding(binding, release);
+    if (lifecycle || binding.drain_client_id) {
+      verifyIntentDrainTarget(binding, JSON.parse(env.INTENT_DRAIN_BINDING || 'null'));
+      if (
+        !binding.settings['azure-intent-controller'].AzureWebJobsStorage__accountName ||
+        (lifecycle && !env.INTENT_JOURNAL_ANCHOR) ||
+        (stage === 'activate' &&
+          (env.INTENT_ACTIVATION_ENABLED !== 'true' ||
+            binding.pool_settings.copilot_egress === 'disabled')) ||
+        (rollback && (env.INTENT_ROLLBACK_ENABLED !== 'true' || !env.INTENT_SOURCE_BINDING))
+      )
+        throw new Error('Missing protected intent lifecycle settings');
+    }
     if (!/^(initial|[a-f0-9]{64})$/.test(from))
       throw new Error('Expected the approved intent source');
   }
@@ -247,6 +308,7 @@ export async function publishIntentRelease({
   };
   if (publish) return receipt;
   const plan = await planIntentRelease({
+    stage: rollback ? 'rollback' : lifecycle ? 'lifecycle' : 'applications',
     binding,
     credential: request.credential,
     journalTransport,
@@ -260,34 +322,81 @@ export async function publishIntentRelease({
       pool_settings: binding.pool_settings,
     },
   });
-  const verifyPool = () =>
-    checkPool(
-      binding,
-      pool,
-      reference,
-      { ...request, signal: AbortSignal.timeout(30000) },
-      'intent',
-    );
-  await verifyPool();
-  const operations = await deployAzureFunctions({
-    binding,
-    directory,
-    digests: release.functions,
-    credential: request.credential,
-    fetcher,
-    wait,
-    log,
-    completed: plan.completed,
-    resume: plan.resume,
-    checkpoint: plan.checkpoint,
-    async verifyInventory() {
+  const source = rollback
+    ? rollbackSource(binding, JSON.parse(env.INTENT_SOURCE_BINDING), plan.drainSource)
+    : plan.drainSource && binding.drain_client_id
+      ? { ...binding, ...plan.drainSource }
+      : binding;
+  async function verifyPools() {
+    const probe = { ...request, signal: AbortSignal.timeout(30000) };
+    await checkPool(binding, pool, reference, probe, 'intent');
+    if (source.pool_origin !== binding.pool_origin) {
+      await checkPool(
+        source,
+        poolTarget(source, source.worker_digest, 'intent'),
+        registry.hostname + '/intent-worker@' + source.worker_digest,
+        probe,
+        'intent',
+      );
+    }
+  }
+  await verifyPools();
+  async function deploy(drain) {
+    const controls = lifecycle
+      ? intentSiteControls({ binding, source, request, verifyHost: verifyLiveHost, wait })
+      : undefined;
+    let result;
+    if (lifecycle && !plan.completed) {
+      if (plan.supersede?.at(-1)?.operation === null || plan.resume?.at(-1)?.operation === null)
+        throw new Error('Unresolved OneDeploy submission');
+      result = await manageIntentSites({ stage, from, controls, plan, drain, verifyPools });
+      if (!rollback) {
+        const { journal_anchor } = await plan.complete();
+        return { ...receipt, ...result, journal_anchor };
+      }
+    }
+    async function verifyStopped() {
       await plan.verifyInventory?.();
-      await verifyPool();
+      await verifyPools();
+      if (drain) await drain.check(null);
+    }
+    await verifyStopped();
+    const operations = await deployAzureFunctions({
+      binding,
+      directory,
+      digests: release.functions,
+      credential: request.credential,
+      fetcher,
+      wait,
+      log,
+      completed: plan.completed,
+      resume: plan.resume,
+      supersede: plan.supersede,
+      async checkpoint(entries) {
+        // Do not delay recording an accepted operation ID.
+        if (entries.at(-1)?.operation === null && drain) await verifyStopped();
+        await plan.checkpoint(entries);
+      },
+      verifyInventory: verifyStopped,
+      verifyIntentSite(target, site, settings) {
+        verifyLiveHost(binding, target, site, settings);
+      },
+    });
+    await verifyStopped();
+    const { journal_anchor } = await plan.complete(operations);
+    return { ...receipt, ...result, operations, journal_anchor };
+  }
+  if (!binding.drain_client_id) return deploy();
+  return withVerifiedIntentDrain(
+    {
+      source,
+      target: binding,
+      env,
+      getAssertion,
+      fetcher,
+      credential: drainCredential,
+      database: drainDatabase,
     },
-    verifyIntentSite(target, site, settings) {
-      verifyLiveHost(binding, target, site, settings);
-    },
-  });
-  const { journal_anchor } = await plan.complete(operations);
-  return { ...receipt, operations, journal_anchor };
+    deploy,
+  );
 }

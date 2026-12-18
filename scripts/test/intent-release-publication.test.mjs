@@ -5,6 +5,7 @@ import test from 'node:test';
 import { intentRouteHash, publishIntentRelease } from '../publish-intent-release.mjs';
 import { intentFunctionTargets as targets } from '../package-azure-functions.mjs';
 import { fixture, group, operation } from './helpers/azure-functions-deployment.mjs';
+import { maintenance } from './helpers/intent-drain.mjs';
 import { mockRegistry, mockJournal } from './helpers/azure-release.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
 
@@ -68,7 +69,10 @@ function siteSettings(role, pool) {
   };
 }
 
-async function setup(t, { managed, changeSettings, changeSite, ...behavior } = {}) {
+async function setup(
+  t,
+  { managed, version = runtime, changeSettings, changeSite, ...behavior } = {},
+) {
   const accounts = {
     controller: 'aidlctestictrl',
     broker: 'aidlctestibroker',
@@ -95,14 +99,14 @@ async function setup(t, { managed, changeSettings, changeSite, ...behavior } = {
     },
   });
   const { directory, digests, binding } = options;
-  const { manifest } = fixtureImage(directory, { runtimeVersion: runtime });
+  const { manifest } = fixtureImage(directory, { runtimeVersion: version });
   const bytes = readFileSync(path.join(directory, 'worker/blobs/sha256', manifest.digest.slice(7)));
   const content = JSON.stringify({
     kind: 'intent',
     version: 1,
     revision,
     worker_digest: manifest.digest,
-    runtime_version: runtime,
+    runtime_version: version,
     functions: digests,
   });
   writeFileSync(path.join(directory, 'release.json'), content);
@@ -111,6 +115,7 @@ async function setup(t, { managed, changeSettings, changeSite, ...behavior } = {
   const settings = Object.fromEntries(
     roles.map((role) => ['azure-intent-' + role, siteSettings(role, poolOrigin)]),
   );
+  settings['azure-intent-controller'].INTENT_RUNTIME_VERSION = version;
   if (managed) {
     for (const role of roles)
       settings['azure-intent-' + role].AzureWebJobsStorage__accountName = accounts[role];
@@ -432,4 +437,292 @@ test('managed host aliases, hub swaps and partition drift cannot replace pinned 
   apps.binding.pool_settings.route_sha256 = intentRouteHash(apps.binding.settings);
   await assert.rejects(publishIntentRelease(apps), /dispatch route/);
   assert.deepEqual(calls, []);
+});
+
+async function hosted(t) {
+  const running = new Set(),
+    writes = [],
+    pools = new Map();
+  let settings, journal, guard;
+  const faults = {};
+  const functions = {
+    broker: ['intent-copilot-redemption'],
+    gateway: ['intent-engine', 'intent-mcp'],
+    controller: ['intent-run-v1', 'intent-step-v1', 'intent-signals', 'intent-workers'],
+  };
+  async function candidate(version, packageSuffix = version) {
+    const f = await setup(t, {
+      managed: true,
+      version,
+      packageSuffix,
+      changeSite(site) {
+        if (running.has(site.id.split('-').at(-1))) site.properties.state = 'Running';
+      },
+      changeSettings(target, live) {
+        Object.assign(live, settings[target]);
+      },
+      upload(target) {
+        if (faults.busyAfter === target) guard.state.depth = 1;
+        if (faults.upload === target) throw new Error('lost upload');
+      },
+    });
+    const { apps } = f;
+    const { binding, fetcher } = apps;
+    const own = maintenance(binding);
+    guard ??= own;
+    journal ??= f.journal;
+    pools.set(new URL(binding.pool_origin).hostname.split('.')[0], fetcher);
+    settings = structuredClone(binding.settings);
+    Object.assign(apps, guard.options, { journalTransport: journal });
+    Object.assign(apps.env, guard.env);
+    apps.fetcher = async (url, request) => {
+      const { pathname } = new URL(url);
+      if (pathname.includes('/sessionPools/'))
+        return pools.get(pathname.split('/').at(-1))(url, request);
+      const target = targets.find((name) => pathname.startsWith(binding.sites[name]));
+      if (!target && request.cache === 'no-store') return guard.scan(url, request);
+      if (!target) return fetcher(url, request);
+      const role = target.split('-').at(-1);
+      const suffix = pathname.slice(binding.sites[target].length);
+      if (suffix === '/functions')
+        return Response.json({
+          value:
+            faults.missing === role
+              ? []
+              : functions[role].map((name) => ({
+                  id: binding.sites[target] + '/functions/' + name,
+                  properties: { isDisabled: false },
+                })),
+        });
+      if (suffix === '/config/appsettings') {
+        assert.equal(request.method, 'PUT');
+        assert.ok(!running.has(role));
+        writes.push('settings ' + role);
+        settings[target] = JSON.parse(request.body).properties;
+        return Response.json({});
+      }
+      if (suffix === '/start' || suffix === '/stop') {
+        assert.equal(request.method, 'POST');
+        writes.push(suffix + ' ' + role);
+        if (suffix === '/start') running.add(role);
+        else running.delete(role);
+        if (faults.lost === role && suffix === '/start') throw new Error('lost start');
+        return Response.json({});
+      }
+      if (faults.status && suffix.startsWith('/deploymentStatus/'))
+        return Response.json({ properties: { deploymentId: operation, status: faults.status } });
+      return fetcher(url, request);
+    };
+    return f;
+  }
+  const first = await candidate(runtime);
+  const initial = await publishIntentRelease(first.apps);
+  const stage = (f, action, receipt = initial, env = {}) =>
+    publishIntentRelease({
+      ...f.apps,
+      stage: action,
+      env: {
+        ...f.apps.env,
+        INTENT_ACTIVATION_ENABLED: 'true',
+        INTENT_RELEASE_FROM: receipt.sha256,
+        INTENT_JOURNAL_ANCHOR: JSON.stringify(receipt.journal_anchor),
+        ...env,
+      },
+    });
+  return {
+    first,
+    initial,
+    candidate,
+    stage,
+    state: guard.state,
+    running,
+    writes,
+    faults,
+    journal,
+    settings: () => settings,
+  };
+}
+
+test('activates verified peers first, admits last, and closes admission without stopping busy work', async (t) => {
+  const { stage, first, initial, running, writes, state } = await hosted(t);
+  assert.ok((await stage(first, 'readiness')).ready);
+  assert.deepEqual(writes, []);
+  await stage(first, 'activate');
+  assert.deepEqual([...running], roles);
+  assert.equal(state.row.active, initial.sha256);
+  const length = writes.length;
+  await stage(first, 'activate');
+  assert.equal(writes.length, length);
+  state.row.jobs = 1;
+  await assert.rejects(stage(first, 'drain'), /remains/);
+  assert.equal(state.row.active, null);
+  assert.deepEqual([...running], roles);
+  state.row.jobs = 0;
+  await stage(first, 'drain');
+  assert.equal(running.size, 0);
+  assert.deepEqual(
+    writes.filter((value) => value.startsWith('/stop')),
+    ['/stop controller', '/stop gateway', '/stop broker'],
+  );
+});
+
+test('activation requires a current receipt, explicit enablement, successful registrations and empty queues', async (t) => {
+  const { first, stage, writes, faults, state, running } = await hosted(t);
+  await assert.rejects(
+    stage(first, 'activate', undefined, { INTENT_ACTIVATION_ENABLED: 'false' }),
+    /protected/,
+  );
+  await assert.rejects(
+    stage(first, 'activate', undefined, { INTENT_RELEASE_FROM: hash('stale') }),
+    /current verified/,
+  );
+  faults.status = true;
+  await assert.rejects(stage(first, 'activate'), /deployment operation/);
+  faults.status = false;
+  state.depth = 1;
+  await assert.rejects(stage(first, 'activate'), /remains/);
+  state.depth = 0;
+  assert.deepEqual(writes, []);
+  for (const fault of ['missing', 'lost']) {
+    faults[fault] = 'gateway';
+    await assert.rejects(stage(first, 'activate'), /requested state|lost start/);
+    assert.equal(state.row.active, null);
+    assert.equal(running.size, 0);
+    delete faults[fault];
+  }
+  await stage(first, 'activate');
+  assert.equal(running.size, 3);
+});
+
+const rollbackEnv = ({ apps }) => ({
+  INTENT_ROLLBACK_ENABLED: 'true',
+  INTENT_SOURCE_BINDING: JSON.stringify(apps.binding),
+});
+
+test('rollback drains both pools, resumes verified uploads and leaves the predecessor stopped', async (t) => {
+  const { first, initial, stage, candidate, settings, state, running, writes, faults } =
+    await hosted(t);
+  const second = await candidate(hash('second'));
+  const next = await stage(second, 'applications');
+  await stage(second, 'activate', next);
+  const restore = (changes) =>
+    stage(first, 'rollback', next, { ...rollbackEnv(second), ...changes });
+  const before = writes.length;
+  await assert.rejects(restore({ INTENT_ROLLBACK_ENABLED: 'false' }), /protected/);
+  await assert.rejects(restore(rollbackEnv(first)), /rollback source/);
+  assert.equal(writes.length, before);
+  assert.equal(state.row.active, next.sha256);
+  for (const f of [second, first]) {
+    state.occupied.add(f.apps.binding.pool_origin);
+    await assert.rejects(restore(), /remains/);
+    assert.equal(state.row.active, null);
+    assert.equal(running.size, 3);
+    assert.equal(writes.length, before);
+    state.occupied.clear();
+  }
+  faults.busyAfter = targets[0];
+  await assert.rejects(restore(), /remains/);
+  assert.equal(running.size, 0);
+  assert.equal(state.row.active, null);
+  assert.deepEqual(first.sent, [...targets, targets[0]]);
+  assert.deepEqual(settings(), first.apps.binding.settings);
+  await assert.rejects(stage(second, 'activate', next), /current verified/);
+  state.depth = 0;
+  delete faults.busyAfter;
+  const recovered = await restore();
+  assert.equal(recovered.sha256, initial.sha256);
+  assert.equal(recovered.active, false);
+  assert.equal(running.size, 0);
+  await restore();
+  assert.deepEqual(first.sent, [...targets, ...targets]);
+  await stage(first, 'activate', recovered);
+  assert.equal(state.row.active, initial.sha256);
+});
+
+test('rollback verifies a partial forward operation before switching routes and preserves the source on retry', async (t) => {
+  const { first, initial, stage, candidate, settings, state, faults, writes } = await hosted(t);
+  const second = await candidate(hash('second'));
+  faults.busyAfter = targets[0];
+  await assert.rejects(stage(second, 'applications'), /remains/);
+  state.depth = 0;
+  const restore = () =>
+    stage(first, 'rollback', initial, {
+      ...rollbackEnv(second),
+      INTENT_RELEASE_FROM: second.apps.approvedHash,
+    });
+  faults.status = 'BuildInProgress';
+  await assert.rejects(restore(), /deployment operation/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(settings(), second.apps.binding.settings);
+  delete faults.status;
+  await assert.rejects(restore(), /remains/);
+  state.depth = 0;
+  delete faults.busyAfter;
+  await restore();
+  await restore();
+  assert.deepEqual(first.sent, [...targets, ...targets]);
+  assert.deepEqual(settings(), first.apps.binding.settings);
+});
+
+test('an unrecorded OneDeploy response blocks activation, recovery and rollback', async (t) => {
+  const { first, stage, candidate, faults, writes } = await hosted(t);
+  const second = await candidate(hash('second'));
+  faults.upload = targets[0];
+  await assert.rejects(stage(second, 'applications'), /lost upload/);
+  await assert.rejects(stage(first, 'activate'), /current verified/);
+  await assert.rejects(stage(second, 'applications'), /OneDeploy/);
+  await assert.rejects(
+    stage(first, 'rollback', undefined, {
+      ...rollbackEnv(second),
+      INTENT_RELEASE_FROM: second.apps.approvedHash,
+    }),
+    /OneDeploy/,
+  );
+  assert.deepEqual(writes, []);
+  assert.deepEqual(second.sent, [targets[0]]);
+});
+
+test('ZIP-only rollback on the same pool keeps the controller on the verified route', async (t) => {
+  const { first, stage, candidate, writes, settings, running } = await hosted(t);
+  const second = await candidate(runtime, 'zip-only');
+  const next = await stage(second, 'applications');
+  await stage(second, 'activate', next);
+  writes.length = 0;
+  await stage(first, 'rollback', next, rollbackEnv(second));
+  assert.equal(running.size, 0);
+  assert.deepEqual(settings(), first.apps.binding.settings);
+  assert.equal(writes.filter((write) => write === 'settings controller').length, 1);
+  assert.deepEqual(first.sent, [...targets, ...targets]);
+});
+
+test('a lost admission response does not shut down potentially active work', async (t) => {
+  const { first, stage, state, running, writes, initial } = await hosted(t);
+  const db = first.apps.drainDatabase;
+  first.apps.drainDatabase = (target, credential, work) =>
+    db(target, credential, (inspect, setActive) =>
+      work(inspect, async (...args) => {
+        await setActive(...args);
+        throw new Error('lost admission response');
+      }),
+    );
+  await assert.rejects(stage(first, 'activate'), /lost admission/);
+  assert.equal(state.row.active, initial.sha256);
+  assert.equal(running.size, 3);
+  const before = writes.length;
+  state.row.jobs = 1;
+  assert.equal((await stage(first, 'activate')).active, true);
+  assert.equal(writes.length, before);
+});
+
+test('refuses to replace unmanaged settings and to publish against an active release', async (t) => {
+  const { first, stage, settings, writes, state } = await hosted(t);
+  const controller = settings()[targets.at(-1)];
+  controller.EXTRA = 'unexpected';
+  await assert.rejects(stage(first, 'activate'), /Unmanaged/);
+  assert.equal(state.row.active, null);
+  assert.deepEqual(writes, []);
+  delete controller.EXTRA;
+  await stage(first, 'activate');
+  await assert.rejects(publishIntentRelease(first.apps), /active intent release/);
+  assert.deepEqual(first.sent, targets);
 });

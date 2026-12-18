@@ -99,7 +99,7 @@ function validateRecord(record, complete, intent) {
   validateWorker(record);
   const restore = record.restore_source !== undefined;
   const zip = record.zip_source !== undefined;
-  if (intent && (zip || restore || record.rollback || !record.pool_settings))
+  if (intent && (restore || !record.pool_settings || (zip && !record.zip_source?.pool_settings)))
     throw new Error('Invalid intent release record');
   if (zip) {
     validateWorker(record.zip_source);
@@ -411,7 +411,7 @@ function restorationTarget({ current, previous, pending }, binding, candidate, f
 // A ZIP-only deployment already points at the destination. Resolve the
 // outgoing worker from verified history, never from a caller-supplied URL.
 // The initial deployment has only one pool.
-function zipDrainSource({ current, previous }, record, target) {
+function zipDrainSource({ current, previous }, record, target, intent = false) {
   if (record.restore_source) throw new Error('Verify a pool restoration with the restore stage');
   if (record.from === 'initial') return workerSnapshot(record);
   const retained = [current, previous].find((entry) => entry?.sha256 === record.from);
@@ -422,7 +422,8 @@ function zipDrainSource({ current, previous }, record, target) {
       record.zip_source &&
       !isDeepStrictEqual(workerSnapshot(retained), record.zip_source)) ||
     (source.pool_origin === record.pool_origin && source.worker_digest !== record.worker_digest) ||
-    (source.pool_settings &&
+    (!intent &&
+      source.pool_settings &&
       target.pool_settings &&
       source.pool_settings.route_sha256 !== target.pool_settings.route_sha256)
   )
@@ -524,10 +525,13 @@ async function reconcileRollback(journal, target, from, pins) {
 }
 
 export const planApplicationRelease = (options) => planRelease(options, false);
-// A forward-only intent release can resume its exact checkpoint. Quorum
-// rollback, restoration and legacy reconciliation are never selected here.
-export const planIntentRelease = (options) =>
-  planRelease({ ...options, stage: 'applications' }, true);
+// Intent rollback uses only the verified predecessor. The lifecycle stage
+// is read-only and can only address a fully committed current candidate.
+export function planIntentRelease({ stage = 'applications', ...options }) {
+  if (!['applications', 'lifecycle', 'rollback'].includes(stage))
+    throw new Error('Invalid intent operation');
+  return planRelease({ ...options, stage }, true);
+}
 async function planRelease(
   { binding, credential, journalTransport, stage, target, from, reconciliation, anchor },
   intent,
@@ -543,6 +547,11 @@ async function planRelease(
   if (stage === 'history' || pins) return reconcileRollback(journal, target, from, pins);
   const { state, save, verifyVersion } = journal;
   const { current, previous, pending } = state;
+  if (intent && stage === 'lifecycle') {
+    if (pending || !matches(current, target) || current.sha256 !== from)
+      throw new Error('Expected the current verified intent release');
+    return { verifyVersion, resume: current.operations, complete: () => journal.receipt(current) };
+  }
   const restoration =
     stage === 'restore' ? restorationTarget(state, binding, target, from) : undefined;
   if (restoration) {
@@ -568,7 +577,7 @@ async function planRelease(
       restoration,
       verifyVersion,
       completed: true,
-      drainSource: zip ? zipDrainSource(state, current, target) : undefined,
+      drainSource: zip ? zipDrainSource(state, current, target, intent) : undefined,
       resume: current.operations,
       checkpoint: async () => {
         throw new Error('Completed release no longer verifies');
@@ -579,7 +588,9 @@ async function planRelease(
 
   let resume, supersede;
   let rollback = stage === 'rollback';
-  if (stage === 'recover' || (intent && pending)) {
+  if (stage === 'recover' || (intent && pending && (!rollback || pending.rollback))) {
+    if (intent && pending.rollback !== rollback)
+      throw new Error('Resume the exact intent release operation');
     if (!matches(pending, target) || pending.from !== from)
       throw new Error('Recovery requires the exact pending release and source');
     resume = pending.operations;
@@ -604,11 +615,15 @@ async function planRelease(
   // Replacing a partially deployed release removes its only journal entry.
   // Preserve the worker, without copying operations or nesting history.
   if (zip && rollback && pending) {
-    if (stage === 'rollback') attempt.zip_source = workerSnapshot(pending);
+    if (stage === 'rollback' && !pending.rollback) attempt.zip_source = workerSnapshot(pending);
     else if (pending.zip_source) attempt.zip_source = pending.zip_source;
   }
   return {
-    drainSource: zip ? zipDrainSource(state, attempt, target) : undefined,
+    drainSource: zip
+      ? zipDrainSource(state, attempt, target, intent)
+      : intent && current
+        ? workerSnapshot(current)
+        : undefined,
     restoration,
     verifyVersion,
     verifyInventory: journal.verifyInventory,
