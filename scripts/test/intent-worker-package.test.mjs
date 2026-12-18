@@ -13,7 +13,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { packageIntentWorker } from '../package-intent-worker.mjs';
 
-test('the isolated worker starts from a reproducible standalone context with only the pinned CLI', async (t) => {
+test('the isolated worker starts from a reproducible standalone context with pinned CLI and document converter', async (t) => {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'intent build '));
   t.after(() => rm(root, { force: true, recursive: true }));
   const dir = path.join(root, 'worker');
@@ -36,6 +36,16 @@ test('the isolated worker starts from a reproducible standalone context with onl
   assert.match(docker, /USER node\nEXPOSE 8080/);
   assert.doesNotMatch(docker, /COPY \. |ADD |--mount=type=secret/);
   assert.match(await read('.dockerignore'), /^\*\n/);
+  assert.match(docker, /--only-binary=:all: --require-hashes -r intent-documents.txt/);
+  assert.match(await read('intent-documents.txt'), /^markitdown==0\.1\.8 /m);
+  for (const file of ['intent-documents.txt', 'mcp/intent-document.py']) {
+    assert.ok((await read('.dockerignore')).split('\n').includes('!' + file));
+    assert.ok(docker.includes(file));
+    assert.equal(
+      await read(file),
+      await readFile(new URL('../../lambda/agentcore/' + file, import.meta.url), 'utf8'),
+    );
+  }
   const { loadIntentWorker } = await import(pathToFileURL(path.join(dir, 'index.js')));
   const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const env = {
@@ -48,6 +58,10 @@ test('the isolated worker starts from a reproducible standalone context with onl
   const folder = path.join(dir, 'node_modules', cli);
   await mkdir(folder, { recursive: true });
   await writeFile(path.join(folder, 'copilot'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+  const bin = path.join(dir, '.markitdown', 'bin');
+  await mkdir(bin, { recursive: true });
+  await writeFile(path.join(bin, 'python'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   for (const change of [
     { INTENT_SESSION_PUBLIC_KEY: env.INTENT_SESSION_PUBLIC_KEY + '!' },
     { INTENT_GATEWAY_ORIGIN: 'http://gateway.azurewebsites.net' },

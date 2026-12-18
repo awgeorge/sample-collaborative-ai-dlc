@@ -1,0 +1,5 @@
+# Refresh the Linux worker lock from lambda/agentcore with
+# uv pip compile --python-version 3.13 --python-platform x86_64-unknown-linux-gnu --only-binary :all: --generate-hashes --no-header --no-annotate intent-documents.in -o intent-documents.txt
+markitdown[pdf,docx,xlsx]==0.1.8
+soupsieve>=4.0
+defusedxml==0.7.1

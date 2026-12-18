@@ -753,6 +753,9 @@ it('executes a signed stage from the standalone image context with the packaged 
     const version = await packageIntentWorker(root);
     const folder = join(root, 'node_modules', '@github', 'copilot-linux-x64');
     await mkdir(folder, { recursive: true });
+    const bin = join(root, '.markitdown', 'bin');
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, 'python'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
     const command = join(folder, 'copilot');
     const cli = new URL(
       '../../../agentcore/test/intent-copilot-cli.mjs?discovery',

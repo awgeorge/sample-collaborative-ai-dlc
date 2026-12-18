@@ -37,9 +37,11 @@ export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}
   );
   const copilotCommand = asset('node_modules/@github/copilot-linux-x64/copilot');
   await access(copilotCommand, constants.X_OK);
+  await access(asset('.markitdown/bin/python'), constants.X_OK);
   for (const name of [
     'mcp/gateway-proxy.js',
     'mcp/stdio-relay.js',
+    'mcp/intent-document.py',
     'prompts/mcp-execution-annex.md',
     'prompts/invoke-dialect-annex.md',
   ])

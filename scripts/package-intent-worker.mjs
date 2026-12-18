@@ -46,7 +46,12 @@ export async function packageIntentWorker(directory) {
   )
     throw new Error('Unexpected intent worker dependency');
   await writeCopilotRuntime(directory, 'aidlc-intent-worker');
-  const assets = ['prompts/mcp-execution-annex.md', 'prompts/invoke-dialect-annex.md'];
+  const assets = [
+    'intent-documents.txt',
+    'mcp/intent-document.py',
+    'prompts/mcp-execution-annex.md',
+    'prompts/invoke-dialect-annex.md',
+  ];
   for (const file of assets) await copyFile(path.join(source, file), path.join(directory, file));
   await copyFile(path.join(source, 'Dockerfile.intent'), path.join(directory, 'Dockerfile'));
   const files = [
@@ -56,7 +61,7 @@ export async function packageIntentWorker(directory) {
     ...Object.keys(entries).map((s) => s + '.js'),
     ...assets,
   ];
-  // Bind the challenge to the generated code, launcher, prompts and CLI lock.
+  // Bind the challenge to the generated code, launcher, prompts and dependency locks.
   // This identifies the runtime inputs, independently of the OCI image digest.
   const digest = createHash('sha256');
   for (const file of files) {
