@@ -101,15 +101,19 @@ export function createPostgresLibraryRepository(
       throw new PlatformError('CATALOG_SIZE_LIMIT', 'Catalog object exceeds its size limit', 413);
     const bytes = Buffer.from(text);
     const digest = sha256(bytes);
-    const existing = (
-      await pool.query('SELECT digest,bytes FROM catalog_objects WHERE object_key=$1', [key])
-    ).rows[0];
-    if (existing) {
-      if (existing.digest !== digest || Number(existing.bytes) !== bytes.length)
+    const lookup = async () =>
+      (
+        await pool.query('SELECT digest,bytes,blob_ref FROM catalog_objects WHERE object_key=$1', [
+          key,
+        ])
+      ).rows[0];
+    const verify = async (row) => {
+      if (row?.digest !== digest || Number(row.bytes) !== bytes.length)
         throw conditionalFailure('Published catalog objects are immutable');
       await readText(key, { maxBytes });
-      return;
-    }
+    };
+    const existing = await lookup();
+    if (existing) return verify(existing);
     const stored = await blobs.put(blobScope, bytes, { contentType: 'text/plain; charset=utf-8' });
     // A lost database acknowledgment leaves an identifiable orphan, never a
     // deleted object that a successfully committed record could reference.
@@ -121,9 +125,9 @@ export function createPostgresLibraryRepository(
     if (!result.rowCount) {
       // A concurrent publisher won. Only our unreferenced upload can be
       // retired. A separate statement sees the winner's committed bytes.
-      await blobs.remove(blobScope, stored.ref);
-      if ((await readText(key, { maxBytes })) !== text)
-        throw conditionalFailure('Published catalog objects are immutable');
+      const winner = await lookup();
+      if (winner && winner.blob_ref !== stored.ref) await blobs.remove(blobScope, stored.ref);
+      await verify(winner);
     }
   };
 
