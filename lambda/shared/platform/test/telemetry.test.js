@@ -273,3 +273,31 @@ it('keeps only committed timings across serialization retries, rollback and conn
   expect(c.histogram('aidlc_gate_wait')).toEqual([]);
   expect(JSON.stringify(c.batches)).not.toContain('private');
 });
+
+it('isolates failed queue snapshots, measures empty queues and throttles polling', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const host = c.host('aidlc-intent-controller');
+  const workers = vi.fn(async () => ({ depth: 3, oldestSeconds: 75 }));
+  const readers = {
+    workers,
+    github: async () => {
+      throw new Error('private');
+    },
+    'intent-signals': async () => ({ depth: 0, oldestSeconds: 0 }),
+    private: workers,
+  };
+  await host.sampleQueues(readers);
+  await host.sampleQueues(readers);
+  expect(workers).toHaveBeenCalledOnce();
+  await c.shutdown();
+  expect(c.operations('queue.sample')).toEqual({ ok: 2, error: 1 });
+  for (const [name, value] of [
+    ['aidlc_queue_depth', 3],
+    ['aidlc_queue_oldest_age', 75],
+  ]) {
+    expect(c.gauges(name)).toEqual({ workers: value, 'intent-signals': 0 });
+  }
+  expect(JSON.stringify(c.batches)).not.toContain('private');
+});

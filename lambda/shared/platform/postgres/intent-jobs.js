@@ -96,14 +96,28 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     );
   }
 
+  const readyJobs = `FROM process_records
+    WHERE record_key LIKE 'INTENT_JOB#%' AND data->>'state'<>'done'
+    AND data->>'profile'=$1 AND data->>'availableAt'<=$2`;
+
+  // Exclude in-flight sessions awaiting the next result poll and jobs that
+  // only need cleanup. The age starts at admission, even across retries.
+  async function pending(profile) {
+    const { rows } = await pool.query(
+      `SELECT count(*)::float8 AS depth,
+        greatest(0, extract(epoch FROM $2::text::timestamptz - min(data->>'issuedAt')::timestamptz))::float8 AS "oldestSeconds"
+        ${readyJobs} AND data->>'state'='queued'`,
+      [profile, clock()],
+    );
+    return rows[0];
+  }
+
   function claim(profile) {
     return transaction(pool, async (db) => {
       const now = clock();
       const job = (
         await db.query(
-          `SELECT data FROM process_records
-        WHERE record_key LIKE 'INTENT_JOB#%' AND data->>'state'<>'done'
-        AND data->>'profile'=$1 AND data->>'availableAt'<=$2
+          `SELECT data ${readyJobs}
         ORDER BY data->>'availableAt',record_key LIMIT 1 FOR UPDATE SKIP LOCKED`,
           [profile, now],
         )
@@ -290,6 +304,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     seal,
     workers: Object.freeze({
       accept,
+      pending,
       claim,
       reserve: (ticket, reservation) => prepare(ticket, { reservation }),
       prepare,

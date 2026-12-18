@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -174,4 +175,25 @@ it('blocks host, identity, key, pool, hub and storage drift before activation', 
   ).toThrow();
   expect(terminate).not.toHaveBeenCalled();
   expect(triggers).toEqual({});
+});
+
+it('samples the bound signal and worker queues on the existing relay timer', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const { triggers, terminate } = registrations();
+  await startIntentController(
+    { ...environment('CONTROLLER'), ...c.env },
+    { pool, getClient: () => ({ taskHubName: 'IntentHub' }) },
+  );
+  expect(Object.keys(triggers).toSorted()).toEqual([
+    'intent-run-v1',
+    'intent-signals',
+    'intent-step-v1',
+    'intent-workers',
+  ]);
+  expect(await triggers['intent-signals'].handler({}, {})).toEqual({ delivered: 0 });
+  for (const [close] of terminate.mock.calls) await close();
+  expect(c.gauges('aidlc_queue_depth')).toEqual({ 'intent-signals': 0, workers: 0 });
+  expect(c.gauges('aidlc_queue_oldest_age')).toEqual({ 'intent-signals': 0, workers: 0 });
 });

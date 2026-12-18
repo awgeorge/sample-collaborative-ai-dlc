@@ -30,6 +30,7 @@ const operations = new Set([
   'intent.merge',
   'intent.repository',
   'github.delivery',
+  'queue.sample',
   'workflow.claim',
   'intent.claim',
   'github.claim',
@@ -182,7 +183,47 @@ export function createTelemetry(service, env = process.env) {
   const documents = meter.createGauge('aidlc_yjs_documents');
   const capacity = meter.createGauge('aidlc_yjs_capacity_percent');
   const events = meter.createCounter('aidlc_yjs_events');
+  // The existing singleton relay timer samples its own route. Avoid querying
+  // PostgreSQL from every Functions replica during metric export.
+  const queueDepth = meter.createObservableGauge('aidlc_queue_depth');
+  const queueAge = meter.createObservableGauge('aidlc_queue_oldest_age', { unit: 's' });
+  const snapshots = new Map();
+  let nextSample = 0;
+  meter.addBatchObservableCallback(
+    (observer) => {
+      for (const [queue, snapshot] of snapshots) {
+        if (performance.now() - snapshot.at > 90000) continue;
+        const attributes = { ...labels, queue };
+        observer.observe(queueDepth, snapshot.depth, attributes);
+        observer.observe(queueAge, snapshot.oldestSeconds, attributes);
+      }
+    },
+    [queueDepth, queueAge],
+  );
   const telemetry = {
+    async sampleQueues(readers) {
+      if (performance.now() < nextSample) return;
+      nextSample = performance.now() + 60000;
+      // A failed query must not block delivery or report an empty queue.
+      await Promise.allSettled(
+        ['intent-signals', 'quorum-signals', 'workers', 'github']
+          .filter((name) => readers[name])
+          .map((name) =>
+            telemetry.run('queue.sample', async () => {
+              snapshots.delete(name);
+              const { depth, oldestSeconds } = await readers[name]();
+              if (
+                !Number.isSafeInteger(depth) ||
+                depth < 0 ||
+                !Number.isFinite(oldestSeconds) ||
+                oldestSeconds < 0
+              )
+                throw new Error('Invalid queue sample');
+              snapshots.set(name, { depth, oldestSeconds, at: performance.now() });
+            }),
+          ),
+      );
+    },
     collaboration(values) {
       connections.record(values.Connections, labels);
       documents.record(values.Documents, labels);

@@ -113,6 +113,25 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
     );
   }
 
+  const readyDelivery = `FROM process_records p JOIN executions e USING (execution_id)
+         WHERE starts_with(p.record_key,'DELIVERY#') AND p.data->>'hostedGitHub'='true'
+         AND p.data#>>'{scope,route}'=$1 AND p.data->>'availableAt'<=$2
+         AND e.data->'platform'=$3::jsonb AND e.status='SUCCEEDED'
+         AND e.data#>>'{migration,historical}' IS DISTINCT FROM 'true'
+         AND p.data->>'executionId'=p.execution_id AND p.data->>'sk'=p.record_key
+         AND p.record_key='DELIVERY#'||(e.data->>'orchestratorRunId')`;
+
+  // A tracking pass is only overdue after its scheduled recheck time.
+  async function pending(route) {
+    const { rows } = await pool.query(
+      `SELECT count(*)::float8 AS depth,
+        greatest(0, extract(epoch FROM $2::text::timestamptz - min(p.data->>'availableAt')::timestamptz))::float8 AS "oldestSeconds"
+        ${readyDelivery}`,
+      [route, clock(), binding],
+    );
+    return rows[0];
+  }
+
   function claim(route) {
     return transaction(pool, async (db) => {
       const now = clock();
@@ -121,13 +140,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
       );
       if (!fence.rows[0].acquired) return;
       const { rows } = await db.query(
-        `SELECT p.data FROM process_records p JOIN executions e USING (execution_id)
-         WHERE starts_with(p.record_key,'DELIVERY#') AND p.data->>'hostedGitHub'='true'
-         AND p.data#>>'{scope,route}'=$1 AND p.data->>'availableAt'<=$2
-         AND e.data->'platform'=$3::jsonb AND e.status='SUCCEEDED'
-         AND e.data#>>'{migration,historical}' IS DISTINCT FROM 'true'
-         AND p.data->>'executionId'=p.execution_id AND p.data->>'sk'=p.record_key
-         AND p.record_key='DELIVERY#'||(e.data->>'orchestratorRunId')
+        `SELECT p.data ${readyDelivery}
          ORDER BY p.data->>'availableAt',p.execution_id LIMIT 1 FOR UPDATE OF e,p SKIP LOCKED`,
         [route, now, binding],
       );
@@ -230,5 +243,5 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
       return row.status === 'uncertain' || row.cleanup === 'retry' ? 'retry' : 'done';
     });
   }
-  return { begin, reconcile };
+  return { begin, pending, reconcile };
 }

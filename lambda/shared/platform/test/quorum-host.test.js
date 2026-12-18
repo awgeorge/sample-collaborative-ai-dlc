@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -22,7 +23,7 @@ afterEach(() => vi.restoreAllMocks());
 afterAll(async () => pool?.end());
 
 const hour = 3600_000;
-async function host(oneShot, taskHub) {
+async function host(oneShot, taskHub, telemetry) {
   let now = Date.parse('2026-01-01T00:00:00Z');
   const platform = await createPostgresPlatform({
     pool,
@@ -52,7 +53,14 @@ async function host(oneShot, taskHub) {
   };
   const getClient = vi.fn(() => client);
   const identity = { validateAccessToken: async () => f.actor };
-  registerPlatformApi({ platform: { ...platform, identity }, origin, oneShot, taskHub, getClient });
+  registerPlatformApi({
+    platform: { ...platform, identity },
+    origin,
+    oneShot,
+    taskHub,
+    getClient,
+    telemetry,
+  });
 
   const post = async (path, body) => {
     const request = new Request(
@@ -415,4 +423,22 @@ it('indexes only the private session route on an explicitly enabled Functions ho
   expect(http.mock.calls[0][1]).toMatchObject({ route: 'quorum/invoke', methods: ['POST'] });
   expect(hook).toHaveBeenCalledOnce();
   await hook.mock.calls[0][0]();
+});
+
+it('excludes leased Quorum starts and samples only this host’s pending work', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const f = await host(vi.fn(), undefined, c.host('aidlc-api'));
+  f.client.startNew.mockRejectedValueOnce(new Error('temporary'));
+  expect((await f.start()).status).toBe(202);
+  const pending = () => f.platform.outbox.pending({ quorumOnly: true });
+  expect((await pending()).depth).toBe(0);
+  await f.release();
+  expect((await pending()).depth).toBe(1);
+  expect(await f.relay()).toEqual({ delivered: 1 });
+  await c.shutdown();
+  expect(c.operations('queue.sample')).toEqual({ ok: 1 });
+  expect(Object.keys(c.gauges('aidlc_queue_depth'))).toEqual(['quorum-signals']);
+  expect((await pending()).depth).toBe(0);
 });

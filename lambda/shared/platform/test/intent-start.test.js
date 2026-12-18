@@ -727,6 +727,9 @@ it('joins API, outbox, activity and worker dispatch across cold hosts without ch
     orchestratorRunId: meta.orchestratorRunId,
     route: intentLaunch.route,
   };
+  const pending = (route) => platform.outbox.pending({ executionId: intentId, intentRoute: route });
+  expect(await pending('other')).toEqual({ depth: 0, oldestSeconds: 0 });
+  expect((await pending(scope.route)).depth).toBe(1);
   const signal = vi.fn(async () => ({ accepted: true }));
   await deliverWorkflowSignals({
     outbox: platform.outbox,
@@ -735,6 +738,7 @@ it('joins API, outbox, activity and worker dispatch across cold hosts without ch
     telemetry: c.host('relay'),
   });
   expect(signal).toHaveBeenCalledOnce();
+  expect(await pending(scope.route)).toEqual({ depth: 0, oldestSeconds: 0 });
   expect(JSON.stringify(signal.mock.calls)).not.toContain('traceparent');
   const profile = randomUUID();
   const dispatch = vi.fn((input) => controller.workers.accept(input, profile));
@@ -746,7 +750,16 @@ it('joins API, outbox, activity and worker dispatch across cold hosts without ch
       );
   expect(dispatch).toHaveBeenCalledOnce();
   expect(JSON.stringify(dispatch.mock.calls)).not.toContain('traceparent');
+  await pool.query(
+    "UPDATE process_records SET data=jsonb_set(data,'{issuedAt}',to_jsonb((now()-interval '3 minutes')::text)) WHERE execution_id=$1 AND starts_with(record_key,'INTENT_JOB#')",
+    [intentId],
+  );
+  const ready = await controller.workers.pending(profile);
+  expect(ready.depth).toBe(1);
+  expect(ready.oldestSeconds).toBeGreaterThanOrEqual(179);
+  expect(await controller.workers.pending(randomUUID())).toEqual({ depth: 0, oldestSeconds: 0 });
   const ticket = await controller.workers.claim(profile);
+  expect(await controller.workers.pending(profile)).toEqual({ depth: 0, oldestSeconds: 0 });
   expect(ticket.traceparent).toMatch(/^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/);
   const sample = {
     executionId: intentId,

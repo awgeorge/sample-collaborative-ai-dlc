@@ -822,6 +822,7 @@ export function createIntentWorkflowRepository({
         abort,
       }),
     workers,
+    pendingDelivery: delivery.pending,
     reconcileDelivery: delivery.reconcile,
     schedule,
     cancel,

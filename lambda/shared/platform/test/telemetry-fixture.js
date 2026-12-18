@@ -18,13 +18,14 @@ export async function localCollector(onTestFinished, sample = '1', status = 200)
     await shutdown();
     server.close();
   });
+  const env = {
+    AIDLC_OTEL_ENABLED: 'true',
+    OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:' + server.address().port,
+    AIDLC_OTEL_ENVIRONMENT: 'test',
+    OTEL_TRACES_SAMPLER_ARG: sample,
+  };
   const host = (service) => {
-    const telemetry = createTelemetry(service, {
-      AIDLC_OTEL_ENABLED: 'true',
-      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:' + server.address().port,
-      AIDLC_OTEL_ENVIRONMENT: 'test',
-      OTEL_TRACES_SAMPLER_ARG: sample,
-    });
+    const telemetry = createTelemetry(service, env);
     hosts.push(telemetry);
     return telemetry;
   };
@@ -36,7 +37,20 @@ export async function localCollector(onTestFinished, sample = '1', status = 200)
     );
   return {
     batches,
+    env,
     host,
+    gauges(name) {
+      return Object.fromEntries(
+        records('Metrics', 'metrics')
+          .filter((m) => m.name === name)
+          .flatMap((m) =>
+            m.gauge.dataPoints.map((point) => [
+              point.attributes.find((a) => a.key === 'queue').value.stringValue,
+              point.asDouble,
+            ]),
+          ),
+      );
+    },
     shutdown,
     spans: () => records('Spans', 'spans'),
     logs: () => records('Logs', 'logRecords'),

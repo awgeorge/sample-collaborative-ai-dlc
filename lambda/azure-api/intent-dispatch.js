@@ -489,6 +489,12 @@ export function createAzureIntentDispatcher({
   const reconcileDelivery = () =>
     platform.controllerActivities.intentWorkflow.reconcileDelivery(route, delivery, telemetry);
   return Object.assign(dispatch, {
+    queues: {
+      workers: () => workers.pending(profile),
+      ...(objects && {
+        github: () => platform.controllerActivities.intentWorkflow.pendingDelivery(route),
+      }),
+    },
     reconcile,
     route,
     integrate,

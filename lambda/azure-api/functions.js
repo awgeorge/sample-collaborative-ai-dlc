@@ -70,14 +70,28 @@ export function registerPlatformApi({
   });
 }
 
-function registerSignals(name, platform, workflow, telemetry) {
+function registerSignals(name, platform, workflow, telemetry, queues) {
   app.timer(name, {
     schedule: '*/15 * * * * *',
     runOnStartup: false,
     useMonitor: true,
     extraInputs: [durable.input.durableClient()],
-    handler: (_timer, context) =>
-      deliverWorkflowSignals({ outbox: platform.outbox, workflow: workflow(context), telemetry }),
+    handler: async (_timer, context) => {
+      const target = workflow(context);
+      const { outbox } = platform;
+      const sample =
+        target &&
+        telemetry.sampleQueues?.({
+          ...queues,
+          [name]: () =>
+            outbox.pending({ intentRoute: target.intentRoute, quorumOnly: target.quorumOnly }),
+        });
+      const [delivered] = await Promise.all([
+        deliverWorkflowSignals({ outbox, workflow: target, telemetry }),
+        sample,
+      ]);
+      return delivered;
+    },
   });
 }
 
@@ -122,6 +136,6 @@ export function registerIntentController({
   });
   const workflow = (context) =>
     createIntentClient({ client: getClient(context), taskHub, intent: activities.intentWorkflow });
-  registerSignals('intent-signals', platform, workflow, telemetry);
+  registerSignals('intent-signals', platform, workflow, telemetry, dispatchIntent?.queues);
   return workflow;
 }

@@ -700,8 +700,11 @@ it.for([false, true])(
           before: true,
         });
         const remote = deliveryFixture(github);
-        const tick = () => f.make({ githubAccess: remote.access }).reconcileDelivery();
+        const dispatcher = f.make({ githubAccess: remote.access });
+        const tick = () => dispatcher.reconcileDelivery();
+        expect((await dispatcher.queues.github()).depth).toBe(1);
         expect(await tick()).toBe('done');
+        expect(await dispatcher.queues.github()).toEqual({ depth: 0, oldestSeconds: 0 });
         expect(remote.pulls).toHaveLength(1);
         remote.merge(remote.pulls[0]);
         await deliveryDue(f);
