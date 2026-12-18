@@ -3,7 +3,7 @@ import { mapIntent, mapSteering } from '../intent-dto.js';
 import { artifactHistoryDto, artifactVersionDto } from '../artifact-dto.js';
 import { spacePermissions } from '../space-role-policy.js';
 import { projectInput, projectRepositories } from './project-input.js';
-import { isExecutionReadOnly, PlatformError } from './contracts.js';
+import { isExecutionReadOnly, PlatformError, requireFields } from './contracts.js';
 import { readHttpJson, readHttpBytes } from './http.js';
 import { createMembershipHttp } from './membership-http.js';
 import { createStageResponsibilityReader } from './stage-responsibility-http.js';
@@ -278,6 +278,40 @@ export function createApplicationHttp({
     if (!intentMatch) return null;
     const intentId = segment(intentMatch[1]);
     const part = intentMatch[2] ?? '';
+    if (launch?.issueFiles && part.startsWith('attachments') && !params.has('humanTaskId')) {
+      const files = launch.issueFiles;
+      const scope = { projectId, intentId, userId: user.userId };
+      if (part === 'attachments/import' && method === 'GET')
+        return result(await files.importFiles(scope));
+      if (part === 'attachments/import' && method === 'POST') {
+        const input = await readHttpJson(request);
+        requireFields(input, ['attachmentId']);
+        if (typeof input.attachmentId !== 'string' || !/^[a-f0-9]{64}$/.test(input.attachmentId))
+          throw new PlatformError('INVALID_ATTACHMENT_ID', 'Select a source attachment');
+        return result(await files.importFiles(scope, input.attachmentId));
+      }
+      if (part === 'attachments' && method === 'GET') {
+        const state = await files.list(scope);
+        if (!params.has('download')) return result(state);
+        const file = state.attachments.find((f) => f.attachmentId === params.get('download'));
+        if (!file) throw new PlatformError('ATTACHMENT_NOT_FOUND', 'Attachment not found', 404);
+        return result({
+          transport: 'application',
+          expiresIn: 0,
+          previewSupported: ['image/png', 'image/jpeg', 'image/webp'].includes(file.mimeType),
+          url: `/projects/${encodeURIComponent(projectId)}/intents/${encodeURIComponent(intentId)}/attachments/${encodeURIComponent(file.attachmentId)}/content`,
+        });
+      }
+      const file = /^attachments\/([a-f0-9-]{36})(\/content)?$/.exec(part);
+      if (file?.[2] && method === 'GET')
+        return { status: 200, binary: await files.download(scope, file[1]) };
+      if (file && !file[2] && method === 'DELETE') {
+        const revision = params.get('attachmentRevision');
+        if (!/^(0|[1-9]\d*)$/.test(revision))
+          throw new PlatformError('INVALID_REVISION', 'Read the current attachment revision');
+        return result(await files.remove(scope, file[1], Number(revision)));
+      }
+    }
     const editState = params.get('editState');
     if (!part && method === 'GET' && editState) {
       await access(projectId, user);

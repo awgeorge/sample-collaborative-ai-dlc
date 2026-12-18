@@ -40,7 +40,12 @@ if (platform.files)
     schedule: '0 */5 * * * *',
     runOnStartup: false,
     useMonitor: true,
-    handler: () => platform.files.cleanup(),
+    handler: async () => {
+      await Promise.all([
+        platform.files.cleanup(),
+        platform.controllerActivities.intentWorkflow.issueFiles?.cleanup(),
+      ]);
+    },
   });
 app.hook.appTerminate(async () => {
   await platform.close();

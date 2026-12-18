@@ -99,6 +99,7 @@ export async function createPostgresPlatform({
   const { openEngineGate, resumeHumanTask, recordStageApproval, intentWorkflow, ...execution } =
     createPostgresExecutionRepository(pool, {
       archiveStageOutputs,
+      blobs,
       intentLaunch,
       library,
       roles,

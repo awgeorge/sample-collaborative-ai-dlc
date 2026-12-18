@@ -1,3 +1,4 @@
+import { createIssueFiles } from './intent-issue-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
@@ -44,6 +45,7 @@ async function signal(db, scope, name, callback) {
 // report its completion. The worker's stage row alone never advances the plan.
 export function createIntentWorkflowRepository({
   issueSource,
+  blobs,
   binding,
   roles,
   archiveStageOutputs,
@@ -73,6 +75,20 @@ export function createIntentWorkflowRepository({
     return { meta, run };
   }
 
+  const issueFiles =
+    blobs &&
+    createIssueFiles({
+      pool,
+      blobs,
+      issues: intentLaunch?.issues,
+      source: issueSource.source,
+      lock,
+      read,
+      put,
+      saveMeta,
+      clock,
+      ids,
+    });
   const delivery = createIntentDelivery({ pool, binding, load, read, put, ids, clock });
 
   async function schedule(input) {
@@ -108,6 +124,10 @@ export function createIntentWorkflowRepository({
         [scope.intentId],
       );
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+    }
+    if (!restart && meta.attachments?.length) {
+      if (!issueFiles) throw conditionalFailure();
+      await issueFiles.capture(db, meta, plan);
     }
     if (!restart && meta.source) await issueSource.capture(db, meta, plan);
     const copilot =
@@ -761,6 +781,7 @@ export function createIntentWorkflowRepository({
         insertExecution,
         saveMeta,
       }),
+    issueFiles,
     issues: intentLaunch?.issues,
     start: intentLaunch && start,
     lifecycle:

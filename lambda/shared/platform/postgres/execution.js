@@ -44,6 +44,7 @@ export function createPostgresExecutionRepository(
     library,
     roles,
     archiveStageOutputs,
+    blobs,
     intentLaunch,
     clock = () => new Date().toISOString(),
     ids = randomUUID,
@@ -702,6 +703,7 @@ export function createPostgresExecutionRepository(
     ...repo,
     intentWorkflow: createIntentWorkflowRepository({
       issueSource,
+      blobs,
       binding,
       roles,
       insertExecution,

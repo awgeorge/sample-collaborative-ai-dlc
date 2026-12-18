@@ -1,3 +1,5 @@
+import { BlobServiceClient } from '@azure/storage-blob';
+import { createAzuriteBlobStore } from '../azure/blob.js';
 import { createGitHubIssues } from '../intent-github-issues.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -498,12 +500,12 @@ it('rolls back the run and starter claim when the outbox insert fails', async ()
   await expect(controller.start(request)).resolves.toMatchObject({ status: 'CREATED' });
 });
 
-function api(userId, enabled = true) {
+function api(userId, enabled = true, host = platform) {
   const handle = createAzureApi({
     origin: 'https://dashboard.invalid',
     platform: {
-      ...platform,
-      controllerActivities: enabled ? platform.controllerActivities : {},
+      ...host,
+      controllerActivities: enabled ? host.controllerActivities : {},
       identity: {
         validateAccessToken: async () => ({
           userId,
@@ -520,6 +522,7 @@ function api(userId, enabled = true) {
         ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
+    if (response.body instanceof Uint8Array) return response;
     return { status: response.status, body: JSON.parse(response.body) };
   };
 }
@@ -1823,4 +1826,169 @@ it('offers only approved GitHub issues to members and pins the verified source a
     nodeId: issue.node_id,
     number: 9,
   });
+});
+
+it('imports only the pinned source, retires removed files and seals the selected versions at start', async ({
+  onTestFinished,
+}) => {
+  const repo = 'team/files';
+  const {
+    scope: { projectId },
+  } = await fork(false, false, { gitRepo: repo });
+  approvedRepos.push({
+    projectId,
+    repo,
+    repositoryId: 101,
+    installationId: 90,
+    issueReaderInstallationId: 91,
+    baseBranch: 'main',
+  });
+  const connectionString = process.env.PLATFORM_TEST_BLOB_CONNECTION;
+  const containerName = 'imports-' + randomUUID();
+  const container =
+    BlobServiceClient.fromConnectionString(connectionString).getContainerClient(containerName);
+  await container.create();
+  onTestFinished(() => container.delete());
+  const blobs = createAzuriteBlobStore({ connectionString, containerName });
+  const put = vi.fn(blobs.put);
+  let now = Date.now();
+  const host = await createPostgresPlatform({
+    intentLaunch: { ...intentLaunch, github: approvedRepos, issues },
+    pool,
+    blobs: { ...blobs, put },
+    clock: () => new Date(now).toISOString(),
+    provider: 'local',
+    binding: platform.binding,
+  });
+  const issue = {
+    number: 10,
+    node_id: 'private-node',
+    state: 'open',
+    html_url: 'https://github.com/' + repo + '/issues/10',
+  };
+  const source = {
+    bindingId: 'github-issues-101',
+    resourceId: '10',
+    resourceType: 'issue',
+    resourceUrl: issue.html_url,
+  };
+  const url = 'https://github.com/user-attachments/files/1/readme.txt';
+  const download = vi.fn(async () => new Response('expected'));
+  issueFetch.mockImplementation(async (target) => {
+    if (target === url) return download();
+    if (target.includes('/comments?'))
+      return Response.json([{ id: 3, body: url + '?private=secret' }]);
+    if (target.endsWith('/issues/10')) return Response.json(issue);
+    throw new Error('Unexpected URL');
+  });
+  const userId = await user();
+  await platform.membership.change({
+    spaceId: projectId,
+    userId,
+    actorId: owner,
+    role: 'member',
+    action: 'member-added',
+  });
+  const call = api(userId, true, host);
+  const path = '/projects/' + projectId + '/intents';
+  const draft = await call(path, 'POST', {
+    draftOnly: true,
+    title: 'Files',
+    prompt: 'Use context',
+    source,
+  });
+  const item = path + '/' + draft.body.id;
+  const files = item + '/attachments',
+    discovery = files + '/import';
+  issueFetch.mockClear();
+  expect((await api(other, true, host)(discovery)).status).toBe(403);
+  expect((await call(discovery, 'POST', { attachmentId: 'fake', url })).status).toBe(400);
+  expect(issueFetch).not.toHaveBeenCalled();
+  const found = await call(discovery);
+  expect(found.body.attachments).toMatchObject([{ filename: 'readme.txt', commentId: '3' }]);
+  expect(JSON.stringify(found.body)).not.toContain('private');
+  const input = { attachmentId: found.body.attachments[0].id };
+  const submit = () => call(discovery, 'POST', input);
+  download.mockImplementationOnce(async () => {
+    expect((await call(item, 'PATCH', { source: null, ifDraftRevision: 0 })).status).toBe(200);
+    return new Response('stale');
+  });
+  expect((await submit()).status).toBe(409);
+  expect((await call(files)).body.attachments).toEqual([]);
+  expect((await call(item, 'PATCH', { source, ifDraftRevision: 1 })).status).toBe(200);
+  // Simulate losing the entire API invocation after Blob accepted the write.
+  let lost;
+  put.mockImplementationOnce(async (...args) => {
+    lost = await blobs.put(...args);
+    throw new Error('lost acknowledgement');
+  });
+  await expect(
+    host.controllerActivities.intentWorkflow.issueFiles.importFiles(
+      { projectId, intentId: draft.body.id, userId },
+      input.attachmentId,
+    ),
+  ).rejects.toThrow('lost acknowledgement');
+  expect((await call(files)).body.attachments).toEqual([]);
+  now += 301000;
+  await host.controllerActivities.intentWorkflow.issueFiles.cleanup();
+  await expect(blobs.get({ projectId, intentId: draft.body.id }, lost.ref)).rejects.toMatchObject({
+    code: 'BLOB_REFERENCE_UNAVAILABLE',
+  });
+  const [a, b] = await Promise.all([submit(), submit()]);
+  expect(a).toEqual(b);
+  expect(a.body).toMatchObject({
+    status: 'imported',
+    attachment: {
+      filename: 'readme.txt',
+      size: 8,
+      source: { ...source, commentId: '3', attachmentUrl: url },
+    },
+  });
+  const first = a.body.attachment;
+  expect((await submit()).body.attachment).toEqual(first);
+  expect((await call(discovery)).body.attachments).toEqual([]);
+  expect((await call(files)).body).toEqual({ attachments: [first], attachmentRevision: 1 });
+  const info = await call(files + '?download=' + first.attachmentId);
+  expect(info.body).toMatchObject({ transport: 'application', previewSupported: false });
+  expect((await api(other, true, host)(info.body.url)).status).toBe(403);
+  const content = await call(info.body.url);
+  expect(content.body.toString()).toBe('expected');
+  expect(content.headers['Content-Disposition']).toMatch(/^attachment/);
+  const remove = (revision) =>
+    call(files + '/' + first.attachmentId + '?attachmentRevision=' + revision, 'DELETE');
+  expect((await remove(0)).status).toBe(409);
+  expect((await remove(1)).body).toEqual({ attachmentRevision: 2, attachments: [] });
+  expect((await call(info.body.url)).status).toBe(404);
+  await host.controllerActivities.intentWorkflow.issueFiles.cleanup();
+  const next = (await submit()).body.attachment;
+  expect(next.attachmentId).not.toBe(first.attachmentId);
+  const configure = await api(userId)(item, 'PATCH', {
+    configuration: { kind: 'aidlc', initial: true },
+    ifDraftRevision: 2,
+  });
+  expect(configure.body.attachments).toEqual([next]);
+  await connect(userId);
+  expect(
+    (await api(userId)(item + '/start', 'POST', { ifDraftRevision: 3, agentCli: 'copilot' }))
+      .status,
+  ).toBe(200);
+  expect((await submit()).status).toBe(409);
+  expect(
+    (await call(files + '/' + next.attachmentId + '?attachmentRevision=3', 'DELETE')).status,
+  ).toBe(409);
+  const detail = await call(item);
+  const { rows } = await pool.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'INTENT#%'",
+    [draft.body.id],
+  );
+  const [pin] = rows[0].data.plan.issueFiles;
+  expect(pin).toMatchObject({
+    attachmentId: next.attachmentId,
+    sha256: createHash('sha256').update('expected').digest('hex'),
+  });
+  expect(detail.body.intent.attachments).toEqual([next]);
+  expect(JSON.stringify(detail.body)).not.toContain(pin.ref);
+  expect((await blobs.get({ projectId, intentId: draft.body.id }, pin.ref)).toString()).toBe(
+    'expected',
+  );
 });

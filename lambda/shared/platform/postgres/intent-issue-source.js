@@ -69,5 +69,17 @@ export function createIssueSource({ pool, intentLaunch, lock, read, put }) {
     plan.githubIssue = saved.hostedIssue;
   }
 
-  return { prepare, save, capture };
+  async function source(db, meta) {
+    const saved = await read(meta.executionId, key, db);
+    const current = await project(db, meta.projectId);
+    if (
+      !saved ||
+      !isDeepStrictEqual(meta.source, saved.source) ||
+      !issues.trackers(current).some((t) => t.id === saved.source.bindingId)
+    )
+      throw conditionalFailure('Reimport the GitHub issue');
+    requireGitHubBinding(intentLaunch.github, meta.projectId, saved.hostedIssue.binding, true);
+    return { project: current, pin: saved.hostedIssue };
+  }
+  return { prepare, save, capture, source };
 }

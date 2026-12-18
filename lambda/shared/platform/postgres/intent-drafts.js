@@ -236,6 +236,8 @@ export function createIntentDrafts({
           intentId: id,
           status: 'DRAFT',
           source: draft?.source,
+          attachments: draft?.attachments,
+          attachmentRevision: draft?.attachmentRevision,
           startedBy: draft?.startedBy ?? userId,
           startedAt: draft?.startedAt ?? clock(),
         })
