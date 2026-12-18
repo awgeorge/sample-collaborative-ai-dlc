@@ -228,6 +228,7 @@ export function AidlcReleasesTab() {
   };
 
   const [releases, setReleases] = useState<AidlcRelease[]>([]);
+  const [releaseTestsDisabled, setReleaseTestsDisabled] = useState(false);
   const [testRelease, setTestRelease] = useState<AidlcRelease | null>(null);
   const [contentsReleaseId, setContentsReleaseId] = useState<string | null>(null);
   const [testProjects, setTestProjects] = useState<Project[]>([]);
@@ -283,6 +284,8 @@ export function AidlcReleasesTab() {
       aidlcReleasesService.profiles(),
     ]);
     setReleases(releasesRes.releases);
+    // A host can allow ordinary selectable releases while refusing test runs.
+    setReleaseTestsDisabled(releasesRes.executionEnabled === false);
     setCurrentImporterRevision(releasesRes.currentImporterRevision ?? null);
     setChannels(channelsRes);
     setProfiles(profilesRes.profiles);
@@ -619,6 +622,7 @@ export function AidlcReleasesTab() {
               disabled={
                 rowBusy ||
                 executionDisabled ||
+                releaseTestsDisabled ||
                 pinningEnabled !== true ||
                 promotionGaps.length > 0 ||
                 !!cannotUse ||
@@ -629,7 +633,9 @@ export function AidlcReleasesTab() {
               Test version
             </Button>
             <p className="text-xs text-muted-foreground">
-              Optional: try a new intent in a space you choose.
+              {releaseTestsDisabled
+                ? 'Test runs are unavailable on this deployment.'
+                : 'Optional: try a new intent in a space you choose.'}
             </p>
           </div>
         </div>
@@ -1228,8 +1234,14 @@ export function AidlcReleasesTab() {
             )}
             {pinningEnabled === true && (
               <p className="mb-3 text-[11px] text-muted-foreground">
-                Per-intent release selection is enabled (
-                <code className="font-mono">AIDLC_RELEASE_PINNING</code>).
+                Per-intent release selection is enabled
+                {seedPublication && (
+                  <>
+                    {' '}
+                    (<code className="font-mono">AIDLC_RELEASE_PINNING</code>)
+                  </>
+                )}
+                .
               </p>
             )}
             <div className="grid gap-3 sm:grid-cols-3">
