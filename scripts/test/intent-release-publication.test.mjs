@@ -726,3 +726,29 @@ test('refuses to replace unmanaged settings and to publish against an active rel
   await assert.rejects(publishIntentRelease(first.apps), /active intent release/);
   assert.deepEqual(first.sent, targets);
 });
+
+test('drain works after artifact expiry only with the pinned source, revision and journal anchor', async (t) => {
+  const { first, stage, initial, state, running } = await hosted(t);
+  await stage(first, 'activate');
+  first.apps.directory = path.join(first.apps.directory, 'expired');
+  delete first.remote.bytes;
+  await assert.rejects(stage(first, 'drain', initial, { INTENT_JOURNAL_ANCHOR: '' }), /protected/);
+  await assert.rejects(
+    stage(first, 'drain', initial, {
+      INTENT_JOURNAL_ANCHOR: JSON.stringify({
+        ...initial.journal_anchor,
+        chain_sha256: hash('wrong'),
+      }),
+    }),
+    /anchor/,
+  );
+  first.apps.revision = 'b'.repeat(40);
+  await assert.rejects(stage(first, 'drain'), /current verified/);
+  first.apps.revision = revision;
+  assert.equal(state.row.active, initial.sha256);
+  assert.equal(running.size, 3);
+  await stage(first, 'drain');
+  assert.equal(state.row.active, null);
+  assert.equal(running.size, 0);
+  await assert.rejects(stage(first, 'activate'));
+});

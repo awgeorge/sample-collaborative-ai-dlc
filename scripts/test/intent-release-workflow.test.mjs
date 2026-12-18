@@ -25,6 +25,10 @@ test('only manual protected publication can request OIDC and the build only prod
     'prepare',
     'worker',
     'applications',
+    'readiness',
+    'drain',
+    'activate',
+    'rollback',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
     'stage',
@@ -39,6 +43,11 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.equal(publish.concurrency['cancel-in-progress'], false);
   assert.match(publish.if, /INTENT_RELEASES_ENABLED == 'true'/);
   assert.match(publish.environment, /intent-worker.*intent-applications/);
+  assert.match(publish.environment, /'activate' && 'intent-activation'/);
+  assert.match(publish.environment, /'rollback' && 'intent-rollback'/);
+  assert.match(publish.environment, /'intent-maintenance'/);
+  assert.match(publish.if, /'activate' && vars.INTENT_ACTIVATION_ENABLED == 'true'/);
+  assert.match(publish.if, /'rollback' && vars.INTENT_ROLLBACK_ENABLED == 'true'/);
   assert.equal(publish.steps[0].with.ref, undefined);
   for (const job of [prepare, publish]) {
     assert.match(job.if, /default_branch/);
@@ -57,6 +66,14 @@ test('only manual protected publication can request OIDC and the build only prod
     last.env.INTENT_JOURNAL_ANCHOR,
     "${{ inputs.stage != 'worker' && vars.INTENT_JOURNAL_ANCHOR || '' }}",
   );
+  assert.equal(publish.steps.at(-2).if, "inputs.stage != 'drain'");
+  for (const [stage, key] of [
+    ["!= 'worker'", 'INTENT_DRAIN_BINDING'],
+    ["== 'rollback'", 'INTENT_SOURCE_BINDING'],
+    ["== 'activate'", 'INTENT_ACTIVATION_ENABLED'],
+    ["== 'rollback'", 'INTENT_ROLLBACK_ENABLED'],
+  ])
+    assert.equal(last.env[key], '${{ inputs.stage ' + stage + ' && vars.' + key + " || '' }}");
   assert.equal(last.env.INTENT_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });
@@ -87,11 +104,19 @@ test('accepts the same-revision intent candidate from the successful default bra
       runId,
     );
   assert.deepEqual(await check({}), { name: 'intent-123-2', revision });
-  for (const stage of ['prepare', 'recover', 'rollback', 'restore'])
+  for (const stage of ['prepare', 'recover', 'restore'])
     await assert.rejects(check({}, '123', stage), /Unknown/);
-  for (const stage of ['worker', 'applications']) {
+  for (const stage of ['worker', 'applications', 'readiness', 'drain', 'activate', 'rollback']) {
+    const historical = { head_sha: 'b'.repeat(40) };
+    if (['worker', 'applications'].includes(stage)) {
+      await assert.rejects(check(historical, '123', stage), /successful Intent/);
+    } else {
+      assert.deepEqual(await check(historical, '123', stage), {
+        name: 'intent-123-2',
+        revision: historical.head_sha,
+      });
+    }
     for (const change of [
-      { head_sha: 'b'.repeat(40) },
       { path: 'other.yml' },
       { event: 'pull_request' },
       { conclusion: 'cancelled' },
@@ -161,6 +186,18 @@ test('requests the Entra assertion lazily and reports only the verified release 
   await publishFromActions(core, context, env, fail);
   assert.equal(attempts, 1);
   assert.equal(failures.length, 4);
+  for (const stage of ['readiness', 'drain', 'activate', 'rollback']) {
+    const maintenance = { ...context, payload: { ...context.payload, inputs: { stage } } };
+    await publishFromActions(
+      core,
+      maintenance,
+      { ...env, INTENT_CANDIDATE_REVISION: 'b'.repeat(40) },
+      fail,
+    );
+    await publishFromActions(core, { ...maintenance, ref: 'refs/heads/topic' }, env, fail);
+  }
+  assert.equal(attempts, 5);
+  assert.equal(failures.length, 12);
   assert.doesNotMatch(failures.join(' '), /sensitive response|fixture-assertion/);
   assert.deepEqual(summaries, [receipt]);
 });

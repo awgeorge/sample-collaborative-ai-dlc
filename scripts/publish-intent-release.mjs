@@ -263,7 +263,20 @@ export async function publishIntentRelease({
   const lifecycle = intentMaintenance(stage);
   const rollback = stage === 'rollback';
   const registry = registryTarget(binding);
-  const { release, image } = await verifyIntentRelease(directory, revision, approvedHash);
+  // A long-running release must still be drainable after the artifact
+  // expires. Drain publishes nothing. The protected hash, revision and
+  // complete binding must match the independently anchored current receipt.
+  const { release, image } =
+    stage === 'drain'
+      ? {
+          release: {
+            worker_digest: binding.worker_digest,
+            runtime_version: intentRuntimeVersion(
+              binding.settings['azure-intent-controller'].INTENT_RUNTIME_VERSION,
+            ),
+          },
+        }
+      : await verifyIntentRelease(directory, revision, approvedHash);
   const { worker_digest, runtime_version } = release;
   const reference = registry.hostname + '/intent-worker@' + worker_digest;
   const from = env.INTENT_RELEASE_FROM;
@@ -297,7 +310,15 @@ export async function publishIntentRelease({
     fetcher,
     signal: AbortSignal.timeout(15 * 60 * 1000),
   };
-  await publishRegistryImage(registry, 'intent-worker', image, publish, request, registryTransport);
+  if (stage !== 'drain')
+    await publishRegistryImage(
+      registry,
+      'intent-worker',
+      image,
+      publish,
+      request,
+      registryTransport,
+    );
   const receipt = {
     stage,
     revision,
