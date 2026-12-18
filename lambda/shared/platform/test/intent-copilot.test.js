@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createIntentMcpClient } from '../../../agentcore/mcp/gateway-proxy.js';
 import { issueToolContent } from '../intent-issue-input.js';
 import { createHash, generateKeyPairSync, sign, randomBytes, randomUUID } from 'node:crypto';
 import { beforeAll, afterAll, it, expect } from 'vitest';
@@ -410,6 +414,104 @@ it('serves only pinned file chunks to the active job and fences revocation durin
   expect((await request()).status).toBe(403);
   expect(reads).toBe(3);
 });
+
+it.for(['issueFiles', 'answerFiles'])(
+  'rechecks the live job for converted %s, including cached pages',
+  async (source, { onTestFinished }) => {
+    const f = await sent();
+    const attachmentId = randomUUID();
+    const bytes = Buffer.from('%PDF-1.7 fixture');
+    const document = {
+      attachmentId,
+      mimeType: 'application/pdf',
+      size: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    };
+    const pin = { ...document, filename: 'report.pdf', ref: 'private-object' };
+    const creation = source === 'issueFiles';
+    await pool.query(
+      'UPDATE process_records SET data=jsonb_set(data,$1,$2::jsonb) WHERE execution_id=$3 AND record_key=$4',
+      [
+        creation ? ['plan', 'issueFiles'] : ['answerFiles'],
+        JSON.stringify([pin]),
+        f.executionId,
+        creation ? 'INTENT#' + f.scope.orchestratorRunId : f.job.sk,
+      ],
+    );
+    await f.execution.updateStageState({
+      ...f.worker(),
+      state: 'RUNNING',
+      cli: 'copilot',
+      cliSessionId: randomUUID(),
+    });
+    const { mcp } = createIntentGatewayHandlers({
+      platform: { ...platform, blobs: { get: async () => bytes } },
+      pool,
+      oauthClientId: f.oauthClientId,
+      publicKeyFor: async () => publicKey,
+    });
+    const referenceDir = await mkdtemp(join(tmpdir(), 'intent-doc-'));
+    onTestFinished(() => rm(referenceDir, { recursive: true, force: true }));
+    await writeFile(join(referenceDir, attachmentId + '-report.pdf'), bytes);
+    const replies = [];
+    const options = {
+      endpoint: 'https://gateway.invalid/api/intent/mcp',
+      headers: {
+        [GRANT_HEADER]: f.grant,
+        [SESSION_HEADER]: encodeGatewaySession({
+          role: 'author',
+          stageInstanceId: f.worker().stageInstanceId,
+          model: 'selected-model',
+          policy: f.call().stage.policy,
+        }),
+      },
+      async fetcher(url, init) {
+        const response = await mcp(new Request(url, init));
+        replies.push(JSON.parse(response.body));
+        return new Response(response.body, response);
+      },
+    };
+    let conversions = 0;
+    const client = createIntentMcpClient({
+      ...options,
+      referenceDir,
+      async extract(kind, input) {
+        conversions++;
+        expect(kind).toBe('pdf');
+        expect(input).toEqual(bytes);
+        if (!creation) await f.role('viewer');
+        return Buffer.from('a'.repeat(7999) + '🌍end');
+      },
+    });
+    const input = { name: 'aidlc___read_attachment', arguments: { attachmentId } };
+    const unavailable = 'Intent tool unavailable';
+    await expect(client.callTool(input)).rejects.toThrow(unavailable);
+    expect((await f.request()).status).toBe(200);
+    await expect(
+      client.callTool({ ...input, arguments: { attachmentId, path: '/other' } }),
+    ).rejects.toThrow(unavailable);
+    const legacy = await createIntentMcpClient(options).callTool(input);
+    expect(legacy.content[0].text).toContain('workspace only');
+    expect(conversions).toBe(0);
+    if (creation) {
+      const first = await client.callTool(input);
+      expect(replies.slice(-2)).toEqual([{ document }, { document }]);
+      expect(JSON.parse(first.content[0].text)).toEqual({
+        untrustedText: 'a'.repeat(7999),
+        nextOffset: 7999,
+      });
+      const page = (offset) => client.callTool({ ...input, arguments: { attachmentId, offset } });
+      expect(JSON.parse((await page(7999)).content[0].text)).toEqual({
+        untrustedText: '🌍end',
+        nextOffset: null,
+      });
+      for (const offset of [8000, 8004]) await expect(page(offset)).rejects.toThrow(unavailable);
+      await f.role('viewer');
+    }
+    await expect(client.callTool(input)).rejects.toThrow(unavailable);
+    expect(conversions).toBe(1);
+  },
+);
 
 it('pages untrusted text, sends bounded raster images and never renders markup or Office files', () => {
   const content = (mimeType, bytes, offset) =>

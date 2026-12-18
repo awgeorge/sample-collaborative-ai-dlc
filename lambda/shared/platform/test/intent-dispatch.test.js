@@ -1,3 +1,4 @@
+import { documentHeader } from '../intent-issue-input.js';
 import { issueFixture } from './intent-issue-fixture.js';
 import { createGitHubIssues } from '../intent-github-issues.js';
 import { deliveryFixture } from './intent-delivery-fixture.js';
@@ -526,6 +527,8 @@ async function startTools(tools, errors, root) {
   const server = createServer(
     { key: await readFile(key), cert: await readFile(ca) },
     async (req, res) => {
+      // Only the trusted proxy with a materialized directory can opt in.
+      if (req.headers[documentHeader] === '1') server.documentRequests++;
       const reply = await tools(
         new Request('https://127.0.0.1' + req.url, {
           method: req.method,
@@ -540,6 +543,7 @@ async function startTools(tools, errors, root) {
     },
   );
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  server.documentRequests = 0;
   servers.set('tools', server);
   return 'https://127.0.0.1:' + server.address().port + '/api/intent/mcp';
 }
@@ -603,6 +607,7 @@ it.for([false, true])(
         });
       };
       await collect();
+      if (hosted) expect(servers.get('tools').documentRequests).toBeGreaterThan(0);
       expect(f.errors).toEqual([]);
       expect(f.observations).toHaveLength(1);
       expect(await f.step()).toEqual({ state: 'WAITING' });

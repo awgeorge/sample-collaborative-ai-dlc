@@ -136,7 +136,6 @@ async function copilotRuntime({ input, paths, directory, command, redeem, signal
       secrets,
       env: {
         AIDLC_INTENT_GATEWAY: 'copilot',
-        ...(payload.attachments?.length && { AIDLC_INTENT_FILES: 'true' }),
       },
       deps: driver.deps,
       async save(row) {
@@ -226,6 +225,10 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
         AIDLC_MCP_GATEWAY_URL: input.mcpEndpoint,
         RUNTIME_MCP_CREDENTIALS: 'gateway_only',
         ...runtime.env,
+        ...(references && {
+          AIDLC_INTENT_FILES: 'true',
+          AIDLC_INTENT_REFERENCE_DIR: references.dir,
+        }),
       };
       session = createCredentialSession({
         env,

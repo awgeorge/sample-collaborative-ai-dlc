@@ -42,6 +42,7 @@ export async function prepareIssueFiles({ workspaceDir, attachments, blobs, secr
     constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY,
   );
   return {
+    dir: saved.dir,
     materializeAttachments: async () => saved,
     async dispose() {
       // Restore owner write access for non-root cleanup through the original

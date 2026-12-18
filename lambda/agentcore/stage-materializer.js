@@ -772,7 +772,11 @@ export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
       AIDLC_MCP_GATEWAY_TARGET: env.AIDLC_MCP_GATEWAY_TARGET ?? 'aidlc',
       AIDLC_MCP_GATEWAY_GRANT: grant,
       ...(copilot ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
-      ...(copilot && env.AIDLC_INTENT_FILES === 'true' && { AIDLC_INTENT_FILES: 'true' }),
+      ...(copilot &&
+        env.AIDLC_INTENT_FILES === 'true' && {
+          AIDLC_INTENT_FILES: 'true',
+          AIDLC_INTENT_REFERENCE_DIR: env.AIDLC_INTENT_REFERENCE_DIR,
+        }),
     },
   };
 };

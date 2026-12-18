@@ -25,6 +25,8 @@ const relay = config.mcpServers.aidlc;
 const token = process.env.COPILOT_GITHUB_TOKEN;
 if (
   !token ||
+  process.env.AIDLC_INTENT_REFERENCE_DIR ||
+  relay.env.AIDLC_INTENT_REFERENCE_DIR ||
   relay.env.COPILOT_GITHUB_TOKEN !== '' ||
   relay.tools.length !== (existsSync('.aidlc/references/manifest.json') ? 4 : 3) ||
   !relay.tools.includes('ask_question') ||

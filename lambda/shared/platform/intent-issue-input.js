@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ENGINE_DATA_ATTACHMENT_CHUNK_BYTES } from '../engine-data-ops.js';
 import { BLOB_OPS } from '../engine-data/blob-schemas.js';
+import { attachmentTypes } from '../attachment-validation.js';
 import { checkContent } from './intent-checkpoint.js';
 
 // Only the gateway resolves the opaque object reference. Authorize on both
@@ -38,24 +39,39 @@ export async function issueInputChunk({ args, grant, blobs, authorize }) {
   };
 }
 
+// Only a converter-capable worker opts into the private descriptor response.
+export const documentHeader = 'x-aidlc-markitdown';
+export const documentKind = (mimeType) =>
+  ['pdf', 'docx', 'xlsx'].find((kind) => attachmentTypes.get('.' + kind) === mimeType);
+
+export function untrustedTextPage(text, offset = 0) {
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset >= text.length ||
+    /[\uDC00-\uDFFF]/.test(text[offset])
+  )
+    throw new Error('Invalid offset');
+  let end = Math.min(text.length, offset + 8000);
+  if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return [
+    {
+      type: 'text',
+      text: JSON.stringify({
+        untrustedText: text.slice(offset, end),
+        nextOffset: end < text.length ? end : null,
+      }),
+    },
+  ];
+}
+
 // A model can request a bounded excerpt, never an arbitrary workspace path.
-// Return markup as inert UTF-8 data. No document execution or conversion.
+// The gateway returns markup as inert UTF-8 data. Conversion stays in the worker.
 export function issueToolContent({ pin, bytes }, offset = 0) {
   const { mimeType } = pin;
   if (mimeType.startsWith('text/') || mimeType === 'image/svg+xml') {
     const text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
-    if (offset >= text.length) throw new Error('Invalid offset');
-    let end = Math.min(text.length, offset + 8000);
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-    return [
-      {
-        type: 'text',
-        text: JSON.stringify({
-          untrustedText: text.slice(offset, end),
-          nextOffset: end < text.length ? end : null,
-        }),
-      },
-    ];
+    return untrustedTextPage(text, offset);
   }
   if (
     !offset &&

@@ -16,7 +16,12 @@ import {
 import { requireFields } from './contracts.js';
 import { readHttpJson } from './http.js';
 import { checkContent } from './intent-checkpoint.js';
-import { readIssueInput, issueToolContent } from './intent-issue-input.js';
+import {
+  readIssueInput,
+  issueToolContent,
+  documentHeader,
+  documentKind,
+} from './intent-issue-input.js';
 import { governedTools, issueTool, issueToolSchema } from './intent-session.js';
 import { createIntentCopilotAuthorization } from './postgres/intent-copilot.js';
 
@@ -79,11 +84,13 @@ export function createIntentMcpHttp({
           attachmentId,
           authorize: (id) => authorizeAttachment(grant, id, scope),
         });
-        return {
-          status: 200,
-          headers,
-          body: JSON.stringify({ content: issueToolContent(file, offset) }),
-        };
+        const { mimeType, size, sha256 } = file.pin;
+        // No object handles, paths or raw documents cross the tool boundary.
+        const result =
+          request.headers.get(documentHeader) === '1' && documentKind(mimeType)
+            ? { document: { attachmentId, mimeType, size, sha256 } }
+            : { content: issueToolContent(file, offset) };
+        return { status: 200, headers, body: JSON.stringify(result) };
       }
       if (!toolAllowedForContext(context, target, tool)) return deny();
       const args = z

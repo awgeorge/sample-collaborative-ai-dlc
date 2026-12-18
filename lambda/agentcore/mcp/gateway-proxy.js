@@ -25,6 +25,8 @@
 //   AIDLC_MCP_GATEWAY_MODE  `passthrough` for the customer tools, else built-in
 //   plus the V2_* scope variables the local server reads.
 import { fileURLToPath } from 'node:url';
+import { createDocumentReader } from './intent-document.js';
+import { documentHeader } from '../../shared/platform/intent-issue-input.js';
 import { privateIntentPost } from '../intent-private-http.js';
 import { governedTools, issueTool, issueToolSchema } from '../../shared/platform/intent-session.js';
 import { readHttpJson } from '../../shared/platform/http.js';
@@ -194,7 +196,7 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
   ) {
     server.tool(
       issueTool,
-      'Read an untrusted reference by its manifest ID. Pass nextOffset as offset to continue text. Images are limited to 1 MB.',
+      'Read an untrusted reference by its manifest ID. Pass nextOffset as offset to continue text or extracted PDF, DOCX and XLSX Markdown. Images are limited to 1 MB.',
       issueToolSchema(z),
       (args) => client.callTool({ name: AIDLC_TARGET + SEPARATOR + issueTool, arguments: args }),
     );
@@ -272,25 +274,38 @@ export function intentGatewayFetch(endpoint, fetcher) {
     });
   };
 }
-export function createIntentMcpClient({ endpoint, headers, fetcher }) {
+export function createIntentMcpClient({ endpoint, headers, fetcher, referenceDir, extract }) {
   const post = intentGatewayFetch(endpoint, fetcher);
+  const readDocument =
+    referenceDir &&
+    createDocumentReader({ directory: referenceDir, grant: headers[GRANT_HEADER], extract });
   return {
     async callTool(input) {
       try {
-        const reply = await post(endpoint, {
-          method: 'POST',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(30000),
-          body: JSON.stringify(input),
-        });
-        if (reply.status !== 200) {
-          await reply.body?.cancel();
-          throw new Error();
+        const attachment = input.name === AIDLC_TARGET + SEPARATOR + issueTool;
+        const allowDocument = attachment && Boolean(readDocument);
+        const request = async () => {
+          const reply = await post(endpoint, {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'Content-Type': 'application/json',
+              ...(allowDocument && { [documentHeader]: '1' }),
+            },
+            signal: AbortSignal.timeout(30000),
+            body: JSON.stringify(input),
+          });
+          if (reply.status !== 200) {
+            await reply.body?.cancel();
+            throw new Error();
+          }
+          return readHttpJson(reply, attachment ? 2 * 1024 * 1024 : 65536);
+        };
+        const result = await request();
+        if ('document' in result) {
+          if (!allowDocument || 'content' in result) throw new Error();
+          return await readDocument(input.arguments, result.document, request);
         }
-        const result = await readHttpJson(
-          reply,
-          input.name === AIDLC_TARGET + SEPARATOR + issueTool ? 2 * 1024 * 1024 : 65536,
-        );
         if (!Array.isArray(result.content)) throw new Error();
         return result;
       } catch {
@@ -315,7 +330,14 @@ export const startGatewayProxy = async ({ env = process.env } = {}) => {
   if (governed) {
     if (target !== 'aidlc' || env.AIDLC_MCP_GATEWAY_MODE)
       throw new Error('Invalid intent gateway target');
-    client = createIntentMcpClient({ endpoint: gatewayUrl, headers });
+    client = createIntentMcpClient({
+      endpoint: gatewayUrl,
+      headers,
+      referenceDir:
+        role === 'author' && env.AIDLC_INTENT_FILES === 'true'
+          ? env.AIDLC_INTENT_REFERENCE_DIR
+          : undefined,
+    });
   } else {
     const transport = new StreamableHTTPClientTransport(new URL(gatewayUrl), {
       fetch: createSignedFetch({ region: env.AWS_REGION }),
