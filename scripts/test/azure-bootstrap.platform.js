@@ -43,6 +43,7 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
   };
   const publisher = binding.prefix + '-seed';
   const clients = [];
+  let uploads = 0;
   const options = {
     env: {},
     authenticate({ client_id }) {
@@ -63,10 +64,18 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
       expect(credential).toBe(binding.publisher.client_id);
       expect(endpoint).toBe(`https://${binding.prefix}objects.blob.core.windows.net/`);
       expect(containerName).toBe('artifacts');
-      return createAzureBlobStore({
+      const blobs = createAzureBlobStore({
         service: BlobServiceClient.fromConnectionString(process.env.PLATFORM_TEST_BLOB_CONNECTION),
         containerName: container.containerName,
       });
+      return {
+        ...blobs,
+        async put(...params) {
+          const ref = await blobs.put(...params);
+          if (++uploads === 2) throw new Error('Lost upload acknowledgment');
+          return ref;
+        },
+      };
     },
   };
   const approve = async (params) => {
@@ -128,6 +137,12 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
     await expect(seed()).rejects.toThrow();
     expect(clients).toEqual([binding.admin.client_id, binding.admin.client_id]);
     await writeFile(bundleFile, bytes);
+    await owner.query(`GRANT UPDATE(digest) ON catalog_objects TO "${publisher}"`);
+    await expect(seed()).rejects.toThrow(/publisher access/);
+    expect(uploads).toBe(0);
+    await owner.query(`REVOKE UPDATE(digest) ON catalog_objects FROM "${publisher}"`);
+    await expect(seed()).rejects.toThrow(/Lost upload/);
+    expect((await owner.query('SELECT * FROM catalog_releases')).rows).toEqual([]);
     const result = await seed();
     expect(result).toMatchObject({
       applied: true,

@@ -17,6 +17,7 @@ import {
   installDatabase,
   operatorDatabase,
   seedUser,
+  verifySeedAccess,
 } from './azure-bootstrap-database.mjs';
 import { reviewMethodology } from './review-methodology.mjs';
 import { readPlatformJson, readPlatformJsonFile } from './platform-json.mjs';
@@ -107,6 +108,7 @@ export async function bootstrapAzure(
   } else {
     await using(database(seedUser(binding), 'aidlc'), async (pool) => {
       await verifyDatabase(pool);
+      await verifySeedAccess(pool, binding);
       const blobs = openBlobs({
         endpoint: target.blob_endpoint,
         containerName: target.container,

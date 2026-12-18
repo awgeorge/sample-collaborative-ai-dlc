@@ -156,6 +156,32 @@ export async function bindPrincipals(pool, binding) {
   });
 }
 
+// GRANT is additive. Check effective rights, including permissions inherited
+// through other roles or PUBLIC, before uploading any reviewed object.
+export async function verifySeedAccess(db, binding) {
+  const { rows } = await db.query(
+    `SELECT r.rolname FROM pg_catalog.pg_roles r
+    WHERE r.rolname=$1 AND current_database()='aidlc' AND r.rolcanlogin
+      AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+      AND NOT has_schema_privilege(r.oid,'public','CREATE')
+      AND has_table_privilege(r.oid,'public.aidlc_schema','SELECT')
+      AND has_table_privilege(r.oid,'public.catalog_objects','INSERT')
+      AND has_table_privilege(r.oid,'public.catalog_objects','SELECT')
+      AND has_table_privilege(r.oid,'public.catalog_releases','INSERT')
+      AND has_table_privilege(r.oid,'public.catalog_releases','SELECT')
+      AND NOT EXISTS (
+        SELECT FROM pg_catalog.pg_class c
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p','v','m','f')
+          AND (has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege(r.oid,c.oid,'UPDATE,REFERENCES')
+            OR (c.relname NOT IN ('catalog_objects','catalog_releases') AND has_any_column_privilege(r.oid,c.oid,'INSERT'))
+            OR (c.relname NOT IN ('catalog_objects','catalog_releases','aidlc_schema') AND has_any_column_privilege(r.oid,c.oid,'SELECT')))
+      )`,
+    [seedUser(binding)],
+  );
+  if (rows.length !== 1) throw new Error('Unexpected methodology publisher access');
+}
+
 export async function installDatabase(pool, binding, plan) {
   await migrateDatabase(pool, { expectedSha256: plan.schema.sha256 });
   await verifyDatabase(pool);
@@ -173,5 +199,6 @@ export async function installDatabase(pool, binding, plan) {
     if (rows.length !== names.length) throw new Error('Unexpected database role privileges');
     for (const { body } of plan.guards) await db.query(body);
     for (const sql of plan.statements) await db.query(sql);
+    await verifySeedAccess(db, binding);
   });
 }
