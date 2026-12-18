@@ -293,7 +293,7 @@ export function createIntentWorkflowRepository({
     transaction(pool, async (db) => {
       const { meta, run } = await load(db, scope);
       if (!run) throw conditionalFailure();
-      if (work === inspect) resumeTrace(run);
+      resumeTrace(run);
       if (meta.orchestratorRunId !== scope.orchestratorRunId) return { state: 'SUPERSEDED' };
       if (terminal.includes(meta.status)) return { state: meta.status };
       const context = { db, meta, run };

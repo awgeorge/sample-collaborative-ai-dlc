@@ -804,7 +804,7 @@ async function hostedRun(twoStages = false, parallel = false, options) {
       installationId: 21,
     });
   await connect(userId);
-  const call = api(userId);
+  const call = api(userId, true, platform, options?.telemetry);
   const resource = '/projects/' + projectId + '/intents/' + intentId;
   const start = await call(resource + '/start', 'POST', request.input);
   expect(start.status).toBe(200);
@@ -1305,6 +1305,43 @@ it('recovers a failed listener from the committed cursor without another worker 
   ).toHaveLength(1);
   await f.complete('FAILED');
   expect((await f.post('recover')).status).toBe(409);
+});
+
+it('keeps authorized recovery, rewind and cancellation on the original trace across new run IDs', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const telemetry = c.host('api');
+  const f = await hostedRun(false, false, { telemetry });
+  expect((await f.post('recover', {}, api(other, true, platform, telemetry))).status).toBe(403);
+  expect((await f.post('recover')).status).toBe(202);
+  await f.step();
+  await f.step();
+  const fromStageId = f.dispatch.mock.calls[0][0].stage.stageId;
+  await f.complete();
+  const rewind = await f.post('rewind', { fromStageId });
+  expect(rewind.status).toBe(202);
+  const ifRunVersion = rewind.body.intent.hostedCopilot.runVersion;
+  expect(ifRunVersion).not.toEqual(f.runVersion);
+  expect((await f.post('cancel', { ifRunVersion })).status).toBe(200);
+  await c.shutdown();
+  const [startSpan, denied, recovery, restart, cancel] = c.spans();
+  expect(denied.traceId).not.toBe(startSpan.traceId);
+  expect(recovery).toMatchObject({
+    name: 'api.recover',
+    traceId: startSpan.traceId,
+    parentSpanId: startSpan.spanId,
+  });
+  expect(restart).toMatchObject({
+    name: 'api.rewind',
+    traceId: startSpan.traceId,
+    parentSpanId: startSpan.spanId,
+  });
+  expect(cancel).toMatchObject({
+    name: 'api.cancel',
+    traceId: startSpan.traceId,
+    parentSpanId: restart.spanId,
+  });
 });
 
 it('rewinds once, archives only affected work and rejects stale requests and callbacks', async () => {

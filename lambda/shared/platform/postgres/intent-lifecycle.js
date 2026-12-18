@@ -1,3 +1,4 @@
+import { resumeTrace } from '../telemetry.js';
 import { stageFor } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildEventRow } from '../../v2-process-keys.js';
@@ -101,10 +102,12 @@ export function createIntentLifecycle({
         parked = !gitBlocked;
       }
       const decide = async (stageIds) => {
-        if (!needsWorkflow(reviewer)) return;
-        if (!pinned || !isDeepStrictEqual(before.meta, meta))
-          throw conditionalFailure('The intent changed during authorization');
-        await requireWorkflowAccess(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
+        if (needsWorkflow(reviewer)) {
+          if (!pinned || !isDeepStrictEqual(before.meta, meta))
+            throw conditionalFailure('The intent changed during authorization');
+          await requireWorkflowAccess(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
+        }
+        resumeTrace(run);
       };
       await checkEditWindow(db, meta);
       return change({
