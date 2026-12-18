@@ -47,13 +47,17 @@ uses one document replica and requires capacity and failover measurements.
 ### 3. Prove what the worker can deliver
 
 The [governed runner](lambda/agentcore/checks/intent-check-runner.js) supports
-dependency-free TypeScript and a [pinned npm package set](lambda/shared/platform/intent-check-npm.js)
+dependency-free TypeScript and a [pinned npm package set](lambda/shared/platform/intent-npm-approval.json)
 with synchronous tests. The author can preview checks through the
 [gateway](lambda/shared/platform/intent-mcp-http.js).
 The [controller](lambda/shared/platform/postgres/intent-github.js) verifies
 sealed unit and integrated trees independently before publication. Local
 fixtures cover a failing combined tree, protected tests, lost replies,
 lockfile drift, undeclared imports and multi-repository recovery.
+The [catalog review command](scripts/intent-npm.mjs) records an offline
+proposal. The [release workflow](.github/workflows/intent-release.yml)
+automatically prepares candidates for catalog changes on the default branch.
+Both publication stages require separate release and catalog approvals.
 
 Qualify the selected profile on a representative project in the managed pool.
 Verify the evidence against published Git trees, package locks, resource bounds

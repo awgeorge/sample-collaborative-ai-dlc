@@ -1530,9 +1530,9 @@ The worker never runs npm, fetches packages or loads a checkout's
 `node_modules`. The author can read both package files. Changing either
 file requires a new pinned source revision. The controller checks them
 against the original checkout and compares the worker's lockfile SHA-256
-with its own before storing the receipt. Changing the package set requires
-a reviewed catalog, matching worker lock and library digest, and a new
-coordinated release.
+with its own before storing the receipt. The controller and worker ship
+the same reviewed catalog. A change requires a coordinated worker and
+Functions release.
 
 Before human validation and publication the controller verifies each sealed
 project in a separate signed, single-use session. The verifier receives the
@@ -1978,20 +1978,25 @@ and the extension bundle CDN. They receive no worker Copilot rule.
 
 ### Private intent pool and release
 
-The manual **Intent Release** workflow prepares one immutable candidate and
-publishes it in two independently protected stages. Separate protected stages
+The **Intent Release** workflow prepares one immutable candidate. Publication
+requires two independently protected manual stages. Separate protected stages
 [manage hosted releases](#hosted-intent-drain-activation-and-rollback).
 The Terraform inputs default off. A stopped
 host alone does not prove that its durable work has drained. Before replacing a
 pool, key, route or runtime, finish or explicitly retire all running and parked
 work and verify session cleanup. Keep the original profile available until then.
 
-1. **Prepare.** On the default branch select `prepare`. This job has no
-   publication identity. It runs `npm run package:intent-release -- <new-directory>`,
+1. **Prepare.** A push that changes `lambda/shared/platform/intent-npm-approval.json`
+   on the default branch prepares a candidate automatically. For other changes
+   or a fresh candidate, select `prepare` manually on that branch. This job
+   has no publication identity. It verifies the catalog and tests the standalone
+   worker before running `npm run package:intent-release -- <new-directory>`.
+   Packaging compiles and imports every selected library in the isolated guest,
    builds the Linux AMD64 OCI layout and scans it with the pinned Trivy OS
-   vulnerability gate. Review `release.json`, its SHA-256, the Git revision,
-   worker digest, runtime version and three ZIP hashes. Retain the artifact
-   and receipt independently before the seven-day workflow retention expires.
+   vulnerability gate. Review `release.json`, `npm-approval.json`, both SHA-256
+   digests, the Git revision, worker digest, runtime version and three ZIP hashes.
+   Retain the artifact and receipt independently before the seven-day workflow
+   retention expires.
 2. **Publish the image.** The foundation can supply `intent_worker_publication`
    before any sites or pool exist. Set `intent_publication = true` and supply
    the existing `quorum_worker_publisher` principal. This reuses the single
@@ -2031,13 +2036,40 @@ work and verify session cleanup. Keep the original profile available until then.
    publication. For managed maintenance, install the admission guard and
    configure the verifier before publishing.
 
+**Reviewing npm changes.** Projects can select a subset of the approved
+catalog. Propose changes to the package set in the platform repository.
+
+1. Pin each requested library and every transitive dependency to an exact
+   version in `lambda/agentcore/checks/package.json`. List each under
+   `intentLibraries` with `{}` for a root ESM entry and matching `.d.ts`,
+   or `{"include":"v4"}` to also bundle JavaScript and declarations under
+   one directory. Keep TypeScript separate as the compiler. The guest
+   supports flat, unscoped packages. Libraries with install hooks, command
+   binaries, optional dependencies, bundled packages or peers are unsupported.
+2. Update the root npm lock with scripts disabled and run `npm ci --ignore-scripts`
+   in a clean checkout. Run `npm run intent:npm -- propose` to inspect the
+   graph, npm integrity values, licenses and content digests offline. Review
+   the selected code, types and licenses. The proposal reads files as data.
+3. Run `npm run intent:npm -- record <reviewed-sha256>` and then
+   `npm run intent:npm -- verify`. Recording recomputes the proposal and
+   refuses a stale digest. Submit the workspace, lock, catalog and relevant
+   tests for review together. Recording only updates the Git working tree.
+
 **Workflow controls.** Set repository variable `INTENT_RELEASES_ENABLED=true`
 only after configuring the private `intent-release` runner and environment-bound
 OIDC federation. Publication requires a successful run of the same workflow,
 repository, default branch and current revision. It selects the artifact for
 that run attempt. Protect `intent-worker` and `intent-applications` separately.
 In each environment set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
-`AZURE_CLIENT_ID`, `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_BINDING`.
+`AZURE_CLIENT_ID`, `INTENT_APPROVED_SHA256`, `INTENT_APPROVED_NPM_SHA256`
+and `INTENT_RELEASE_BINDING`. Pin the release manifest and reviewed npm catalog
+independently using their lowercase SHA-256 values. The npm approval can stay
+in place across releases with unchanged catalog bytes. New publications require
+a version 2 manifest. Both stages check the catalog against the protected
+approval, the current checkout and the image label before requesting Azure
+credentials. Existing version 1 releases remain eligible for maintenance and
+rollback under the original approved manifest hash and journal checks.
+
 Use the JSON output `intent_worker_publication` or `intent_deployment`,
 respectively. For applications also set `INTENT_RELEASE_FROM` to `initial`
 or the previous verified manifest hash. Retain the last trusted
