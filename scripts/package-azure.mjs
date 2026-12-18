@@ -46,6 +46,7 @@ export async function packageAzure(target, destination) {
     },
     external: [
       '@azure/*',
+      '@opentelemetry/*',
       'durable-functions',
       '@cedar-policy/cedar-wasm/nodejs',
       'pg',

@@ -1,0 +1,248 @@
+import { ROOT_CONTEXT, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { resourceFromAttributes } from '@opentelemetry/resources';
+import {
+  BasicTracerProvider,
+  BatchSpanProcessor,
+  ParentBasedSampler,
+  TraceIdRatioBasedSampler,
+} from '@opentelemetry/sdk-trace-base';
+import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import { BatchLogRecordProcessor, LoggerProvider } from '@opentelemetry/sdk-logs';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
+import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
+import { inTelemetryScope, traceFields, unobserved } from '../telemetry.js';
+
+// Deliberately no auto-instrumentation, baggage, environment resource
+// detection, request paths, SQL statements or exception serialization.
+const operations = new Set([
+  'api.request',
+  'api.start',
+  'api.answer',
+  'api.draft',
+  'api.cancel',
+  'api.rewind',
+  'api.recover',
+  'intent.step',
+  'intent.dispatch',
+  'intent.worker',
+  'intent.merge',
+  'intent.repository',
+  'github.delivery',
+  'workflow.signal',
+  'quorum.phase',
+  'quorum.check',
+  'quorum.model',
+  'copilot.consent',
+  'copilot.redeem',
+  'worker.engine',
+  'worker.mcp',
+  'yjs.connect',
+  'yjs.save',
+  'yjs.load',
+  'events.publish',
+  'storage.cleanup',
+]);
+const outcomes = new Map([
+  ['WAITING', 'waiting'],
+  ['FAILED', 'error'],
+  ['CANCELLED', 'cancelled'],
+  ['SUCCEEDED', 'succeeded'],
+  ['SUPERSEDED', 'superseded'],
+  ['retry', 'retry'],
+  ['pending', 'pending'],
+  ['stopped', 'stopped'],
+  ['idle', 'idle'],
+  ['done', 'done'],
+]);
+function outcome(value) {
+  if (value?.status === 401 || value?.status === 403) return 'denied';
+  if (value?.status >= 500 || value?.ok === false) return 'error';
+  if (value?.status >= 400) return 'rejected';
+  return outcomes.get(value?.state ?? value) ?? 'ok';
+}
+
+function parentContext(value) {
+  const parts =
+    typeof value === 'string' && /^00-([0-9a-f]{32})-([0-9a-f]{16})-(0[01])$/.exec(value);
+  if (!parts) return;
+  const parent = {
+    traceId: parts[1],
+    spanId: parts[2],
+    traceFlags: Number(parts[3]),
+    isRemote: true,
+  };
+  if (trace.isSpanContextValid(parent)) return parent;
+}
+
+function configuration(env) {
+  let endpoint;
+  try {
+    endpoint = new URL(env.OTEL_EXPORTER_OTLP_ENDPOINT);
+  } catch {}
+  const environment = env.AIDLC_OTEL_ENVIRONMENT;
+  const ratio = env.OTEL_TRACES_SAMPLER_ARG ?? '1';
+  if (
+    env.AIDLC_OTEL_ENABLED !== 'true' ||
+    !endpoint ||
+    (endpoint.protocol !== 'https:' &&
+      !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname))) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash ||
+    !/^[a-z][a-z0-9-]{0,31}$/.test(environment ?? '') ||
+    !/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(ratio)
+  )
+    throw new TypeError('Configure an HTTPS OTLP collector, environment and sampling ratio');
+  return { base: endpoint.href.replace(/\/$/, ''), environment, ratio: Number(ratio) };
+}
+
+// No global providers: the Functions host, Azure clients and application
+// telemetry may coexist without collecting any unreviewed third-party data.
+export function createTelemetry(service, env = process.env) {
+  if (
+    env.AIDLC_OTEL_ENABLED === undefined ||
+    env.AIDLC_OTEL_ENABLED === 'false' ||
+    env.OTEL_SDK_DISABLED === 'true'
+  )
+    return unobserved;
+  const { base, environment, ratio } = configuration(env);
+  const resource = resourceFromAttributes({
+    'service.name': service,
+    'deployment.environment.name': environment,
+  });
+  const options = (signal) => ({
+    url: base + '/v1/' + signal,
+    timeoutMillis: 3000,
+    concurrencyLimit: 2,
+  });
+  const batch = {
+    maxQueueSize: 512,
+    maxExportBatchSize: 128,
+    scheduledDelayMillis: 2000,
+    exportTimeoutMillis: 4000,
+  };
+  const traces = new BasicTracerProvider({
+    resource,
+    sampler: new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(ratio) }),
+    spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter(options('traces')), batch)],
+  });
+  const logs = new LoggerProvider({
+    resource,
+    processors: [
+      new BatchLogRecordProcessor({
+        exporter: new OTLPLogExporter(options('logs')),
+        ...batch,
+      }),
+    ],
+  });
+  const metrics = new MeterProvider({
+    resource,
+    readers: [
+      new PeriodicExportingMetricReader({
+        exporter: new OTLPMetricExporter(options('metrics')),
+        exportIntervalMillis: 30000,
+        exportTimeoutMillis: 5000,
+      }),
+    ],
+  });
+  const tracer = traces.getTracer('aidlc');
+  const logger = logs.getLogger('aidlc');
+  const meter = metrics.getMeter('aidlc');
+  const calls = meter.createCounter('aidlc_operations');
+  const duration = meter.createHistogram('aidlc_operation_duration', {
+    unit: 's',
+    advice: {
+      explicitBucketBoundaries: [0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 240],
+    },
+  });
+  const usage = meter.createCounter('aidlc_model_usage');
+  const labels = { aidlc_service: service, aidlc_environment: environment };
+  const telemetry = {
+    async run(operation, execute, { parent, kind = SpanKind.INTERNAL } = {}) {
+      if (!operations.has(operation)) return execute();
+      const startTime = Date.now();
+      const started = performance.now();
+      let context = ROOT_CONTEXT;
+      let span;
+      // An activity/worker may only learn its trusted parent when the
+      // controller reads and verifies the run. Preserve the full start time.
+      const open = () => (span ??= tracer.startSpan(operation, { kind, startTime }, context));
+      const scope = {
+        telemetry,
+        resume(value) {
+          const ancestor = parentContext(value);
+          if (!ancestor) return;
+          if (span) span.addLink({ context: ancestor });
+          else context = trace.setSpanContext(ROOT_CONTEXT, ancestor);
+        },
+        traceparent() {
+          const { traceId, spanId, traceFlags } = open().spanContext();
+          return '00-' + traceId + '-' + spanId + '-0' + (traceFlags & 1);
+        },
+        usage(samples) {
+          for (const { metrics: values } of samples)
+            for (const category of [
+              'tokensInput',
+              'tokensOutput',
+              'tokensCacheRead',
+              'tokensCacheWrite',
+              'credits',
+            ])
+              if (Number.isFinite(values[category]) && values[category] > 0)
+                usage.add(values[category], { ...labels, category });
+        },
+      };
+      scope.resume(parent ?? traceFields().traceparent);
+      let result = 'error';
+      try {
+        const value = await inTelemetryScope(scope, execute);
+        result = outcome(value);
+        return value;
+      } finally {
+        const elapsed = (performance.now() - started) / 1000;
+        const attributes = { ...labels, operation, outcome: result };
+        const active = open();
+        active.setAttributes(attributes);
+        if (result === 'error' || result === 'retry')
+          active.setStatus({ code: SpanStatusCode.ERROR });
+        const ctx = trace.setSpan(ROOT_CONTEXT, active);
+        calls.add(1, attributes, ctx);
+        duration.record(elapsed, attributes, ctx);
+        if (
+          result !== 'idle' &&
+          (active.isRecording() || result === 'error' || result === 'denied' || result === 'retry')
+        ) {
+          const failed = result === 'error' || result === 'retry';
+          logger.emit({
+            context: ctx,
+            body: operation,
+            attributes,
+            severityText: failed ? 'ERROR' : 'INFO',
+            severityNumber: failed ? 17 : 9,
+          });
+        }
+        active.end();
+      }
+    },
+    http(operation, handler) {
+      return (request, ...args) =>
+        telemetry.run(
+          operation,
+          async () => {
+            const response = await handler(request, ...args);
+            const traceId = traceFields().traceparent?.split('-')[1];
+            return traceId
+              ? { ...response, headers: { ...response.headers, 'X-AIDLC-Trace-Id': traceId } }
+              : response;
+          },
+          { kind: SpanKind.SERVER },
+        );
+    },
+    async shutdown() {
+      await Promise.allSettled([traces.shutdown(), logs.shutdown(), metrics.shutdown()]);
+    },
+  };
+  return telemetry;
+}
