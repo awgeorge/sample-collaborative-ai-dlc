@@ -228,7 +228,7 @@ export const createCollaborationServer = ({
         if (route.remote) {
           // A stale member view must produce a retry, not an unbounded proxy
           // chain. The next client reconnect re-resolves the owner.
-          if (routed) return reject(socket, 503);
+          if (routed || cluster.singleReplica || !route.remote.address) return reject(socket, 503);
           await proxy(req, socket, head, route.remote, docName, access.payload?.exp);
           return;
         }
@@ -332,7 +332,8 @@ export const createCollaborationServer = ({
       });
     });
     if (cluster) {
-      if (!cluster.address) cluster.address = `ws://127.0.0.1:${server.address().port}`;
+      if (!cluster.singleReplica && !cluster.address)
+        cluster.address = `ws://127.0.0.1:${server.address().port}`;
       try {
         await cluster.start(rooms);
       } catch (error) {

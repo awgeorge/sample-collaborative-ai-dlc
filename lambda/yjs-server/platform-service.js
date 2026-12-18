@@ -9,6 +9,7 @@ export function createPlatformCollaborationServer({
   store,
   secret,
   config,
+  singleReplica = false,
   id,
   address,
   logger = console,
@@ -17,9 +18,13 @@ export function createPlatformCollaborationServer({
 }) {
   if (!platform.identity || !store || !config.clusterEnabled)
     throw new Error('Identity, persistent storage and clustered ownership are required');
-  if (!allowLoopback) validateOwnerAddress(address);
+  // Container Apps can briefly overlap revisions. Keep unique process IDs and
+  // durable leases, but never advertise a replica or forward client credentials.
+  if (singleReplica && (id !== undefined || address !== undefined))
+    throw new Error('Single-replica mode cannot use a fixed identity or peer address');
+  if (!singleReplica && !allowLoopback) validateOwnerAddress(address);
   const access = createCollaborationAccess(platform, { secret });
-  const cluster = new ClusterCoordinator({ store, id, address, logger });
+  const cluster = new ClusterCoordinator({ store, id, address, singleReplica, logger });
   return createCollaborationServer({
     config,
     cluster,

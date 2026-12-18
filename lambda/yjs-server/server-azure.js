@@ -14,10 +14,10 @@ const options = azurePlatformConfiguration({
   AZURE_CONTROL_CLIENT_ID: process.env.AZURE_YJS_CLIENT_ID,
 });
 const config = readConfig();
+const singleReplica = process.env.YJS_SINGLE_REPLICA === 'true';
 if (
   !options.collaboration ||
-  !process.env.YJS_INSTANCE_ID ||
-  !process.env.YJS_ADVERTISE_ADDRESS ||
+  (!singleReplica && (!process.env.YJS_INSTANCE_ID || !process.env.YJS_ADVERTISE_ADDRESS)) ||
   !process.env.YJS_BIND_HOST ||
   !config.clusterEnabled
 )
@@ -48,6 +48,7 @@ try {
     platform,
     config,
     secret,
+    singleReplica,
     id: process.env.YJS_INSTANCE_ID,
     address: process.env.YJS_ADVERTISE_ADDRESS,
     telemetry,

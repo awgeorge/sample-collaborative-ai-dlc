@@ -76,14 +76,15 @@ const user = async (name) => {
     .sign(privateKey);
   return { ...(await platform.identity.validateAccessToken(jwt)), jwt };
 };
-const start = async (telemetry) => {
+const start = async (telemetry, singleReplica = false) => {
   const server = createPlatformCollaborationServer({
     telemetry,
     platform,
     store: new PostgresStore({ pool, blobs: platform.blobs }),
     secret,
-    id: randomUUID(),
-    allowLoopback: true,
+    singleReplica,
+    id: singleReplica ? undefined : randomUUID(),
+    allowLoopback: !singleReplica,
     config: {
       ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
       port: 0,
@@ -138,7 +139,7 @@ it('syncs two authenticated members, denies viewers and revoked members, and res
   await platform.knowledge.ensureIntent({ projectId, intentId: meta.intentId, title: 'Draft' });
   const scope = { projectId, intentId: meta.intentId };
   const document = `intent-draft-${meta.intentId}`;
-  const server = await start();
+  const server = await start(undefined, true);
   const a = await join(server, document, owner, scope);
   const b = await join(server, document, member, scope);
   a.doc.getText('title').insert(0, 'Owner contribution. ');
@@ -177,11 +178,14 @@ it('syncs two authenticated members, denies viewers and revoked members, and res
   await expect.poll(() => readOnly.ws.readyState).toBe(3);
   expect(readOnly.doc.getText('title').toString()).not.toContain('Private edit after removal.');
   agreed = a.doc.getText('title').toString();
+  // A new revision must refuse connections to a live owner, then recover the
+  // same durable draft once the old revision has drained.
+  const restarted = await start(undefined, true);
+  await expect(join(restarted, document, owner, scope)).rejects.toThrow(/503/);
   a.close();
   b.close();
   readOnly.close();
   await server.close();
-  const restarted = await start();
   const recovered = await join(restarted, document, owner, scope);
   expect(recovered.doc.getText('title').toString()).toBe(agreed);
   await recovered.flush();
