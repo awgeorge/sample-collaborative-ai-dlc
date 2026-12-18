@@ -3,6 +3,7 @@ vi.mock('@/contexts/SpacePermissionsContext', () => ({
 }));
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Mock } from 'vitest';
+import * as Y from 'yjs';
 import { render, screen } from '@/test/query';
 import userEvent from '@testing-library/user-event';
 import {
@@ -37,37 +38,13 @@ vi.mock('@/contexts/IntentContext', () => ({
 vi.mock('@/hooks/useIntentGraph', () => ({
   useIntentGraph: () => ({ itemsByArtifact: new Map(), getNeighbors: () => [] }),
 }));
-// A minimal in-memory stand-in for the Y.Text the feedback box binds to: enough
-// of observe / toString / insert / delete for the component's own diff-apply path.
-const fakeYDoc = () => {
-  const observers = new Set<() => void>();
-  let value = '';
-  const text = {
-    toString: () => value,
-    observe: (fn: () => void) => observers.add(fn),
-    unobserve: (fn: () => void) => observers.delete(fn),
-    insert: (index: number, chunk: string) => {
-      value = value.slice(0, index) + chunk + value.slice(index);
-    },
-    delete: (index: number, length: number) => {
-      value = value.slice(0, index) + value.slice(index + length);
-    },
-  };
-  return {
-    getText: () => text,
-    transact: (fn: () => void) => {
-      fn();
-      for (const observer of observers) observer();
-    },
-  };
-};
-// One doc per test, not per render: a fresh instance on every render would drop
-// the observers the component registered and silently reset the text.
-let sharedDoc = fakeYDoc();
+// Keep a real Y.Text across renders, including persisted-state hydration.
+let sharedDoc: Y.Doc;
+let synced: boolean;
 vi.mock('@/hooks/useYjsDocument', () => ({
   useYjsDocument: () => ({
     doc: sharedDoc,
-    synced: true,
+    synced,
     awareness: null,
     remoteUsers: new Map(),
   }),
@@ -138,9 +115,30 @@ const renderPanel = (
 
 beforeEach(() => {
   vi.clearAllMocks();
-  sharedDoc = fakeYDoc();
+  sharedDoc = new Y.Doc();
+  synced = true;
   Object.assign(access, { edit: true, decide: true });
   Object.assign(uploads, { files: [], attachmentIds: [], busy: false });
+});
+
+it('keeps stage decisions from silently dropping shared feedback during recovery', () => {
+  synced = false;
+  renderPanel(gate({ draftFeedback: 'Unrecovered feedback' }));
+  expect(screen.getByText(/Waiting for shared feedback/)).toBeVisible();
+  expect(screen.getByRole('button', { name: /Approve/i })).toBeDisabled();
+  expect(screen.getByRole('button', { name: /Request changes/i })).toBeDisabled();
+});
+
+it('restores a pending hosted review and submits its current shared feedback', async () => {
+  renderPanel(gate({ draftFeedback: 'Clarify the edge case' }));
+  const input = screen.getByLabelText('Feedback for approval or changes');
+  expect(input).toHaveValue('Clarify the edge case');
+  await userEvent.type(input, ' in the diagram');
+  await userEvent.click(screen.getByRole('button', { name: /Request changes/i }));
+  expect(onAnswer).toHaveBeenCalledWith(expect.anything(), {
+    status: 'rejected',
+    answer: { decision: 'request-changes', feedback: 'Clarify the edge case in the diagram' },
+  });
 });
 
 it.each(['approve', 'request-changes'])(

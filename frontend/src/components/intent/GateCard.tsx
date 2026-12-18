@@ -130,7 +130,9 @@ export function GateCard({
       intentId,
       humanTaskId: gate.humanTaskId,
       userName,
+      draftFeedback: cannotEdit ? undefined : gate.draftFeedback,
       enabled:
+        gate.kind !== 'validation' &&
         gate.status === 'pending' &&
         Array.isArray(gate.options) &&
         gate.options.some((opt) => typeof opt === 'string' && /^request-changes/i.test(opt)),
@@ -348,7 +350,11 @@ export function GateCard({
               {options.length > 0 ? (
                 options.map((opt) => (
                   <Button
-                    disabled={optionDisabled(opt) || (supportsAttachments && upload.busy)}
+                    disabled={
+                      optionDisabled(opt) ||
+                      (supportsAttachments && upload.busy) ||
+                      (gate.draftFeedback !== undefined && /^request-changes/i.test(opt) && !synced)
+                    }
                     key={opt}
                     size="sm"
                     variant={engineGateStatusFor(opt) === 'rejected' ? 'outline' : 'default'}

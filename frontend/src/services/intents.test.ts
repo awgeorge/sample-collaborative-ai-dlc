@@ -3,12 +3,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const get = vi.fn();
 const getBlob = vi.fn();
 const post = vi.fn();
+const put = vi.fn();
 const del = vi.fn();
 vi.mock('./api', () => ({
   api: {
     get: (...a: unknown[]) => get(...a),
     getBlob: (...a: unknown[]) => getBlob(...a),
     post: (...a: unknown[]) => post(...a),
+    put: (...a: unknown[]) => put(...a),
     delete: (...a: unknown[]) => del(...a),
   },
 }));
@@ -19,6 +21,7 @@ describe('intentsService request paths', () => {
   beforeEach(() => {
     get.mockReset().mockResolvedValue([]);
     post.mockReset().mockResolvedValue({});
+    put.mockReset().mockResolvedValue({});
     del.mockReset().mockResolvedValue(undefined);
   });
 
@@ -72,6 +75,14 @@ describe('intentsService request paths', () => {
     expect(get).toHaveBeenLastCalledWith(
       '/projects/p1/intents/i1/attachments?download=a%2Fb&preview=true',
     );
+  });
+
+  it('saves feedback to the same draft route without answering the review', async () => {
+    await intentsService.saveGateDraft('p1', 'i1', 'h1', { feedback: 'Review text' });
+    expect(put).toHaveBeenCalledWith('/projects/p1/intents/i1/gates/h1/draft', {
+      feedback: 'Review text',
+    });
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('get / create / start / answerGate', async () => {

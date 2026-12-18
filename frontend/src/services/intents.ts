@@ -467,6 +467,8 @@ export interface IntentGate {
   questions: string | null;
   // The shared, unsubmitted answer to a pending question. Null once answered.
   draftAnswer?: DraftAnswer | null;
+  // Omitted unless this pending review accepts shared feedback backups.
+  draftFeedback?: string | null;
   answer: unknown;
   answeredBy: string | null;
   answeredByName?: string | null;
@@ -1601,8 +1603,13 @@ export const intentsService = {
       `/projects/${projectId}/intents/${intentId}/gates/${humanTaskId}/answer`,
       input,
     ),
-  // Save the shared, unsubmitted answer to a pending question.
-  saveGateDraft: (projectId: string, intentId: string, humanTaskId: string, draft: DraftAnswer) =>
+  // Save editor state without answering the gate.
+  saveGateDraft: (
+    projectId: string,
+    intentId: string,
+    humanTaskId: string,
+    draft: DraftAnswer | { feedback: string },
+  ) =>
     api.put<IntentGate>(
       `/projects/${projectId}/intents/${intentId}/gates/${humanTaskId}/draft`,
       draft,
