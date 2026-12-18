@@ -455,7 +455,7 @@ export function createIntentSections({
       });
       delete lane.callback;
       const message = gate.answer?.freeText ?? gate.answer?.feedback ?? gate.answer?.reason;
-      lane.feedback = typeof message === 'string' ? message.slice(0, 16384) : null;
+      lane.feedback = typeof message === 'string' ? message : null;
     }
     run.checkpoint = section.batchBase ?? section.base;
   }

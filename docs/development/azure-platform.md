@@ -1158,7 +1158,8 @@ request-changes answer. An eligible pending gate returns `draftFeedback`,
 initially `null`. Omission keeps older hosts on their existing Yjs path.
 
 A listener restart preserves the pending gate. Saving feedback never wakes
-the worker. Only the submitted answer supplies revision guidance. A stage
+the worker. Only the submitted answer supplies revision guidance. Skeleton and
+batch revisions deliver the complete accepted feedback to each affected lane. A stage
 approval can also include guidance. Approving a skeleton or batch discards
 its unsubmitted feedback. A revision receives a new gate and room.
 Submission, cancellation and rewind retire affected drafts and fence late

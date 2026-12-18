@@ -28,6 +28,7 @@ import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { loadIntentPlan } from '../intent-workflow.js';
 import { intentGitBranch } from '../intent-github.js';
 
+import { GATE_ANSWER_MAX_BYTES, gateAnswerBytes } from '../../gate-answer.js';
 import { artifact } from './artifact-fixture.js';
 import { createIntentCopilotAuthorization } from '../postgres/intent-copilot.js';
 import { gatewayPolicyDigest } from '../../gateway-grant.js';
@@ -2114,6 +2115,42 @@ it('authorizes the hosted section and lane gates against their own pinned identi
   expect((await review.read()).answer).toEqual({ decision: 'approve' });
   expect((await room(batch)).read).toBe(false);
 });
+
+it.each(['skeleton', 'batch'])(
+  'passes all accepted %s feedback to every revised lane',
+  async (kind) => {
+    const f = await hostedLanes();
+    await f.answer('approve', 'a');
+    if (kind === 'batch') {
+      await f.answer('approve');
+      await f.answer('gated');
+      for (let i = 0; i < 2; i++) {
+        await Promise.all(f.dispatch.mock.calls.slice(-2).map(([call]) => f.complete(call)));
+        await f.drive();
+      }
+      await f.answer('approve', 'b');
+      await f.answer('approve', 'c');
+    }
+    const review = editorFor(f, (await f.pending()).humanTaskId);
+    // The former slice split the surrogate pair at UTF-16 position 16,384.
+    const answer = { decision: 'request-changes', feedback: 'x'.repeat(16383) + '🚀追加の指示' };
+    answer.feedback += 'a'.repeat(GATE_ANSWER_MAX_BYTES - gateAnswerBytes(answer));
+    const submit = (feedback) =>
+      f.call(review.path + '/answer', 'POST', {
+        status: 'rejected',
+        answer: { ...answer, feedback },
+      });
+    expect((await submit(answer.feedback + '!')).status).toBe(400);
+    expect((await submit(answer.feedback)).status).toBe(200);
+    const before = f.dispatch.mock.calls.length;
+    await f.drive();
+    const retries = f.dispatch.mock.calls.slice(before).map(([call]) => call);
+    expect(retries.map((call) => call.stage.unitSlug)).toEqual(
+      kind === 'batch' ? ['b', 'c'] : ['a'],
+    );
+    for (const call of retries) expect(call.retry.guidance).toBe(answer.feedback);
+  },
+);
 
 it('redelivers only submitted skeleton feedback and starts a fresh review after revision', async () => {
   const f = await hostedLanes();
