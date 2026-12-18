@@ -1,3 +1,4 @@
+import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
 import { intentSessionLimit } from '../intent-session.js';
@@ -5,18 +6,18 @@ import { buildApprovalGuidance } from '../../approval-guidance.js';
 import { intentKey, intentScope } from '../intent-workflow.js';
 import { transaction } from './database.js';
 
-export function dispatchFor(run, stage) {
+export function dispatchFor(run, stage, cursor = run) {
   return {
     scope: run.scope,
     stage,
     ownership: {
       orchestratorRunId: run.scope.orchestratorRunId,
       stageInstanceId: stage.stageInstanceId,
-      stageCallbackId: run.callback,
+      stageCallbackId: cursor.callback,
     },
-    validationRound: run.round,
-    resumeHumanTaskId: run.resumeHumanTaskId ?? null,
-    idempotencyKey: intentKey(run.scope, run.callback),
+    validationRound: cursor.round,
+    resumeHumanTaskId: cursor.resumeHumanTaskId ?? null,
+    idempotencyKey: intentKey(run.scope, cursor.callback),
   };
 }
 
@@ -28,54 +29,60 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
   function accept(dispatch, profile) {
     const scope = intentScope(dispatch.scope);
     requireIdentifier(profile, 'profile');
-    return current(scope, async ({ db, run, stage, row }) => {
-      if (
-        !run.callback ||
-        row.callbackClosed ||
-        !isDeepStrictEqual(dispatch, dispatchFor(run, stage)) ||
-        (run.workerProfile && run.workerProfile !== profile)
-      )
-        throw conditionalFailure();
-      const executionId = scope.intentId;
-      const sk = 'INTENT_JOB#' + dispatch.idempotencyKey;
-      const existing = await read(executionId, sk, db);
-      if (existing) {
-        if (existing.profile !== profile) throw conditionalFailure();
+    return current(
+      scope,
+      async ({ db, run, cursor, stage, row }) => {
+        if (
+          !cursor.callback ||
+          row.callbackClosed ||
+          !isDeepStrictEqual(dispatch, dispatchFor(run, stage, cursor)) ||
+          (run.workerProfile && run.workerProfile !== profile)
+        )
+          throw conditionalFailure();
+        const executionId = scope.intentId;
+        const sk = 'INTENT_JOB#' + dispatch.idempotencyKey;
+        const existing = await read(executionId, sk, db);
+        if (existing) {
+          if (existing.profile !== profile) throw conditionalFailure();
+          return { accepted: true };
+        }
+        if (cursor.dispatched || ((cursor.index || cursor.resumeHumanTaskId) && !cursor.checkpoint))
+          throw conditionalFailure();
+        if (
+          cursor.resumeHumanTaskId &&
+          (!cursor.checkpoint.cliSessionId ||
+            cursor.checkpoint.stageInstanceId !== stage.stageInstanceId ||
+            cursor.checkpoint.cli !== row.cli ||
+            cursor.checkpoint.cliSessionId !== row.cliSessionId)
+        )
+          throw conditionalFailure();
+        const now = clock();
+        cursor.dispatched = true;
+        await put(db, { ...run, workerProfile: profile });
+        await put(
+          db,
+          {
+            executionId,
+            sk,
+            scope,
+            profile,
+            sessionId: ids(),
+            objectId: ids(),
+            grantId: ids(),
+            stageId: stage.stageId,
+            ...(stage.unitSlug && { unitSlug: stage.unitSlug, sectionIndex: stage.sectionIndex }),
+            callback: cursor.callback,
+            issuedAt: now,
+            deadline: later(now, 3600000),
+            state: 'queued',
+            availableAt: now,
+          },
+          true,
+        );
         return { accepted: true };
-      }
-      if (run.dispatched || ((run.index || run.resumeHumanTaskId) && !run.checkpoint))
-        throw conditionalFailure();
-      if (
-        run.resumeHumanTaskId &&
-        (!run.checkpoint.cliSessionId ||
-          run.checkpoint.stageInstanceId !== stage.stageInstanceId ||
-          run.checkpoint.cli !== row.cli ||
-          run.checkpoint.cliSessionId !== row.cliSessionId)
-      )
-        throw conditionalFailure();
-      const now = clock();
-      await put(db, { ...run, workerProfile: profile, dispatched: true });
-      await put(
-        db,
-        {
-          executionId,
-          sk,
-          scope,
-          profile,
-          sessionId: ids(),
-          objectId: ids(),
-          grantId: ids(),
-          stageId: stage.stageId,
-          callback: run.callback,
-          issuedAt: now,
-          deadline: later(now, 3600000),
-          state: 'queued',
-          availableAt: now,
-        },
-        true,
-      );
-      return { accepted: true };
-    });
+      },
+      dispatch.ownership.stageCallbackId,
+    );
   }
 
   function claim(profile) {
@@ -120,26 +127,28 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       const job = await locked(db, ticket);
       if (job.state === 'stopping') return { job };
       if (!run || run.workerProfile !== job.profile) throw conditionalFailure();
+      const cursor = cursorFor(run, job.callback);
       if (
         meta.orchestratorRunId !== job.scope.orchestratorRunId ||
-        run.callback !== job.callback ||
+        cursor?.callback !== job.callback ||
         !['RUNNING', 'WAITING'].includes(meta.status)
       ) {
         return { job: await put(db, { ...job, state: 'stopping' }) };
       }
-      const stage = run.plan.stages[run.index];
+      const stage = stageFor(run, cursor);
       const row = await read(job.executionId, 'STAGE#' + stage.stageInstanceId, db);
       if (
         row?.stageCallbackId !== job.callback ||
         row.orchestratorRunId !== meta.orchestratorRunId ||
         row.callbackClosed ||
-        row.attempt !== (run.attempt ?? 0) ||
+        row.attempt !== (cursor.attempt ?? 0) ||
         row.stageId !== job.stageId ||
-        row.unitSlug != null
+        !sameLane(row, job) ||
+        !sameLane(row, stageFor(run, cursor))
       )
         throw conditionalFailure();
       if (failed || clock() >= job.deadline) {
-        await abort({ db, meta, stage, run }, 'FAILED');
+        await abort({ db, meta, stage, run, cursor }, 'FAILED');
         return { job: await put(db, { ...job, state: 'stopping' }) };
       }
       if (probe) {
@@ -169,7 +178,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         return { job: await put(db, { ...job, state: 'sent', challenge, claimHash }) };
       }
       let approvalGuidance;
-      if (job.state === 'queued' && run.index > 0) {
+      if (job.state === 'queued' && cursor.index > 0) {
         const records = (
           await db.query(
             "SELECT data FROM process_records WHERE execution_id=$1 AND (record_key LIKE 'STAGE#%' OR record_key LIKE 'HUMAN#%') ORDER BY record_key",
@@ -188,14 +197,14 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         job,
         approvalGuidance,
         meta,
-        dispatch: dispatchFor(run, stage),
-        checkpoint: run.checkpoint,
-        validationGateId: run.validationGateId,
+        dispatch: dispatchFor(run, stage, cursor),
+        checkpoint: cursor.checkpoint,
+        validationGateId: cursor.validationGateId,
       };
     });
   }
 
-  async function seal(db, run, row, { ticket, checkpoint }) {
+  async function seal(db, run, cursor, row, { ticket, checkpoint }) {
     const job = await locked(db, ticket);
     requireFields(checkpoint, [
       'ref',
@@ -209,7 +218,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     if (
       job.state !== 'sent' ||
       job.deadline <= clock() ||
-      job.callback !== run.callback ||
+      job.callback !== cursor.callback ||
       !isDeepStrictEqual(run.scope, job.scope) ||
       run.workerProfile !== job.profile ||
       !checkpoint.ref ||
@@ -218,22 +227,24 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
       !job.reservation ||
       job.reservation.sha256 !== checkpoint.sha256 ||
       job.reservation.bytes !== checkpoint.bytes ||
-      row.attempt !== (run.attempt ?? 0) ||
+      row.attempt !== (cursor.attempt ?? 0) ||
       row.stageId !== job.stageId ||
-      row.unitSlug != null ||
-      checkpoint.dispatchId !== intentKey(run.scope, run.callback) ||
+      !sameLane(row, job) ||
+      !sameLane(row, stageFor(run, cursor)) ||
+      checkpoint.dispatchId !== intentKey(run.scope, cursor.callback) ||
       checkpoint.stageInstanceId !== row.stageInstanceId ||
       checkpoint.cliSessionId !== (row.cliSessionId ?? null) ||
       (checkpoint.cliSessionId && checkpoint.cli !== row.cli) ||
-      (run.resumeHumanTaskId &&
-        (checkpoint.cliSessionId !== run.checkpoint.cliSessionId ||
-          checkpoint.cli !== run.checkpoint.cli)) ||
+      (cursor.resumeHumanTaskId &&
+        (checkpoint.cliSessionId !== cursor.checkpoint.cliSessionId ||
+          checkpoint.cli !== cursor.checkpoint.cli)) ||
       (!checkpoint.cliSessionId &&
         (row.state === 'WAITING_FOR_HUMAN' ||
-          run.plan.stages[run.index].humanValidation === 'required'))
+          run.plan.stages[cursor.index].humanValidation === 'required'))
     )
       throw conditionalFailure();
-    await put(db, { ...run, checkpoint });
+    cursor.checkpoint = checkpoint;
+    await put(db, run);
     await put(db, { ...job, checkpoint, state: 'stopping' });
   }
 

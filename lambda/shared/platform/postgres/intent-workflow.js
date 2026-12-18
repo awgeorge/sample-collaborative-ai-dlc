@@ -1,3 +1,4 @@
+import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import {
@@ -228,42 +229,55 @@ export function createIntentWorkflowRepository({
 
   // One execution lock serializes callbacks, gate actions and cursor changes.
   // A superseded host can finish its own history but cannot touch its successor.
-  const current = (scope, work) =>
+  const current = (scope, work, callback) =>
     transaction(pool, async (db) => {
       const { meta, run } = await load(db, scope);
       if (!run) throw conditionalFailure();
       if (meta.orchestratorRunId !== scope.orchestratorRunId) return { state: 'SUPERSEDED' };
       if (terminal.includes(meta.status)) return { state: meta.status };
-      const stage = run.plan.stages[run.index];
-      const row = await read(scope.intentId, 'STAGE#' + stage.stageInstanceId, db);
-      if (
-        run.callback &&
-        (row?.stageCallbackId !== run.callback ||
-          row.orchestratorRunId !== scope.orchestratorRunId ||
-          row.attempt !== (run.attempt ?? 0) ||
-          row.stageId !== stage.stageId ||
-          row.stageInstanceId !== stage.stageInstanceId ||
-          row.unitSlug != null)
-      )
-        throw conditionalFailure('Intent stage changed');
-      return work({ db, meta, run, stage, row });
+      const context = { db, meta, run };
+      if (run.section && !callback) return work(context);
+      const cursor = cursorFor(run, callback);
+      if (!cursor) return running;
+      return work(await loadCursor(context, cursor));
     });
 
-  async function claim({ db, meta, run }, previous, resumeHumanTaskId) {
-    const stage = run.plan.stages[run.index];
+  async function loadCursor(context, cursor) {
+    const { db, run } = context;
+    const { scope } = run;
+    const stage = stageFor(run, cursor);
+    const row = await read(scope.intentId, 'STAGE#' + stage.stageInstanceId, db);
+    if (
+      cursor.callback &&
+      (row?.stageCallbackId !== cursor.callback ||
+        row.orchestratorRunId !== scope.orchestratorRunId ||
+        row.attempt !== (cursor.attempt ?? 0) ||
+        row.stageId !== stage.stageId ||
+        row.stageInstanceId !== stage.stageInstanceId ||
+        !sameLane(stage, row))
+    )
+      throw conditionalFailure('Intent stage changed');
+    return { ...context, cursor, stage, row };
+  }
+
+  async function claim({ db, meta, run, cursor = run }, previous, resumeHumanTaskId) {
+    const stage = stageFor(run, cursor);
     const { stageId, stageInstanceId, phase } = stage;
     const { executionId, orchestratorRunId } = meta;
     const callback = ids();
     // Reset rows are installed by the rewind transaction. Only its own
     // controller may claim them, once, with a fresh callback.
     const reset =
-      !previous && run.predecessor ? await read(executionId, 'STAGE#' + stageInstanceId, db) : null;
+      !previous && (run.predecessor || cursor.slug)
+        ? await read(executionId, 'STAGE#' + stageInstanceId, db)
+        : null;
     if (
       reset &&
       (reset.state !== 'PENDING' ||
         reset.stageCallbackId ||
         reset.orchestratorRunId !== orchestratorRunId ||
         reset.stageId !== stageId ||
+        !sameLane(stage, reset) ||
         !Number.isSafeInteger(reset.attempt) ||
         reset.attempt < 1)
     )
@@ -271,7 +285,15 @@ export function createIntentWorkflowRepository({
     const row =
       previous ??
       reset ??
-      buildStageRow({ executionId, stageId, stageInstanceId, phase, now: clock() });
+      buildStageRow({
+        executionId,
+        stageId,
+        stageInstanceId,
+        phase,
+        unitSlug: stage.unitSlug,
+        sectionIndex: stage.sectionIndex,
+        now: clock(),
+      });
     // A revision needs fresh worker success. Keep the same attempt,
     // conversation and wait accounting, but clear the previous outcome.
     if (row.state === 'SUCCEEDED')
@@ -290,7 +312,9 @@ export function createIntentWorkflowRepository({
       { ...row, orchestratorRunId, stageCallbackId: callback, callbackClosed: false },
       !previous && !reset,
     );
-    await put(db, { ...run, callback, attempt: row.attempt, resumeHumanTaskId, dispatched: false });
+    Object.assign(cursor, { callback, attempt: row.attempt, resumeHumanTaskId, dispatched: false });
+    await put(db, run);
+    if (cursor.slug) return running;
     await saveMeta(db, {
       ...meta,
       status: 'RUNNING',
@@ -316,6 +340,7 @@ export function createIntentWorkflowRepository({
     const callback = requireIdentifier(result.stageCallbackId, 'stageCallbackId');
     return transaction(pool, async (db) => {
       const { meta, run } = await load(db, scope);
+      const cursor = cursorFor(run, callback);
       const sk = 'INTENT_RESULT#' + intentKey(scope, callback);
       const saved = await read(scope.intentId, sk, db);
       if (!receipt && saved && isDeepStrictEqual(saved.result, result)) return { accepted: true };
@@ -325,8 +350,8 @@ export function createIntentWorkflowRepository({
         !run ||
         meta.orchestratorRunId !== scope.orchestratorRunId ||
         !['RUNNING', 'WAITING'].includes(meta.status) ||
-        run.callback !== callback ||
-        result.stageInstanceId !== run.plan.stages[run.index].stageInstanceId ||
+        cursor?.callback !== callback ||
+        result.stageInstanceId !== stageFor(run, cursor).stageInstanceId ||
         !['SUCCEEDED', 'FAILED', 'WAITING_FOR_HUMAN'].includes(result.state)
       )
         throw conditionalFailure();
@@ -335,17 +360,19 @@ export function createIntentWorkflowRepository({
       if (
         row?.stageCallbackId !== callback ||
         row.orchestratorRunId !== meta.orchestratorRunId ||
-        row.attempt !== (run.attempt ?? 0) ||
+        row.attempt !== (cursor.attempt ?? 0) ||
+        !sameLane(row, stageFor(run, cursor)) ||
         row.state !== result.state ||
         row.callbackClosed ||
         (parked
-          ? meta.status !== 'WAITING' ||
-            !row.pendingHumanTaskId ||
-            meta.pendingHumanTaskId !== row.pendingHumanTaskId
+          ? !row.pendingHumanTaskId ||
+            (cursor.slug
+              ? meta.status !== 'RUNNING' || meta.pendingHumanTaskId
+              : meta.status !== 'WAITING' || meta.pendingHumanTaskId !== row.pendingHumanTaskId)
           : meta.status !== 'RUNNING' || row.pendingHumanTaskId || meta.pendingHumanTaskId)
       )
         throw conditionalFailure();
-      if (receipt) await seal(db, run, row, receipt);
+      if (receipt) await seal(db, run, cursor, row, receipt);
       await put(db, { ...row, callbackClosed: true });
       await put(db, { executionId: scope.intentId, sk, result }, true);
       await signal(db, scope, 'intent-stage-completed', callback);
@@ -422,10 +449,10 @@ export function createIntentWorkflowRepository({
   }
 
   async function inspect(context) {
-    const { db, meta, run, row, stage } = context;
+    const { db, meta, run, cursor, row, stage } = context;
     await checkEditWindow(db, meta);
     const { executionId, orchestratorRunId } = meta;
-    if (!run.callback) {
+    if (!cursor.callback) {
       if (meta.status !== 'CREATED') throw conditionalFailure();
       if (!run.predecessor)
         for (const skipped of run.plan.skippedStages)
@@ -439,7 +466,7 @@ export function createIntentWorkflowRepository({
     if (!['RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
     const { stageInstanceId } = stage;
     if (!row.callbackClosed)
-      return run.dispatched ? waiting : { dispatch: dispatchFor(run, stage) };
+      return cursor.dispatched ? waiting : { dispatch: dispatchFor(run, stage, cursor) };
     if (row.state === 'FAILED') return finish(context, 'FAILED', 'Stage failed');
     const task = {
       executionId,
@@ -447,20 +474,25 @@ export function createIntentWorkflowRepository({
       intentId: meta.intentId,
       orchestratorRunId,
       stageInstanceId,
+      ...(cursor.slug && { unitSlug: cursor.slug, sectionIndex: stage.sectionIndex }),
     };
     if (row.state === 'WAITING_FOR_HUMAN')
       return {
-        question: { ...task, humanTaskId: row.pendingHumanTaskId, stageCallbackId: run.callback },
+        question: {
+          ...task,
+          humanTaskId: row.pendingHumanTaskId,
+          stageCallbackId: cursor.callback,
+        },
       };
     if (row.state !== 'SUCCEEDED') throw conditionalFailure();
     const { result } = await read(
       executionId,
-      'INTENT_RESULT#' + intentKey(run.scope, run.callback),
+      'INTENT_RESULT#' + intentKey(run.scope, cursor.callback),
       db,
     );
     const validation = {
-      stageCallbackId: run.callback,
-      validationRound: run.round,
+      stageCallbackId: cursor.callback,
+      validationRound: cursor.round,
       policy: stage.policy ?? {},
       outputArtifacts: stage.outputArtifacts,
       sensors: stage.sensors,
@@ -472,11 +504,11 @@ export function createIntentWorkflowRepository({
       return {
         gate: {
           ...task,
-          humanTaskId: 'validation-' + intentKey(run.scope, run.callback),
+          humanTaskId: 'validation-' + intentKey(run.scope, cursor.callback),
           attempt: row.attempt,
         },
         validation,
-        nextStageId: run.plan.stages[run.index + 1]?.stageId ?? null,
+        nextStageId: run.plan.stages[cursor.index + 1]?.stageId ?? null,
         stageId: stage.stageId,
       };
     if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId) throw conditionalFailure();
@@ -518,12 +550,19 @@ export function createIntentWorkflowRepository({
     if (action.dispatch) {
       const ack = await dispatch(action.dispatch);
       if (ack?.accepted !== true) throw new Error('Intent stage dispatch not acknowledged');
-      return current(scope, async ({ db, run, row }) => {
-        if (run.callback !== action.dispatch.ownership.stageCallbackId || row.callbackClosed)
-          return running;
-        if (!run.dispatched) await put(db, { ...run, dispatched: true });
-        return waiting;
-      });
+      return current(
+        scope,
+        async ({ db, run, cursor, row }) => {
+          if (cursor.callback !== action.dispatch.ownership.stageCallbackId || row.callbackClosed)
+            return running;
+          if (!cursor.dispatched) {
+            cursor.dispatched = true;
+            await put(db, run);
+          }
+          return cursor.slug ? running : waiting;
+        },
+        action.dispatch.ownership.stageCallbackId,
+      );
     }
     const { gate, question, validation, nextStageId, stageId } = action;
     if (gate) {
@@ -531,6 +570,7 @@ export function createIntentWorkflowRepository({
         await activities.openEngineGate({
           ...gate,
           kind: 'validation',
+          ...(gate.unitSlug && { laneGate: true }),
           prompt: 'Review ' + stageId,
           validation,
           nextStageId,
@@ -539,18 +579,22 @@ export function createIntentWorkflowRepository({
         if (error.code !== 'CONDITION_FAILED') throw error;
         // Only fail on reproducibly invalid evidence for this closed leg.
         // A concurrent gate, resume or cancellation takes precedence.
-        return current(scope, async (context) => {
-          const { run, db, meta, row } = context;
-          if (run.callback !== validation.stageCallbackId) return running;
-          if (
-            meta.status !== 'RUNNING' ||
-            meta.pendingHumanTaskId ||
-            !row.callbackClosed ||
-            (await read(scope.intentId, 'HUMAN#' + gate.humanTaskId, db))
-          )
-            throw error;
-          return checkCompletion(context, { ...gate, validation }, error);
-        });
+        return current(
+          scope,
+          async (context) => {
+            const { cursor, db, meta, row } = context;
+            if (cursor.callback !== validation.stageCallbackId) return running;
+            if (
+              meta.status !== 'RUNNING' ||
+              meta.pendingHumanTaskId ||
+              !row.callbackClosed ||
+              (await read(scope.intentId, 'HUMAN#' + gate.humanTaskId, db))
+            )
+              throw error;
+            return checkCompletion(context, { ...gate, validation }, error);
+          },
+          validation.stageCallbackId,
+        );
       }
     }
     const { attempt: _attempt, ...task } = gate ?? question;
@@ -564,19 +608,23 @@ export function createIntentWorkflowRepository({
         revise = true;
       } else if (answer.gate.learningsRitual) await activities.recordGateLearning(gate);
     }
-    return current(scope, async (context) => {
-      const { meta, run, row, db } = context;
-      if (run.callback !== (validation ?? question).stageCallbackId) return running;
-      if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId || !row.callbackClosed)
-        throw conditionalFailure();
-      await checkEditWindow(db, meta);
-      if (gate && !revise) return advance(context);
-      if (revise) {
-        run.round++;
-        run.validationGateId = task.humanTaskId;
-      }
-      return claim(context, row, task.humanTaskId);
-    });
+    return current(
+      scope,
+      async (context) => {
+        const { meta, cursor, row, db } = context;
+        if (cursor.callback !== (validation ?? question).stageCallbackId) return running;
+        if (meta.status !== 'RUNNING' || meta.pendingHumanTaskId || !row.callbackClosed)
+          throw conditionalFailure();
+        await checkEditWindow(db, meta);
+        if (gate && !revise) return advance(context);
+        if (revise) {
+          cursor.round++;
+          cursor.validationGateId = task.humanTaskId;
+        }
+        return claim(context, row, task.humanTaskId);
+      },
+      (validation ?? question).stageCallbackId,
+    );
   }
 
   const { seal, workers } = createIntentJobs({

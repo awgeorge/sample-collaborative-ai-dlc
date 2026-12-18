@@ -1,3 +1,4 @@
+import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { gatewayPolicyDigest } from '../../gateway-grant.js';
@@ -77,8 +78,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
           (finishPark.has(operation) && meta.status === 'WAITING' && meta.pendingHumanTaskId)
         ) ||
         scope.mode !== 'stage' ||
-        scope.unitSlug ||
-        scope.sectionIndex !== null ||
+        Boolean(scope.unitSlug) !== (scope.sectionIndex !== null) ||
         !stageCallbackId ||
         !orchestratorRunId ||
         meta.projectId !== scope.projectId ||
@@ -96,15 +96,16 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
           )
         ).rows[0]?.data;
       const run = await read('INTENT#' + orchestratorRunId);
+      const cursor = cursorFor(run, stageCallbackId);
       if (
         !run?.copilot ||
-        run.callback !== stageCallbackId ||
+        cursor?.callback !== stageCallbackId ||
         run.scope.projectId !== scope.projectId ||
         run.scope.intentId !== executionId ||
         run.scope.orchestratorRunId !== orchestratorRunId
       )
         throw denied();
-      const stage = run.plan.stages[run.index];
+      const stage = stageFor(run, cursor);
       const row = await read('STAGE#' + stage.stageInstanceId);
       const sk = 'INTENT_JOB#' + intentKey(run.scope, stageCallbackId);
       const job = await read(sk);
@@ -114,9 +115,12 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         row?.stageCallbackId !== stageCallbackId ||
         row.orchestratorRunId !== orchestratorRunId ||
         row.callbackClosed ||
-        row.attempt !== (run.attempt ?? 0) ||
+        row.attempt !== (cursor.attempt ?? 0) ||
         row.stageId !== stage.stageId ||
-        row.unitSlug != null ||
+        !sameLane(row, stage) ||
+        !sameLane(stage, scope) ||
+        !job ||
+        !sameLane(job, stage) ||
         job?.state !== 'sent' ||
         job.reservation ||
         job.profile !== run.workerProfile ||
@@ -150,7 +154,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
           session.stageInstanceId !== stage.stageInstanceId ||
           session.stageAttempt !== row.attempt ||
           session.model !== run.copilot.model ||
-          (stage.policy && session.validationRound !== run.round)
+          (stage.policy && session.validationRound !== cursor.round)
         )
           throw denied();
       } else if (
