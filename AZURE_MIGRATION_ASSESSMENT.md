@@ -46,14 +46,19 @@ uses one document replica and requires capacity and failover measurements.
 
 ### 3. Prove what the worker can deliver
 
-The [governed tool list](lambda/shared/platform/intent-session.js) and
-[gateway](lambda/shared/platform/intent-mcp-http.js) cover questions,
-artifacts, approvals, issue inputs and bounded workspace edits. The plan also
-requires build and test evidence on a representative repository. A general
-project toolchain and managed-environment qualification remain open. Keep
-direct shell and credential access disabled. Define the supported toolchain,
-run checks in isolation against the exact revision and block delivery on
-missing or failed required checks.
+The [governed runner](lambda/agentcore/checks/intent-check-runner.js) supports
+dependency-free TypeScript with synchronous tests. The author can preview
+checks through the [gateway](lambda/shared/platform/intent-mcp-http.js).
+The [controller](lambda/shared/platform/postgres/intent-github.js) verifies
+sealed unit and integrated trees independently before publication. Local
+fixtures cover a failing combined tree, protected tests, lost replies and
+multi-repository recovery.
+
+Qualify this profile on a representative project in the managed pool. Verify
+the evidence against the published Git trees, resource bounds and network
+isolation. Projects needing package installation, custom build scripts or
+other toolchains still require a separately governed profile. Keep shell
+and credential access disabled.
 
 ### 4. Confirm the Azure checks on the PR
 
@@ -68,7 +73,7 @@ GitHub before relying on them as merge checks. They need no cloud credentials.
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | M0–M1 · Compatibility         | [Provider contracts](lambda/shared/platform/contracts.js), [stage rules](lambda/shared/stage-access.js) and shared gate DTOs. Local checks exercised both providers.                                                                           | Finish the call-site and graph-query inventory. Check older AWS replay histories and upgrade fixtures against the supported release versions.                                                                                                                                                                                                                            |
 | M2 · Persistence and identity | [PostgreSQL repositories](lambda/shared/platform/postgres/), [Entra and Blob integration](lambda/shared/platform/azure/) and a separate Terraform root.                                                                                        | Bootstrap least-privilege database roles and schema, qualify Entra guest and role mappings, and account for remaining REST and graph operations.                                                                                                                                                                                                                         |
-| M3 · Hosted execution         | [Controller](lambda/azure-api/intent-controller-host.js), [release-pinned starts](lambda/shared/platform/postgres/intent-workflow.js), checkpoints, gates, cancellation and rewind.                                                            | Close the API binding gap above. Prove a real run survives host loss, credential rotation and duplicate callbacks.                                                                                                                                                                                                                                                       |
+| M3 · Hosted execution         | [Controller](lambda/azure-api/intent-controller-host.js), [release-pinned starts](lambda/shared/platform/postgres/intent-workflow.js), checkpoints, gates, cancellation and rewind.                                                            | Qualify the release binding above. Prove a real run survives host loss, credential rotation and duplicate callbacks.                                                                                                                                                                                                                                                     |
 | M4 · Collaboration            | Persistent shared answers and feedback, scoped files, discussions and managed intent events.                                                                                                                                                   | Qualify private dashboard delivery and the two-user revocation and recovery checks above.                                                                                                                                                                                                                                                                                |
 | M5 · Product coverage         | Parallel lanes, Quorum, [GitHub delivery](lambda/shared/platform/intent-github-delivery.js) and [issue sync](lambda/shared/platform/postgres/intent-tracker.js).                                                                               | [Plan loading](lambda/shared/platform/intent-workflow.js) rejects native execution and per-unit PRs for parallel plans. [Draft setup](lambda/shared/platform/postgres/intent-drafts.js) requires gated autonomy. Qualify multi-repository partial failure and finish or explicitly scope native methodology, managed tools, customer MCP, notifications and maintenance. |
 | M6 · Migration and resilience | [Offline history transfer](lambda/shared/platform/postgres/history-transfer.js) checks target emptiness and identity mappings.                                                                                                                 | For a fresh pilot, preserve existing AWS executions on AWS. Moving historical data would also require a DynamoDB and Neptune exporter, reconciliation and a restore rehearsal. Never import live durable histories as runnable jobs.                                                                                                                                     |

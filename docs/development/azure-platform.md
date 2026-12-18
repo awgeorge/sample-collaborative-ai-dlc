@@ -1404,7 +1404,8 @@ binds one project to one GitHub.com repository and base branch.
     "repo": "example/service",
     "repositoryId": 123,
     "installationId": 456,
-    "baseBranch": "main"
+    "baseBranch": "main",
+    "checks": "typescript-v1"
   }
 ]
 ```
@@ -1418,7 +1419,7 @@ github = {
   app_key_id = "https://example-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
   repositories = [{
     projectId = "example-project", repo = "example/service", repositoryId = 123,
-    installationId = 456, baseBranch = "main"
+    installationId = 456, baseBranch = "main", checks = "typescript-v1"
   }]
 }
 ```
@@ -1456,12 +1457,52 @@ stay local to the workspace. Sensors use conservative file coverage.
 
 **Editing the checkout.** New hosted Copilot plans with a code-generation
 stage (a workspace requirement or a `code-generation-plan` output) require
-a bound GitHub repository. Startup returns `UNSUPPORTED_INTENT_PLAN` without
-one. Artifact-only plans can still run without repositories. The controller
+a GitHub binding with `checks = "typescript-v1"` on **every** repository.
+Startup returns `UNSUPPORTED_INTENT_PLAN` if any profile is missing.
+Artifact-only plans can still run without repositories. On other plans,
+an explicit profile also requires checks for that repository. The controller
 pins `githubWorkspace: 1` on eligible plans. Previously pinned runs retain
 their original tool set, including on recovery. Drain workers and deploy
 the API, controller, gateway and worker together before admitting new runs.
 This needs no schema migration.
+
+**Supported build and tests.** The first profile targets dependency-free
+TypeScript libraries. Use `src/**/*.ts` and `test/**/*.test.ts` with plain
+UTF-8, regular file modes, alphanumeric, underscore or hyphen name components
+and relative `.js` imports. Each test module must directly export at least
+one synchronous zero-argument function named `testName` or `test_name`.
+A passing test returns the boolean `true`. Existing tests must remain intact.
+For example, given `src/sum.ts` exporting `sum`, `test/sum.test.ts` can contain
+
+```ts
+import { sum } from '../src/sum.js';
+
+export function testSum() {
+  return sum(2, 3) === 5;
+}
+```
+
+The controller checks the pinned layout before author dispatch. Markdown,
+text, README, LICENSE, NOTICE and protected workflow files can accompany
+the source. Package manifests, build scripts, repository compiler settings,
+dependencies and other file formats are unsupported. The profile allows up
+to 100 TypeScript files, 128 KiB each, 1 MiB of serialized input per project,
+20 test modules and 200 tests. The worker bundles the compiler and standard
+declarations. It compiles with strict TypeScript targeting ES2022 and runs
+the emitted modules in QuickJS WebAssembly without host APIs. The subprocess
+has a 12-second deadline and a 192 MiB old-space limit. The guest has a
+two-second execution budget, 32 MiB of memory and a 512 KiB stack limit.
+
+Before human validation and publication the controller verifies each sealed
+project in a separate signed, single-use session. The verifier receives source
+files without the conversation, model grant or Git credentials. PostgreSQL
+records a `v2.git.checks` event and a receipt containing the exact tree,
+checkpoint digest, worker version, diff counts, result and passing test count.
+A completed build includes an output digest. Matching evidence can be reused
+for the same run and checkpoint. A lane and its integrated result require
+separate checks. Missing or failed evidence blocks ref updates and PR delivery.
+A lost verification reply can be retried in a fresh session. A failed check
+requires corrected work and a new checkpoint.
 
 Parked work stays in sealed checkpoints. After stage checks and approvals,
 the controller publishes sequential changes and integrates completed units
@@ -2137,10 +2178,16 @@ engine directories and GitHub workflow paths remain off limits. Only the
 controller can publish changes.
 
 If the pinned stage requires plan approval, the author must call
-`request_plan_approval`. Reading is available before approval. Writes and
-deletions require the latest human approval to have been consumed and its
+`request_plan_approval`. Reading is available before approval. Writes,
+deletions and previews require the latest human approval to have been consumed and its
 receipt to match the current stage attempt and revision. This checkpoint
 does not replace final review or sensor checks.
+
+For checked projects, `run_workspace_checks` previews the in-progress
+checkout. Its only argument is `repo`, required for multiple repositories.
+Up to five previews run one at a time per proxy session. They return only
+status and passing test count. The controller always obtains its own evidence
+from the sealed checkpoint.
 
 For jobs with pinned files, authors also get `read_attachment`
 through the private gateway. It takes a manifest ID and optional offset.
