@@ -370,6 +370,16 @@ The manual workflow has no deployment authority in this code-only scope.
 
 ## Validation evidence and economical restart
 
+The [hosted metrics follow-up](docs/development/azure-platform.md#reading-the-hosted-dashboard)
+through `00369f0f` passed 586 focused backend tests and 27 packaging,
+release and observability checks on 2026-12-18. All seven host packages built
+locally. Two synthetic batches through a loopback TLS Collector produced
+positive readings for all 17 Prometheus queries in the 18-panel dashboard.
+Promtool checked five rules and their fixtures. The dashboard replaces the
+unsupported Copilot credits panel with worker, gate, intent and ready queue
+measurements. The operational thresholds need tuning against production load.
+No hosted settings or Grafana resources were changed.
+
 Hosted observability through `a0ebe98f` passed 579 focused backend tests,
 196 frontend service tests, 27 packaging, release and observability checks
 and 52 mocked Terraform plans on 2026-12-18. The frontend build passed.

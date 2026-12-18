@@ -405,8 +405,9 @@ the hosts. The repository supplies configuration only.
    30-second metric export. Load `infra/azure/observability/alerts.yaml` as
    data source rules in the Prometheus-compatible ruler. Tune thresholds,
    retention, access and notification routing in the existing stack.
-   The rules cover repeated workflow failures, access denials, Yjs capacity
-   and checkpoint errors. Monitor ingestion availability separately.
+   The five rules cover repeated workflow or queue failures, stalled work,
+   access denials, Yjs capacity and checkpoint errors. Monitor ingestion
+   availability separately.
 3. The optional Azure Terraform `telemetry` object takes `collector_host`
    (DNS name only), `environment` (lowercase slug) and `sample_ratio`
    (zero through one, default one). Changing it affects the intent release
@@ -433,11 +434,44 @@ and backend retention determine whether a trace is available.
 
 The application exports fixed operation names and outcomes. It omits raw
 URLs, payloads, provider errors, document contents, identities, run IDs,
-prompts and secrets. Metrics count attempts, including retries. Token and
-credit counters use newly persisted stage samples where reported. Keep
-PostgreSQL as the accounting and recovery authority. Export is buffered and
-best effort. Failures and denials can produce logs even when spans are sampled
-out. Shutdown can lose pending batches.
+prompts and secrets. Export is buffered and best effort. Failures and
+denials can produce logs even when spans are sampled out. Shutdown can
+lose pending batches. Keep PostgreSQL as the accounting and recovery
+authority.
+
+### Reading the hosted dashboard
+
+The operations counter counts attempts, including retries. An idle claim
+shows that polling ran and found no eligible work. A claim error identifies
+a failure before dispatch. An acknowledged Quorum request can record a
+failed model result. The Yjs authentication measurement covers the complete
+initial upgrade decision, including document scope and read permission.
+The rejected connection count includes those 401 and 403 responses.
+
+| Prometheus series                                        | What it measures                                                                                                                                                       |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aidlc_operation_duration_seconds_bucket`                | Time for one operation, including individual worker polls and cleanup attempts.                                                                                        |
+| `aidlc_worker_duration_seconds_bucket`                   | One result per worker attempt from enqueue to checkpoint acceptance, failure or supersession. The timer excludes subsequent cleanup.                                   |
+| `aidlc_gate_wait_seconds_bucket`                         | Creation to first accepted answer, grouped by gate kind. Pending and superseded gates do not contribute.                                                               |
+| `aidlc_intent_duration_seconds_bucket`                   | Admission to the first terminal state, including gate waits. Recovery keeps the original start, rewind starts a new run and asynchronous GitHub follow-up is separate. |
+| `aidlc_queue_depth` and `aidlc_queue_oldest_age_seconds` | Ready work and its oldest age on the active deployment and route.                                                                                                      |
+| `aidlc_model_usage_total`                                | Newly committed usage samples. Hosted Copilot supplies tokens. Its credit limit is not a spend measurement, so the dashboard omits credits.                            |
+
+Duration samples are published only after commit. A rolled-back transaction
+or an already completed transition produces no additional sample. Older
+intent runs without the private `enqueuedAt` field skip the duration
+measurement. There is no backfill or schema change.
+
+The existing signal timers sample PostgreSQL at most once a minute per
+host. Signal age starts at outbox insertion, queued worker age at admission
+and GitHub age when a check becomes due. Active leases, workers awaiting
+results and future GitHub checks are excluded. These gauges describe
+application work that can be claimed. They do not inspect the underlying
+Durable task hub. Failed reads omit the sample and record a `queue.sample`
+error. The host stops exporting snapshots after 90 seconds. Grafana uses
+the maximum across replicas to avoid summing overlapping snapshots during
+a host change. The backlog rule fires when the oldest ready item stays
+over five minutes old for five minutes.
 
 Local contract and alert checks use synthetic traffic and time series.
 
