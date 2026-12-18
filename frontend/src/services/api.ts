@@ -19,16 +19,23 @@ function sessionResult<T>(value: T, generation: number): T {
 
 export class ApiError extends Error {
   status: number;
+  readonly traceId?: string;
   /** Parsed JSON body when the response had a `Content-Type: application/json`,
    *  otherwise undefined. Use this to read structured fields like
    *  `error`, `message`, `cli`, `actionHref`, `actionLabel`. */
   body?: Record<string, unknown>;
 
-  constructor(status: number, message: string, body?: Record<string, unknown>) {
+  constructor(
+    status: number,
+    message: string,
+    body?: Record<string, unknown>,
+    traceId?: string | null,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.body = body;
+    if (traceId && /^[0-9a-f]{32}$/.test(traceId) && !/^0+$/.test(traceId)) this.traceId = traceId;
   }
 }
 
@@ -88,7 +95,7 @@ async function fetchWithAuth(path: string, options: RequestInit = {}): Promise<R
         : parsed && typeof parsed.error === 'string' && parsed.error
           ? parsed.error
           : rawText || 'Request failed';
-    throw new ApiError(response.status, message, parsed);
+    throw new ApiError(response.status, message, parsed, response.headers?.get('X-AIDLC-Trace-Id'));
   }
 
   return response;
