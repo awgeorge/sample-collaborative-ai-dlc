@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import yaml from 'js-yaml';
+import { candidateArtifact, publishFromActions } from '../intent-release-workflow.mjs';
+import { revision } from './helpers/quorum-release.mjs';
+
+const context = {
+  repo: { owner: 'example', repo: 'project' },
+  payload: { inputs: { stage: 'worker' }, repository: { id: 111, default_branch: 'main' } },
+  sha: revision,
+  ref: 'refs/heads/main',
+  eventName: 'workflow_dispatch',
+};
+const workflow = yaml.load(
+  readFileSync(new URL('../../.github/workflows/intent-release.yml', import.meta.url), 'utf8'),
+);
+
+test('only manual protected publication can request OIDC and the build only produces a candidate', () => {
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.equal(workflow.on.workflow_dispatch.inputs.stage.default, 'prepare');
+  assert.equal(workflow.on.workflow_dispatch.inputs.approved_sha256, undefined);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.stage.options, [
+    'prepare',
+    'worker',
+    'applications',
+  ]);
+  assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
+    'stage',
+    'candidate_run_id',
+  ]);
+  assert.deepEqual(workflow.permissions, { contents: 'read' });
+  const { prepare, publish } = workflow.jobs;
+  assert.equal(prepare.permissions, undefined);
+  assert.equal(prepare.environment, undefined);
+  assert.deepEqual(publish.permissions, { contents: 'read', actions: 'read', 'id-token': 'write' });
+  assert.ok(publish['runs-on'].includes('intent-release'));
+  assert.equal(publish.concurrency['cancel-in-progress'], false);
+  assert.match(publish.if, /INTENT_RELEASES_ENABLED == 'true'/);
+  assert.match(publish.environment, /intent-worker.*intent-applications/);
+  assert.equal(publish.steps[0].with.ref, undefined);
+  for (const job of [prepare, publish]) {
+    assert.match(job.if, /default_branch/);
+    for (const step of job.steps) {
+      if (step.uses) assert.match(step.uses, /@[a-f0-9]{40}$/);
+      if (step.run) execFileSync('bash', ['-n'], { input: step.run });
+    }
+  }
+  const upload = prepare.steps.find((step) => step.uses?.startsWith('actions/upload-artifact'));
+  assert.equal(upload.with.name, 'intent-${{ github.run_id }}-${{ github.run_attempt }}');
+  const last = publish.steps.at(-1);
+  assert.equal(last.env.INTENT_APPROVED_SHA256, '${{ vars.INTENT_APPROVED_SHA256 }}');
+  assert.equal(last.env.INTENT_RELEASE_BINDING, '${{ vars.INTENT_RELEASE_BINDING }}');
+  assert.equal(last.env.INTENT_RELEASE_FROM, '${{ vars.INTENT_RELEASE_FROM }}');
+  assert.equal(
+    last.env.INTENT_JOURNAL_ANCHOR,
+    "${{ inputs.stage != 'worker' && vars.INTENT_JOURNAL_ANCHOR || '' }}",
+  );
+  assert.equal(last.env.INTENT_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
+  assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
+});
+
+test('accepts the same-revision intent candidate from the successful default branch attempt only', async () => {
+  const data = {
+    path: '.github/workflows/intent-release.yml',
+    event: 'workflow_dispatch',
+    conclusion: 'success',
+    head_repository: { id: 111 },
+    head_branch: 'main',
+    head_sha: revision,
+    run_attempt: 2,
+  };
+  const check = (changes, runId = '123', stage = 'worker') =>
+    candidateArtifact(
+      {
+        rest: {
+          actions: {
+            getWorkflowRun: async (params) => {
+              assert.deepEqual(params, { ...context.repo, run_id: 123 });
+              return { data: { ...data, ...changes } };
+            },
+          },
+        },
+      },
+      { ...context, payload: { ...context.payload, inputs: { stage } } },
+      runId,
+    );
+  assert.deepEqual(await check({}), { name: 'intent-123-2', revision });
+  for (const stage of ['prepare', 'recover', 'rollback', 'restore'])
+    await assert.rejects(check({}, '123', stage), /Unknown/);
+  for (const stage of ['worker', 'applications']) {
+    for (const change of [
+      { head_sha: 'b'.repeat(40) },
+      { path: 'other.yml' },
+      { event: 'pull_request' },
+      { conclusion: 'cancelled' },
+      { head_repository: { id: 222 } },
+      { head_branch: 'feature' },
+      { run_attempt: 0 },
+    ])
+      await assert.rejects(check(change, '123', stage), /successful Intent/);
+  }
+  await assert.rejects(check({}, '1/other'), /run ID/);
+});
+
+test('requests the Entra assertion lazily and reports only the verified release receipt', async () => {
+  const env = {
+    RUNNER_TEMP: '/runner-temp',
+    INTENT_CANDIDATE_REVISION: revision,
+    INTENT_APPROVED_SHA256: 'b'.repeat(64),
+    INTENT_RELEASE_BINDING: JSON.stringify({ prefix: 'aidlctest' }),
+  };
+  const failures = [],
+    summaries = [],
+    audiences = [];
+  const core = {
+    setFailed: (message) => failures.push(message),
+    getIDToken: async (audience) => {
+      audiences.push(audience);
+      return 'fixture-assertion';
+    },
+    summary: {
+      addHeading() {
+        return this;
+      },
+      addCodeBlock(value) {
+        summaries.push(JSON.parse(value));
+        return this;
+      },
+      async write() {},
+    },
+  };
+  const receipt = { stage: 'worker', revision };
+  await publishFromActions(core, context, env, async (options) => {
+    assert.deepEqual(audiences, []);
+    assert.equal(options.approvedHash, env.INTENT_APPROVED_SHA256);
+    assert.equal(options.revision, revision);
+    assert.equal(options.directory, '/runner-temp/intent-candidate');
+    assert.equal(options.stage, 'worker');
+    assert.equal(await options.getAssertion(), 'fixture-assertion');
+    return receipt;
+  });
+  assert.deepEqual(failures, []);
+  assert.deepEqual(audiences, ['api://AzureADTokenExchange']);
+  assert.deepEqual(summaries, [receipt]);
+
+  let attempts = 0;
+  const fail = async () => {
+    attempts++;
+    throw new Error('sensitive response');
+  };
+  await publishFromActions(core, { ...context, ref: 'refs/heads/topic' }, env, fail);
+  await publishFromActions(core, context, { ...env, INTENT_APPROVED_SHA256: '' }, fail);
+  await publishFromActions(
+    core,
+    context,
+    { ...env, INTENT_CANDIDATE_REVISION: 'b'.repeat(40) },
+    fail,
+  );
+  await publishFromActions(core, context, env, fail);
+  assert.equal(attempts, 1);
+  assert.equal(failures.length, 4);
+  assert.doesNotMatch(failures.join(' '), /sensitive response|fixture-assertion/);
+  assert.deepEqual(summaries, [receipt]);
+});
