@@ -1,0 +1,57 @@
+name: Azure validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-validation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  platform:
+    name: Azure platform contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            lambda/yjs-server/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix lambda/yjs-server --ignore-scripts
+      # The test harness owns disposable PostgreSQL, DynamoDB Local and Azurite.
+      - run: npm run test:platform
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+
+  infrastructure:
+    name: Azure Terraform validation and mock plans
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: '1.15.0'
+          terraform_wrapper: false
+      - run: npm ci
+      - run: terraform -chdir=infra/azure fmt -check -recursive
+      - run: npm run test:azure-infra

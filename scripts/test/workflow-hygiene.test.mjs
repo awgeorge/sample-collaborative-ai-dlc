@@ -96,3 +96,19 @@ test('job timeouts leave room for the waits their steps configure', () => {
   );
   assert.deepEqual(cut, [], 'the job timeout would cancel the step before its own wait ends');
 });
+
+test('Azure PR validation runs both isolated suites without cloud access', () => {
+  const { doc } = workflows.find(({ name }) => name === 'azure-validation.yml');
+  assert.ok(Object.hasOwn(doc.on, 'pull_request'));
+  assert.deepEqual(doc.permissions, { contents: 'read' });
+  for (const [job, command] of [
+    [doc.jobs.platform, 'npm run test:platform'],
+    [doc.jobs.infrastructure, 'npm run test:azure-infra'],
+  ]) {
+    assert.equal(job.permissions, undefined);
+    assert.equal(job.environment, undefined);
+    assert.equal(job['runs-on'], 'ubuntu-latest');
+    assert.ok(job.steps.some((step) => step.run === command));
+    assert.doesNotMatch(JSON.stringify(job), /secrets\.|azure\/login|terraform apply/i);
+  }
+});
