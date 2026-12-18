@@ -1,3 +1,4 @@
+import { resetStage } from './intent-restart.js';
 import { isDeepStrictEqual } from 'node:util';
 import { selectCurrentArtifactHeads } from '../../artifact-identity.js';
 import {
@@ -58,8 +59,8 @@ async function dagSource({ db, meta, row }) {
 
 function review(context, kind, unitPlan) {
   const { run, meta } = context;
-  const { index, first, last, batch, revision, solo, skeletonTaskId } = run.section;
-  const sectionStages = run.plan.stages.slice(first, last + 1);
+  const { index, batch, revision, solo, skeletonTaskId } = run.section;
+  const sectionStages = run.plan.stages.filter((s) => s.parallelSection === index);
   const task = {
     projectId: meta.projectId,
     intentId: meta.intentId,
@@ -171,7 +172,7 @@ export function createIntentSections({
     run.section = {
       index,
       first: run.index,
-      last: run.index + stages.length - 1,
+      last: run.plan.stages.findLastIndex((s) => s.parallelSection === index),
       lanes,
       solo,
       batch: 0,
@@ -211,7 +212,7 @@ export function createIntentSections({
         ...buildStageRow({
           ...stage,
           executionId: meta.executionId,
-          attempt: prior?.attempt ?? 0,
+          attempt: prior?.attempt ?? run.resetAttempts?.[stage.stageInstanceId] ?? 0,
           state: 'SKIPPED',
           now: clock(),
         }),
@@ -284,6 +285,29 @@ export function createIntentSections({
         l.dependsOn.every((slug) => lanes.some((d) => d.slug === slug && d.state === 'MERGED')),
     );
     if (ready && (!meta.maxParallelUnits || active.length < meta.maxParallelUnits)) {
+      const prefix = run.prefixes?.find((p) => p.slug === ready.slug);
+      if (prefix) {
+        section.merging = {
+          ...prefix,
+          restore: true,
+          scope: run.scope,
+          sectionIndex: index,
+          unitSlug: ready.slug,
+          head: run.checkpoint,
+          dispatchId: intentKey(
+            run.scope,
+            'restore',
+            index,
+            ready.slug,
+            section.revision,
+            run.checkpoint.dispatchId,
+            prefix.lane.dispatchId,
+          ),
+          repos: [],
+        };
+        await put(db, run);
+        return { merge: section.merging };
+      }
       await unit(context, ready, 'RUNNING', { startedAt: clock() });
       Object.assign(ready, {
         index: section.first,
@@ -330,6 +354,7 @@ export function createIntentSections({
     run.joins ??= {};
     run.joins[index] = { checkpoint: run.checkpoint, base: section.base };
     run.index = section.last;
+    delete run.prefixes;
     delete run.section;
     await put(db, run);
     return advance(context);
@@ -342,10 +367,10 @@ export function createIntentSections({
     if (
       !lane ||
       run.section.index !== input.sectionIndex ||
-      lane.state !== 'MERGING' ||
+      lane.state !== (input.restore ? 'PENDING' : 'MERGING') ||
       run.section.merging?.dispatchId !== input.dispatchId ||
       !isDeepStrictEqual(input.head, run.checkpoint) ||
-      !isDeepStrictEqual(input.lane, lane.checkpoint)
+      (!input.restore && !isDeepStrictEqual(input.lane, lane.checkpoint))
     )
       return running;
     const { integrationResults, checkpoint } = result ?? {};
@@ -364,6 +389,11 @@ export function createIntentSections({
     )
       return failed({ ...context, cursor: lane }, 'Lane integration incomplete');
     delete run.section.merging;
+    if (input.restore) {
+      await unit(context, lane, 'RUNNING', { startedAt: clock() });
+      Object.assign(lane, { index: run.section.first, base: run.checkpoint, checkpoint });
+      return startStage({ ...context, cursor: lane });
+    }
     if (checkpoint) run.checkpoint = checkpoint;
     await unit(context, lane, 'MERGED', { integrationResults, mergedAt: clock() });
     await put(db, run);
@@ -390,34 +420,7 @@ export function createIntentSections({
       reason: 'Section revision',
       actor: gate.answeredBy,
     });
-    for (const prior of rows) {
-      const now = clock();
-      await put(
-        db,
-        {
-          executionId: meta.executionId,
-          sk: 'INTENT_ARCHIVE#' + intentKey(run.scope, restartId, prior.stageInstanceId),
-          prior,
-          supersededAt: now,
-          supersededBy: restartId,
-        },
-        true,
-      );
-      const { stageId, stageInstanceId, unitSlug, sectionIndex, executionId, phase } = prior;
-      await put(db, {
-        ...buildStageRow({
-          stageId,
-          stageInstanceId,
-          unitSlug,
-          sectionIndex,
-          executionId,
-          phase,
-          attempt: prior.attempt + 1,
-          now,
-        }),
-        orchestratorRunId: meta.orchestratorRunId,
-      });
-    }
+    for (const prior of rows) await resetStage(db, put, run.scope, prior, restartId, clock());
     for (const lane of lanes) {
       await unit(context, lane, 'PENDING', {
         mergedAt: null,

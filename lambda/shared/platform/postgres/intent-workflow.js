@@ -301,6 +301,7 @@ export function createIntentWorkflowRepository({
         stageId,
         stageInstanceId,
         phase,
+        attempt: run.resetAttempts?.[stageInstanceId] ?? 0,
         unitSlug: stage.unitSlug,
         sectionIndex: stage.sectionIndex,
         now: clock(),

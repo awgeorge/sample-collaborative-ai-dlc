@@ -73,7 +73,11 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
             objectId: ids(),
             grantId: ids(),
             stageId: stage.stageId,
-            ...(stage.unitSlug && { unitSlug: stage.unitSlug, sectionIndex: stage.sectionIndex }),
+            ...(stage.unitSlug && {
+              unitSlug: stage.unitSlug,
+              sectionIndex: stage.sectionIndex,
+              laneBase: cursor.base,
+            }),
             callback: cursor.callback,
             issuedAt: now,
             deadline: later(now, 3600000),

@@ -119,9 +119,11 @@ async function space(workflowId = 'aidlc-v2') {
   return { projectId, userId: owner };
 }
 
-async function fork(twoStages = false) {
+async function fork(twoStages = false, parallel = false) {
   const workflowId = randomUUID();
   const stageId = randomUUID();
+  const firstId = randomUUID(),
+    buildId = randomUUID();
   const block = (version, id = stageId) =>
     platform.library.repository.putBlock({
       tenantId: 'default',
@@ -136,10 +138,14 @@ async function fork(twoStages = false) {
         phase: 'inception',
         mode: 'inline',
         humanValidation: version === 1 && id === stageId ? 'required' : 'none',
+        ...(parallel &&
+          (id === firstId
+            ? { produces: ['unit-of-work-dependency'] }
+            : { forEach: 'unit-of-work' })),
       },
     });
   await block(1);
-  const firstId = randomUUID();
+  if (parallel) await block(1, buildId);
   if (twoStages) await block(1, firstId);
   const publish = (workflowVersion) =>
     platform.library.repository.putWorkflowVersion({
@@ -160,7 +166,17 @@ async function fork(twoStages = false) {
                 },
               ]
             : []),
-          { stageTenant: 'default', stageId, order: 1, scopeMembership: { feature: 'EXECUTE' } },
+          ...(parallel
+            ? [
+                {
+                  stageTenant: 'default',
+                  stageId: buildId,
+                  order: 1,
+                  scopeMembership: { feature: 'EXECUTE' },
+                },
+              ]
+            : []),
+          { stageTenant: 'default', stageId, order: 2, scopeMembership: { feature: 'EXECUTE' } },
         ],
         phases: [],
         ruleRefs: [],
@@ -317,8 +333,8 @@ async function connect(userId, oauthClientId = intentLaunch.oauthClientId) {
     },
   });
 }
-async function prepared(twoStages = false) {
-  const { scope } = await fork(twoStages);
+async function prepared(twoStages = false, parallel = false) {
+  const { scope } = await fork(twoStages, parallel);
   const draft = await controller.drafts.save({ ...scope, input: { prompt: 'Run this' } });
   const userId = await user();
   await platform.membership.change({
@@ -651,8 +667,8 @@ it('rejects unauthorized projects and forged release settings on direct creation
   });
 });
 
-async function hostedRun(twoStages = false) {
-  const { request, signals } = await prepared(twoStages);
+async function hostedRun(twoStages = false, parallel = false) {
+  const { request, signals } = await prepared(twoStages, parallel);
   const { userId, projectId, intentId } = request;
   await connect(userId);
   const call = api(userId);
@@ -983,8 +999,7 @@ it('preserves the parked run during drain and requires the new starter’s own c
   });
 });
 
-it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
-  const f = await hostedRun(true);
+function managedWork(f) {
   const profile = randomUUID();
   const { workers } = controller;
   const broker = createIntentCopilotAuthorization({
@@ -1009,7 +1024,8 @@ it('reuses the sealed upstream workspace and redeems only the new worker attempt
     const scope = {
       ...dispatch.scope,
       mode: 'stage',
-      sectionIndex: null,
+      unitSlug: dispatch.stage.unitSlug ?? null,
+      sectionIndex: dispatch.stage.sectionIndex ?? null,
       executionId,
       stageId,
       stageCallbackId: ticket.callback,
@@ -1018,6 +1034,22 @@ it('reuses the sealed upstream workspace and redeems only the new worker attempt
       expiresAt: Math.floor(Date.parse(ticket.deadline) / 1000),
       grantId: ticket.grantId,
     };
+    if (scope.unitSlug) {
+      await expect(
+        broker.consumeInvocation(
+          { scope: { ...scope, unitSlug: 'another' }, claim },
+          1,
+          Date.now() + 60000,
+        ),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+      await expect(
+        broker.consumeInvocation(
+          { scope: { ...scope, sectionIndex: 2 }, claim },
+          1,
+          Date.now() + 60000,
+        ),
+      ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    }
     await broker.consumeInvocation({ scope, claim }, 1, Date.now() + 60000);
     const cliSessionId = randomUUID();
     const cli = 'copilot';
@@ -1047,6 +1079,13 @@ it('reuses the sealed upstream workspace and redeems only the new worker attempt
     await workers.release(ticket, true);
     return saved;
   }
+  return work;
+}
+
+it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
+  const f = await hostedRun(true);
+  const work = managedWork(f);
+  const { intentId: executionId } = f.scope;
   await f.step();
   await f.step();
   const upstream = await work('SUCCEEDED', undefined);
@@ -1157,4 +1196,286 @@ it('rolls back archival, stage retirement and a queued replacement together', as
     await pool.query('ALTER TABLE process_records DROP CONSTRAINT fail_rewind_test');
   }
   expect((await f.post('rewind', input)).status).toBe(202);
+});
+
+async function hostedLanes() {
+  const f = await hostedRun(true, true);
+  const { intentId } = f.scope;
+  const records = () => platform.execution.getExecutionRecords(intentId);
+  const drive = async () => {
+    for (let n = 0; n < 40; n++) {
+      const result = await controller.step(f.scope, {
+        activities: platform.controllerActivities,
+        dispatch: f.dispatch,
+      });
+      if (result.state !== 'RUNNING') return result.state;
+    }
+    throw new Error('Controller did not reach a stable wait');
+  };
+  const pending = async (unit) =>
+    (await records()).humanTasks.find(
+      (g) => g.status === 'pending' && (!unit || g.unitSlug === unit),
+    );
+  const answer = async (decision, unit) => {
+    const task = await pending(unit);
+    const path = f.resource + '/gates/' + task.humanTaskId + '/answer';
+    const input = { answer: { decision } };
+    expect((await api(other)(path, 'POST', input)).status).toBe(403);
+    const result = await f.call(path, 'POST', input);
+    expect(result.status).toBe(200);
+    return drive();
+  };
+  const complete = async (call = f.dispatch.mock.calls.at(-1)[0]) => {
+    const { ownership } = call;
+    const { stageInstanceId, stageCallbackId } = ownership;
+    await platform.execution.updateStageState({
+      executionId: intentId,
+      stageInstanceId,
+      ownership,
+      state: 'SUCCEEDED',
+    });
+    await controller.completeStage(f.scope, {
+      stageInstanceId,
+      stageCallbackId,
+      state: 'SUCCEEDED',
+    });
+  };
+  await drive();
+  const producer = f.worker().stageInstanceId;
+  const dag = [
+    '```yaml',
+    'units:',
+    ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
+    '```',
+  ].join('\n');
+  await platform.knowledge.createArtifact(f.scope, {
+    ...artifact('dag', producer, dag),
+    artifactType: 'unit-of-work-dependency',
+  });
+  await complete();
+  await drive();
+  await answer('approve');
+  const first = f.dispatch.mock.calls.at(-1)[0].stage;
+  await complete();
+  await drive();
+  const last = f.dispatch.mock.calls.at(-1)[0].stage;
+  await complete();
+  await drive();
+  return { ...f, first, last, drive, complete, answer, pending, records };
+}
+
+it('authorizes the hosted section and lane gates against their own pinned identities', async () => {
+  const f = await hostedLanes();
+  expect((await f.pending('a')).laneGate).toBe(true);
+  await f.answer('approve', 'a');
+  expect((await f.pending()).detail.walkingSkeleton).toBe(true);
+  await f.answer('approve');
+  await f.answer('gated');
+  const branches = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
+  expect(branches.map((c) => c.stage.unitSlug)).toEqual(['b', 'c']);
+  await Promise.all(branches.map((c) => f.complete(c)));
+  await f.drive();
+  await Promise.all(f.dispatch.mock.calls.slice(-2).map(([c]) => f.complete(c)));
+  await f.drive();
+  await f.answer('approve', 'c');
+  expect((await f.pending()).unitSlug).toBe('b');
+  await f.answer('approve', 'b');
+  expect((await f.pending()).detail.unitSlugs).toEqual(['b', 'c']);
+  expect(await f.answer('approve')).toBe('SUCCEEDED');
+});
+
+it('normalizes a partial section rewind, preserves the producer and invalidates the solo gate', async () => {
+  const f = await hostedLanes();
+  await f.answer('approve', 'a');
+  const gate = await f.pending();
+  const { intentId } = f.scope;
+  const prior = await f.records();
+  const request = { fromStageId: f.last.stageId, guidance: 'Check all units' };
+  const results = await Promise.all([f.post('rewind', request), f.post('rewind', request)]);
+  expect(results.map((r) => r.status).toSorted()).toEqual([202, 409]);
+  const { intent, steering } = results.find((r) => r.status === 202).body;
+  expect(intent.rewindFromStageId).toBe(f.first.stageId);
+  expect(steering.targetStageId).toBe(f.first.stageId);
+  const current = await f.records();
+  expect(current.humanTasks.find((t) => t.humanTaskId === gate.humanTaskId).status).toBe(
+    'superseded',
+  );
+  expect(current.stages.filter((s) => s.unitSlug).map((s) => s.attempt)).toEqual([1, 1]);
+  expect(current.stages.find((s) => !s.unitSlug)).toEqual(prior.stages.find((s) => !s.unitSlug));
+  expect(current.unitPlan.autonomyMode).toBeNull();
+  expect(await f.drive()).toBe('SUPERSEDED');
+  f.scope.orchestratorRunId = (await platform.execution.getExecution(intentId)).orchestratorRunId;
+  expect(await f.drive()).toBe('WAITING');
+  expect(f.dispatch.mock.calls.at(-1)[0].stage).toMatchObject({
+    stageId: f.first.stageId,
+    unitSlug: 'a',
+  });
+  expect((await f.records()).units.map((l) => l.state).toSorted()).toEqual([
+    'PENDING',
+    'PENDING',
+    'RUNNING',
+  ]);
+});
+
+it('rewinds all reached units at the selected stage and archives only their downstream outputs', async () => {
+  const f = await hostedLanes();
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('gated');
+  const branches = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
+  await Promise.all(branches.map((c) => f.complete(c)));
+  await f.drive();
+  const last = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
+  for (const { stage } of [...branches, ...last]) {
+    const doc = artifact(stage.stageInstanceId, stage.stageInstanceId);
+    await platform.knowledge.createArtifact(f.scope, {
+      ...doc,
+      provenance: { ...doc.provenance, unitSlug: stage.unitSlug, sectionIndex: 1 },
+    });
+  }
+  await Promise.all(last.map((c) => f.complete(c)));
+  await f.drive();
+  await f.answer('approve', 'b');
+  await f.answer('approve', 'c');
+  const before = await f.records();
+  const restart = await f.post('rewind', { fromStageId: f.last.stageId });
+  expect(restart).toMatchObject({
+    status: 202,
+    body: { intent: { rewindFromStageId: f.last.stageId } },
+  });
+  const after = await f.records();
+  const initial = (records) => records.stages.filter((s) => s.stageId === f.first.stageId);
+  expect(initial(after)).toEqual(initial(before));
+  expect(after.stages.filter((s) => s.stageId === f.last.stageId).map((s) => s.attempt)).toEqual([
+    1, 1, 1,
+  ]);
+  const heads = await platform.knowledge.readArtifactHeads(f.scope, { withContent: false });
+  expect(heads.map((h) => h.id).toSorted()).toEqual(
+    ['dag', ...branches.map((c) => c.stage.stageInstanceId)].toSorted(),
+  );
+  await expect(f.complete(last[0])).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  f.scope.orchestratorRunId = after.meta.orchestratorRunId;
+  await f.drive();
+  expect(f.dispatch.mock.calls.at(-1)[0].stage).toMatchObject({
+    unitSlug: 'a',
+    stageId: f.last.stageId,
+  });
+  await f.complete();
+  await f.drive();
+  expect((await f.pending('a')).stageAttempt).toBe(1);
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('autonomous');
+  expect(f.dispatch.mock.calls.slice(-2).map(([c]) => [c.stage.stageId, c.stage.unitSlug])).toEqual(
+    [
+      [f.last.stageId, 'b'],
+      [f.last.stageId, 'c'],
+    ],
+  );
+});
+
+it('rebases a retained lane checkpoint onto its clean fork and binds Copilot to the replacement attempt', async () => {
+  const f = await hostedRun(true, true);
+  const work = managedWork(f);
+  const { intentId } = f.scope;
+  const step = () =>
+    controller.step(f.scope, { activities: platform.controllerActivities, dispatch: f.dispatch });
+  const drive = async () => {
+    for (let i = 0; i < 25; i++) {
+      const r = await step();
+      if (r.state !== 'RUNNING') return r.state;
+    }
+    throw new Error('Did not settle');
+  };
+  const approve = async () => {
+    const gate = (await platform.execution.getExecutionRecords(intentId)).humanTasks.find(
+      (g) => g.status === 'pending',
+    );
+    expect(
+      (
+        await f.call(f.resource + '/gates/' + gate.humanTaskId + '/answer', 'POST', {
+          answer: { decision: 'approve' },
+        })
+      ).status,
+    ).toBe(200);
+    return drive();
+  };
+  const joins = [];
+  f.dispatch.integrate = async (input) => {
+    const checkpoint = {
+      dispatchId: input.dispatchId,
+      ref: randomUUID(),
+      stageInstanceId: input.lane.stageInstanceId,
+      cli: null,
+      cliSessionId: null,
+    };
+    joins.push({ input, checkpoint });
+    return { ok: true, checkpoint, integrationResults: [] };
+  };
+  await drive();
+  const producer = await work('SUCCEEDED', undefined);
+  await platform.knowledge.createArtifact(f.scope, {
+    ...artifact(
+      'dag',
+      producer.stageInstanceId,
+      '```yaml\nunits:\n  - name: a\n    depends_on: []\n```',
+    ),
+    artifactType: 'unit-of-work-dependency',
+  });
+  await drive();
+  await approve();
+  const kept = await work('SUCCEEDED', producer);
+  await drive();
+  const target = f.dispatch.mock.calls.at(-1)[0].stage.stageId;
+  const discarded = await work('SUCCEEDED', kept);
+  await drive();
+  await approve();
+  expect(joins[0].input.lane).toEqual(discarded);
+  expect(await approve()).toBe('SUCCEEDED');
+  const response = await f.post('rewind', { fromStageId: target });
+  expect(response.status).toBe(202);
+  f.scope.orchestratorRunId = (await platform.execution.getExecution(intentId)).orchestratorRunId;
+  await drive();
+  expect(joins[1].input).toMatchObject({
+    restore: true,
+    lane: kept,
+    base: producer,
+    head: producer,
+  });
+  const replacement = await work('SUCCEEDED', joins[1].checkpoint);
+  expect(replacement.stageInstanceId).toBe(discarded.stageInstanceId);
+  expect(replacement.dispatchId).not.toBe(discarded.dispatchId);
+  await drive();
+  await approve();
+  expect(await approve()).toBe('SUCCEEDED');
+});
+
+it('retires an old DAG before re-promotion and never recycles a returning lane attempt', async () => {
+  const f = await hostedLanes();
+  await f.answer('approve', 'a');
+  const producer = f.dispatch.mock.calls[0][0].stage;
+  const replaced = await f.post('rewind', { fromStageId: producer.stageId });
+  expect(replaced.status).toBe(202);
+  const after = await f.records();
+  expect(after.unitPlan).toBeNull();
+  expect(after.units).toEqual([]);
+  expect(after.stages.map((s) => s.stageId)).toEqual([producer.stageId]);
+  f.scope.orchestratorRunId = after.meta.orchestratorRunId;
+  await f.drive();
+  const doc = artifact(
+    'dag',
+    producer.stageInstanceId,
+    '```yaml\nunits:\n  - name: a\n    depends_on: []\n  - name: new\n    depends_on: [a]\n```',
+  );
+  await platform.knowledge.createArtifact(f.scope, {
+    ...doc,
+    provenance: { ...doc.provenance, stageAttempt: 1 },
+    artifactType: 'unit-of-work-dependency',
+  });
+  await f.complete();
+  await f.drive();
+  await f.answer('approve');
+  const fresh = await f.records();
+  expect(fresh.units.map((u) => u.slug).toSorted()).toEqual(['a', 'new']);
+  expect(fresh.stages.find((s) => s.unitSlug === 'a').attempt).toBe(1);
 });

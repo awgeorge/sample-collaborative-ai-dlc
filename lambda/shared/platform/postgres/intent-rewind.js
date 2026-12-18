@@ -1,10 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  buildEventRow,
-  buildStageRow,
-  buildSteeringRow,
-  executionTypeStateIndex,
-} from '../../v2-process-keys.js';
+import { buildEventRow, buildSteeringRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import {
   conditionalFailure,
   PlatformError,
@@ -12,6 +7,9 @@ import {
   requireIdentifier,
 } from '../contracts.js';
 import { intentKey } from '../intent-workflow.js';
+import { stageInstanceId } from '../../v2-execution-plan.js';
+import { stageFor, sameLane } from './intent-cursor.js';
+import { archiveRecord, resetStage } from './intent-restart.js';
 import { requireActiveIntentRelease } from './intent-drain.js';
 
 // The current run's checkpoint can include work we are about to discard.
@@ -24,6 +22,7 @@ async function priorWorkspace(db, read, run, previous) {
   if (
     !isDeepStrictEqual(job?.scope, scope) ||
     job.profile !== run.workerProfile ||
+    !sameLane(job, previous) ||
     !['stopping', 'done'].includes(job.state) ||
     job.stageId !== previous.stageId ||
     job.callback !== previous.stageCallbackId ||
@@ -34,7 +33,138 @@ async function priorWorkspace(db, read, run, previous) {
     job.checkpoint.bytes !== job.reservation?.bytes
   )
     throw conditionalFailure('The retained workspace checkpoint is unavailable');
-  return job.checkpoint;
+  return job;
+}
+
+// Expand a template into its concrete unit instances. A partially executed
+// section can retain a prefix only when every lane completed that prefix.
+async function snapshot({ db, meta, run, decide }, read, requested) {
+  const { stages, namespace, unitProducerId } = run.plan;
+  let index = stages.findIndex((s) => s.stageId === requested);
+  const records = await db.query(
+    "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%'",
+    [meta.executionId],
+  );
+  const rows = new Map(records.rows.map(({ data }) => [data.stageInstanceId, data]));
+  const slugs = run.dag?.plan.units.map((u) => u.slug) ?? [];
+  const instances = stages.map((stage) =>
+    stage.parallelSection == null
+      ? [stage]
+      : slugs.map((unitSlug) => ({
+          ...stage,
+          unitSlug,
+          sectionIndex: stage.parallelSection,
+          stageInstanceId: stageInstanceId(
+            namespace,
+            stage.stageId,
+            unitSlug,
+            stage.parallelSection,
+          ),
+        })),
+  );
+  const reached = (s) => Boolean(rows.get(s.stageInstanceId)?.stageCallbackId);
+  const completed = (s) => {
+    const row = rows.get(s.stageInstanceId);
+    return row?.state === 'SKIPPED' || (row?.state === 'SUCCEEDED' && row.callbackClosed);
+  };
+  if (index < 0 || !instances[index].some(reached))
+    throw new PlatformError('INVALID_REWIND_TARGET', 'Choose an executed stage in the pinned plan');
+  const section = stages[index].parallelSection;
+  const first = section == null ? index : stages.findIndex((s) => s.parallelSection === section);
+  if (!instances.slice(first, index).flat().every(completed)) index = first;
+  const affected = instances.slice(index).flat();
+  const touched = affected.map((s) => rows.get(s.stageInstanceId)).filter(Boolean);
+  for (const [position, group] of instances.entries()) {
+    for (const stage of group) {
+      const row = rows.get(stage.stageInstanceId);
+      if (
+        (position < index && !completed(stage)) ||
+        (row &&
+          (stage.stageId !== row.stageId ||
+            !sameLane(stage, row) ||
+            !Number.isSafeInteger(row.attempt) ||
+            row.attempt < 0 ||
+            (row.stageCallbackId && !row.orchestratorRunId)))
+      )
+        throw conditionalFailure('Stage history changed before rewind');
+    }
+  }
+  if (run.section) {
+    for (const cursor of run.section.lanes.filter((l) => l.state === 'RUNNING')) {
+      const row = rows.get(stageFor(run, cursor).stageInstanceId);
+      if (
+        row?.orchestratorRunId !== meta.orchestratorRunId ||
+        row.stageCallbackId !== cursor.callback ||
+        row.attempt !== cursor.attempt
+      )
+        throw conditionalFailure();
+    }
+  } else if (run.callback) {
+    const row = rows.get(stages[run.index].stageInstanceId);
+    if (
+      row?.orchestratorRunId !== meta.orchestratorRunId ||
+      row.stageCallbackId !== run.callback ||
+      row.attempt !== (run.attempt ?? 0)
+    )
+      throw conditionalFailure();
+  }
+  const decisions = new Set(touched.map((s) => s.stageId));
+  decisions.add(stages[index].stageId);
+  await decide([...decisions]);
+  const retainDag = run.dag && stages.slice(0, index).some((s) => s.stageId === unitProducerId);
+  const joins = {};
+  for (const stage of stages.slice(0, first)) {
+    const id = stage.parallelSection;
+    if (id != null) {
+      if (!run.joins?.[id]) throw conditionalFailure('Incomplete upstream section');
+      joins[id] = run.joins[id];
+    }
+  }
+  const previous = stages[first - 1];
+  const checkpoint =
+    previous?.parallelSection != null
+      ? joins[previous.parallelSection].checkpoint
+      : (await priorWorkspace(db, read, run, rows.get(previous?.stageInstanceId)))?.checkpoint;
+  if (first && run.workerProfile && !checkpoint?.ref)
+    throw conditionalFailure('Missing upstream checkpoint');
+  // Replay only retained per-lane changes against the new section head.
+  // Reusing the full old snapshot would resurrect discarded sibling edits.
+  const prefixes = [];
+  if (index > first && run.workerProfile) {
+    for (const slug of slugs) {
+      const prior = instances
+        .slice(first, index)
+        .flat()
+        .findLast((s) => s.unitSlug === slug && reached(s));
+      if (!prior) continue;
+      const job = await priorWorkspace(db, read, run, rows.get(prior.stageInstanceId));
+      if (!job.laneBase?.ref) throw conditionalFailure('Missing lane fork checkpoint');
+      prefixes.push({ slug, base: job.laneBase, lane: job.checkpoint });
+    }
+  }
+  const sections = new Set(
+    stages
+      .slice(index)
+      .map((s) => s.parallelSection)
+      .filter((id) => id != null),
+  );
+  // A re-authored DAG may remove or later restore a slug. Keep attempt
+  // counters for those identities without leaving orphan stages on the board.
+  const resetAttempts = { ...run.resetAttempts };
+  if (!retainDag)
+    for (const row of touched) {
+      if (row.unitSlug) resetAttempts[row.stageInstanceId] = row.attempt + 1;
+    }
+  const restart = {
+    ...(Object.keys(resetAttempts).length && { resetAttempts }),
+    index,
+    checkpoint,
+    workerProfile: run.workerProfile,
+    predecessor: meta.orchestratorRunId,
+    ...(retainDag && { dag: run.dag, joins }),
+    ...(prefixes.length && { prefixes }),
+  };
+  return { restart, touched, sections, fromStageId: stages[index].stageId };
 }
 
 export function createIntentRewind({
@@ -52,8 +182,8 @@ export function createIntentRewind({
 }) {
   return (request) => {
     requireFields(request.input, ['ifRunVersion', 'fromStageId', 'guidance']);
-    const { fromStageId, guidance = '' } = request.input;
-    requireIdentifier(fromStageId, 'fromStageId');
+    const { fromStageId: requested, guidance = '' } = request.input;
+    requireIdentifier(requested, 'fromStageId');
     if (
       typeof guidance !== 'string' ||
       Buffer.byteLength(guidance) > 16384 ||
@@ -61,7 +191,7 @@ export function createIntentRewind({
     )
       throw new PlatformError('INVALID_STEERING', 'Expected up to 16 KiB of guidance');
     return withRun(request, async (context) => {
-      const { db, meta, run, actor, decide } = context;
+      const { db, meta, run, actor } = context;
       if (
         !['SUCCEEDED', 'WAITING', 'FAILED', 'CANCELLED'].includes(meta.status) ||
         meta.intentReleaseSha256 !== intentLaunch.releaseSha256
@@ -69,43 +199,10 @@ export function createIntentRewind({
         throw conditionalFailure('Rewind requires a parked or finished run on its pinned release');
       const { executionId } = meta;
       const { stages } = run.plan;
-      const index = stages.findIndex((s) => s.stageId === fromStageId);
-      if (index < 0 || index > run.index)
-        throw new PlatformError(
-          'INVALID_REWIND_TARGET',
-          'Choose an executed stage in the pinned plan',
-        );
+      const { restart, touched, sections, fromStageId } = await snapshot(context, read, requested);
+      const { index } = restart;
       const affected = stages.slice(index);
-      const stageInstanceIds = affected.map((s) => s.stageInstanceId);
-      const records = await db.query(
-        'SELECT data FROM process_records WHERE execution_id=$1 AND record_key=ANY($2::text[])',
-        [executionId, stages.map((s) => 'STAGE#' + s.stageInstanceId)],
-      );
-      const rows = new Map(records.rows.map(({ data }) => [data.stageInstanceId, data]));
-      for (const [position, stage] of stages.entries()) {
-        const row = rows.get(stage.stageInstanceId);
-        if (
-          (position <= run.index && (!row?.stageCallbackId || !row.orchestratorRunId)) ||
-          (row &&
-            (row.stageId !== stage.stageId ||
-              row.unitSlug ||
-              !Number.isSafeInteger(row.attempt) ||
-              row.attempt < 0)) ||
-          (position < run.index && (!row.callbackClosed || row.state !== 'SUCCEEDED')) ||
-          (position === run.index &&
-            (row.orchestratorRunId !== meta.orchestratorRunId ||
-              row.stageCallbackId !== run.callback ||
-              row.attempt !== (run.attempt ?? 0)))
-        )
-          throw conditionalFailure('Stage history changed before rewind');
-      }
-      await decide(affected.slice(0, run.index - index + 1).map((s) => s.stageId));
-      const checkpoint = await priorWorkspace(
-        db,
-        read,
-        run,
-        rows.get(stages[index - 1]?.stageInstanceId),
-      );
+      const stageInstanceIds = touched.map((s) => s.stageInstanceId);
       await requireActiveIntentRelease(db, intentLaunch.releaseSha256);
       const now = clock();
       const scope = { ...run.scope, orchestratorRunId: ids() };
@@ -116,6 +213,7 @@ export function createIntentRewind({
         orchestratorRunId: restartId,
         startedBy: actor,
         rewindFromStageId: fromStageId,
+        ...(sections.size && { constructionAutonomyMode: null }),
         currentStage: null,
         currentPhase: null,
         completedAt: null,
@@ -126,12 +224,7 @@ export function createIntentRewind({
         resumeRequired: null,
         credentialBinding: null,
       };
-      const copilot = await enqueue(db, scope, next, run.plan, intentLaunch.oauthClientId, {
-        predecessor: meta.orchestratorRunId,
-        index,
-        checkpoint,
-        workerProfile: run.workerProfile,
-      });
+      const copilot = await enqueue(db, scope, next, run.plan, intentLaunch.oauthClientId, restart);
       next.credentialBinding = copilot.binding;
       await retireGate(context, restartId);
       const archived = await archiveStageOutputs(db, scope, {
@@ -140,32 +233,23 @@ export function createIntentRewind({
         reason: 'Rewind to ' + fromStageId,
         actor,
       });
-      for (const stage of affected) {
-        const prior = rows.get(stage.stageInstanceId);
-        if (!prior) continue;
-        await put(
-          db,
-          {
+      for (const prior of touched) {
+        if (prior.unitSlug && !restart.dag) {
+          await archiveRecord(db, put, scope, prior, restartId, now);
+          await db.query('DELETE FROM process_records WHERE execution_id=$1 AND record_key=$2', [
             executionId,
-            sk: 'INTENT_ARCHIVE#' + intentKey(scope, stage.stageInstanceId),
-            prior,
-            supersededAt: now,
-            supersededBy: restartId,
-          },
-          true,
+            prior.sk,
+          ]);
+        } else await resetStage(db, put, scope, prior, restartId, now, !guidance.trim());
+      }
+      if (sections.size) {
+        const old = await db.query(
+          `DELETE FROM process_records WHERE execution_id=$1 AND
+          (record_key='UNITPLAN' OR (record_key LIKE 'UNIT#%' AND data->>'sectionIndex'=ANY($2::text[]))) RETURNING data`,
+          [executionId, [...sections].map(String)],
         );
-        await put(db, {
-          ...buildStageRow({
-            executionId,
-            stageId: stage.stageId,
-            stageInstanceId: stage.stageInstanceId,
-            phase: stage.phase,
-            attempt: prior.attempt + 1,
-            now,
-            pendingCodeCommitRefs: guidance.trim() ? null : prior.pendingCodeCommitRefs,
-          }),
-          orchestratorRunId: restartId,
-        });
+        for (const { data } of old.rows) await archiveRecord(db, put, scope, data, restartId, now);
+        if (restart.dag) await put(db, restart.dag.plan);
       }
       // Corrections bound to retired gates or stages must not be consumed
       // as new instructions on the replacement attempt.
@@ -212,7 +296,9 @@ export function createIntentRewind({
           now,
           actor,
           type: 'v2.execution.rewound',
-          stageInstanceId: stages[index].stageInstanceId,
+          stageInstanceId:
+            stages[index].parallelSection == null ? stages[index].stageInstanceId : null,
+          sectionIndex: stages[index].parallelSection,
           summary: 'Rewound to ' + fromStageId + ' and archived ' + archived.length + ' artifacts',
         }),
         true,
