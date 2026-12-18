@@ -56,4 +56,14 @@ jobs:
           terraform_wrapper: false
       - run: npm ci
       - run: terraform -chdir=infra/azure fmt -check -recursive
-      - run: npm run test:azure-infra
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run typecheck
+      - name: Check dashboard sign-in, events and shared drafts
+        run: >-
+          npm --prefix frontend test --
+          src/services/auth-entra.test.ts src/services/realtime.test.ts
+          src/pages/CopilotAuthCallback.test.tsx src/lib/realtimeToken.test.ts
+          src/hooks/useCollaborativeLifecycle.test.tsx
+          src/hooks/useCollaborativeIntentDraft.test.tsx
+          src/hooks/useCollaborativeReviewFeedback.test.ts
+      - run: npm run test:azure-infra -- --build-dashboard

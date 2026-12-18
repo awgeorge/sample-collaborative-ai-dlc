@@ -103,7 +103,7 @@ test('Azure PR validation runs both isolated suites without cloud access', () =>
   assert.deepEqual(doc.permissions, { contents: 'read' });
   for (const [job, command] of [
     [doc.jobs.platform, 'npm run test:platform'],
-    [doc.jobs.infrastructure, 'npm run test:azure-infra'],
+    [doc.jobs.infrastructure, 'npm run test:azure-infra -- --build-dashboard'],
   ]) {
     assert.equal(job.permissions, undefined);
     assert.equal(job.environment, undefined);

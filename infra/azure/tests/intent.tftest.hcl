@@ -886,6 +886,22 @@ override_resource {
   values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.SignalRService/WebPubSub/aidlctest-events", hostname = "aidlctest-events.webpubsub.azure.com" }
 }
 
+override_resource {
+  target          = azurerm_container_app.documents["private"]
+  override_during = plan
+  values          = { ingress = { fqdn = "aidlctest-yjs.internal.test.azurecontainerapps.io" } }
+}
+override_resource {
+  target          = azurerm_function_app_flex_consumption.applications["api"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-api", default_hostname = "aidlctest-api.region.azurewebsites.net" }
+}
+override_resource {
+  target          = azurerm_function_app_flex_consumption.applications["broker"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-broker", default_hostname = "aidlctest-broker.region.azurewebsites.net" }
+}
+
 run "dashboard_intent_release" {
   command = plan
   variables {

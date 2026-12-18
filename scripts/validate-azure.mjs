@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { dashboardConfiguration } from '../frontend/package-azure.mjs';
 import { azureYjsConfiguration } from '../lambda/yjs-server/azure-config.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
 import {
@@ -70,6 +71,31 @@ function verifyCollaboration(plan, api) {
   );
   const { frontend, entra_redirect, consent_redirect } =
     plan.output_changes.collaboration_deployment.after;
+  const deployment = plan.output_changes.collaboration_deployment.after;
+  const { ingress } = dashboardConfiguration(deployment);
+  assert.match(
+    ingress,
+    /location \^~ \/api\/agent-auth\/copilot\/ \{\s+proxy_pass https:\/\/aidlctest-broker\./,
+  );
+  assert.match(ingress, /location \^~ \/api\/ \{\s+proxy_pass https:\/\/aidlctest-api\./);
+  assert.throws(() =>
+    dashboardConfiguration({
+      ...deployment,
+      frontend: { ...frontend, VITE_CLIENT_SECRET: 'unexpected' },
+    }),
+  );
+  assert.throws(() =>
+    dashboardConfiguration({
+      ...deployment,
+      frontend: { ...frontend, VITE_YJS_SERVER_URL: 'ws://localhost' },
+    }),
+  );
+  assert.throws(() =>
+    dashboardConfiguration({
+      ...deployment,
+      routes: { ...deployment.routes, '/api/': deployment.routes['/api/agent-auth/copilot/'] },
+    }),
+  );
   assert.equal(frontend.VITE_API_BASE_URL, api.APPLICATION_ORIGIN + '/api');
   assert.equal(
     frontend.VITE_ENTRA_API_SCOPE,
@@ -326,6 +352,22 @@ try {
       resource.index === 'api',
   ).change.after.app_settings;
   verifyCollaboration(dashboardPlan, api);
+  if (process.argv.includes('--build-dashboard')) {
+    const file = path.join(temporary, 'dashboard.json');
+    await writeFile(
+      file,
+      JSON.stringify(dashboardPlan.output_changes.collaboration_deployment.after),
+    );
+    execFileSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../frontend/package-azure.mjs', import.meta.url)),
+        file,
+        path.join(temporary, 'dashboard'),
+      ],
+      { stdio: 'inherit' },
+    );
+  }
   const launch = azureIntentLaunchConfiguration(api, {
     getToken: () => assert.fail('Unexpected live authentication'),
   });
