@@ -84,7 +84,7 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
   const claims = [];
   if (copilotCommand) vi.stubEnv('RUNTIME_MCP_CREDENTIALS', 'gateway_only');
   const f = copilotCommand
-    ? await copilotFixture(platform, pool)
+    ? await copilotFixture(platform, pool, undefined, repos ? { repos, gitProvider: 'github' } : {})
     : await intentFixture(platform, stages, {
         agentCli: 'codex',
         ...(repos && { repos, gitProvider: 'github' }),
@@ -252,7 +252,7 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
         const entry = JSON.parse(args[1]).checkpoint.entries.find(
           ([name]) => name === 'workspace/response',
         );
-        observations.push(JSON.parse(Buffer.from(entry[2], 'base64')));
+        if (entry) observations.push(JSON.parse(Buffer.from(entry[2], 'base64')));
       }
       const ref = await platform.blobs.put(...args);
       if (faults.upload) {
@@ -512,70 +512,102 @@ async function startTools(tools, errors, root) {
   return 'https://127.0.0.1:' + server.address().port + '/api/intent/mcp';
 }
 
-it('redeems only in the isolated Copilot process and resumes the parked session with rotated user material', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'intent-command-'));
-  try {
-    const command = join(root, 'copilot');
-    const cli = new URL('../../../agentcore/test/intent-copilot-cli.mjs', import.meta.url);
-    await writeFile(
-      command,
-      '#!' + process.execPath + '\nimport(' + JSON.stringify(cli.href) + ');',
-      { mode: 0o700 },
-    );
-    const f = await setup(command, root);
-    await f.start();
-    const collect = async () => {
-      expect(await f.tick()).toBe('pending');
-      await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), {
-        interval: 25,
-        timeout: 5000,
+it.for([false, true])(
+  'resumes isolated Copilot with rotated user material and hosted GitHub %s',
+  async (hosted, { onTestFinished }) => {
+    const root = await mkdtemp(join(tmpdir(), 'intent-command-'));
+    try {
+      const command = join(root, 'copilot');
+      const cli = new URL('../../../agentcore/test/intent-copilot-cli.mjs', import.meta.url);
+      await writeFile(
+        command,
+        '#!' + process.execPath + '\nimport(' + JSON.stringify(cli.href) + ');',
+        { mode: 0o700 },
+      );
+      const repo = 'sample/service';
+      const f = await setup(command, root, undefined, undefined, hosted ? [repo] : undefined);
+      const github = hosted && (await githubFixture(f.scope.projectId, [repo]));
+      if (hosted) {
+        onTestFinished(github.cleanup);
+        githubBindings.push(...github.bindings);
+        f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
+      }
+      const drive = async () => {
+        for (let i = 0; i < 12; i++) {
+          const outcome = await f.step();
+          if (outcome.state !== 'RUNNING') return outcome;
+        }
+        throw new Error('Controller failed to settle');
+      };
+      await f.start();
+      if (hosted) expect(await drive()).toEqual({ state: 'WAITING' });
+      const collect = async () => {
+        expect(await f.tick()).toBe('pending');
+        await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), {
+          interval: 25,
+          timeout: 5000,
+        });
+      };
+      await collect();
+      expect(f.errors).toEqual([]);
+      expect(f.observations).toHaveLength(1);
+      expect(await f.step()).toEqual({ state: 'WAITING' });
+      if (hosted) expect(github.writes).toEqual([]);
+      await f.connect(1);
+      await f.answer('main');
+      await f.step();
+      await f.step();
+      await collect();
+      expect(f.errors).toEqual([]);
+      expect(await drive()).toEqual({ state: 'SUCCEEDED' });
+      if (hosted) {
+        const branch = intentGitBranch(f.scope);
+        expect(github.writes).toHaveLength(1);
+        expect(github.git(repo, ['show', branch + ':readme'])).toBe(repo + ' readme');
+        expect(JSON.parse(github.git(repo, ['show', branch + ':response']))).toMatchObject({
+          answered: true,
+          before: true,
+        });
+        const sent = JSON.stringify(github.fetchImpl.mock.calls);
+        for (const token of f.tokens.values()) expect(sent).not.toContain(token);
+      }
+      const artifact = await platform.knowledge.getArtifactContent(f.scope, {
+        artifactId: 'draft',
       });
-    };
-    await collect();
-    expect(f.errors).toEqual([]);
-    expect(f.observations).toHaveLength(1);
-    expect(await f.step()).toEqual({ state: 'WAITING' });
-    await f.connect(1);
-    await f.answer('main');
-    await f.step();
-    await f.step();
-    await collect();
-    expect(f.errors).toEqual([]);
-    expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
-    const artifact = await platform.knowledge.getArtifactContent(f.scope, { artifactId: 'draft' });
-    expect(artifact).toMatchObject({
-      content: '# Plan',
-      provenance: { stageInstanceId: f.call().stage.stageInstanceId, executionId: f.executionId },
-    });
-    expect(await f.execution.getOutputs(f.executionId)).toContainEqual(
-      expect.objectContaining({ content: 'Resuming on main' }),
-    );
-    const [first, next] = f.observations;
-    expect(first.before).toBe(false);
-    expect(next.before).toBe(true);
-    expect(next).toMatchObject({
-      sessionId: first.sessionId,
-      model: 'selected-model',
-      answered: true,
-    });
-    expect(next.workspaceDir).not.toBe(first.workspaceDir);
-    expect(f.observations.map((o) => o.digest)).toEqual(
-      [...f.tokens.values()].map((t) => createHash('sha256').update(t).digest('hex')),
-    );
-    expect(f.secrets.get).toHaveBeenCalledTimes(2);
-    expect(new Set(f.claims).size).toBe(2);
-    const rows = await pool.query('SELECT data FROM process_records WHERE execution_id=$1', [
-      f.executionId,
-    ]);
-    const records = JSON.stringify(rows.rows);
-    for (const secret of [...f.tokens.values(), ...f.claims, ...f.grants])
-      expect(records.includes(secret)).toBe(false);
-    for (const { workspaceDir } of f.observations)
-      await expect(readdir(workspaceDir)).rejects.toMatchObject({ code: 'ENOENT' });
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      expect(artifact).toMatchObject({
+        content: '# Plan',
+        provenance: { stageInstanceId: f.call().stage.stageInstanceId, executionId: f.executionId },
+      });
+      expect(await f.execution.getOutputs(f.executionId)).toContainEqual(
+        expect.objectContaining({ content: 'Resuming on main' }),
+      );
+      const [first, next] = f.observations;
+      expect(first.before).toBe(false);
+      expect(next.before).toBe(true);
+      expect(next).toMatchObject({
+        sessionId: first.sessionId,
+        model: 'selected-model',
+        answered: true,
+      });
+      expect(next.workspaceDir).not.toBe(first.workspaceDir);
+      expect(f.observations.map((o) => o.digest)).toEqual(
+        [...f.tokens.values()].map((t) => createHash('sha256').update(t).digest('hex')),
+      );
+      expect(f.secrets.get).toHaveBeenCalledTimes(2);
+      expect(new Set(f.claims).size).toBe(2);
+      const rows = await pool.query('SELECT data FROM process_records WHERE execution_id=$1', [
+        f.executionId,
+      ]);
+      const records = JSON.stringify(rows.rows);
+      for (const secret of [...f.tokens.values(), ...f.claims, ...f.grants])
+        expect(records.includes(secret)).toBe(false);
+      for (const { workspaceDir } of f.observations)
+        await expect(readdir(workspaceDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each(['lost reply', 'revoked'])(
   'stops after a %s redemption without launching or retrying Copilot',
