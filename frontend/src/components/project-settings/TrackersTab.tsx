@@ -33,7 +33,9 @@ interface Props {
   reload: () => Promise<void>;
 }
 
-export function TrackersTab({ project, canEdit, reload }: Props) {
+export function TrackersTab({ project, canEdit: mayEdit, reload }: Props) {
+  const managed = project.trackers?.some((b) => b.managed);
+  const canEdit = mayEdit && !managed;
   const [searchParams, setSearchParams] = useSearchParams();
   const resumeJiraBinding = searchParams.get('reconnectJiraBinding');
   const resumeJiraPicker = searchParams.get('addJiraProject') === '1' || !!resumeJiraBinding;
@@ -81,11 +83,12 @@ export function TrackersTab({ project, canEdit, reload }: Props) {
   } | null>(null);
 
   useEffect(() => {
+    if (managed) return;
     trackersService
       .listConnections()
       .then((conns) => setTrackerConnections(Array.isArray(conns) ? conns : []))
       .catch(() => setTrackerConnections([]));
-  }, []);
+  }, [managed]);
 
   const bindings = project.trackers ?? [];
   const hasAzureRepos =
@@ -308,7 +311,11 @@ export function TrackersTab({ project, canEdit, reload }: Props) {
             {bindings.length} configured
           </span>
         }
-        description="Issue trackers wired to this space — sprints can start straight from their issues."
+        description={
+          managed
+            ? 'GitHub Issues is managed by the hosted controller.'
+            : 'Issue trackers wired to this space — sprints can start straight from their issues.'
+        }
       >
         <div className="space-y-4">
           {error && (

@@ -25,6 +25,19 @@ export const deliveryView = (meta, delivery) => {
       : null,
     leaseUntil: delivery.leaseUntil,
     ...(delivery.hostedGitHub && { githubPhase: delivery.phase }),
+    ...(delivery.hostedGitHub &&
+      delivery.tracker && {
+        issueSync:
+          delivery.tracker.state === 'BLOCKED'
+            ? 'blocked'
+            : delivery.tracker.lastError
+              ? 'retry'
+              : delivery.tracker.state === 'COMPLETED'
+                ? 'closed'
+                : delivery.tracker.state === 'WAITING_FOR_MERGE'
+                  ? 'waiting'
+                  : 'pending',
+      }),
     repositories: (delivery.repositories ?? []).map(
       ({
         repoId,

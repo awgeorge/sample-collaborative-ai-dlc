@@ -16,6 +16,14 @@ const spinner = (
   <LoaderCircle aria-hidden className="inline size-4 animate-spin motion-reduce:animate-none" />
 );
 
+const issueStatus = {
+  pending: 'Updating the source GitHub issue…',
+  waiting: 'Delivery links posted to the source GitHub issue.',
+  closed: 'Merge confirmed and source GitHub issue closed.',
+  retry: 'GitHub issue update pending. The controller will retry automatically.',
+  blocked: 'GitHub issue update stopped. Check the issue and GitHub App permissions.',
+};
+
 const labels: Record<string, string> = {
   unknown: 'Pull request status unknown',
   pending: 'Ready to open a pull request',
@@ -179,14 +187,18 @@ export function DeliveryStatus({
                 : labels[status]}
             </p>
           )}
-        {managed === 'tracking' && (
-          <p role="status">
-            {rows.some((r) => r.prState === 'closed')
-              ? 'Reopen the closed pull request in GitHub to continue.'
-              : 'Waiting for all pull requests to merge in GitHub.'}
-          </p>
+        {shown?.issueSync && <p role="status">{issueStatus[shown.issueSync]}</p>}
+        {managed === 'tracking' &&
+          !rows.every((r) => r.status === 'no_change' || r.prState === 'merged') && (
+            <p role="status">
+              {rows.some((r) => r.prState === 'closed')
+                ? 'Reopen the closed pull request in GitHub to continue.'
+                : 'Waiting for all pull requests to merge in GitHub.'}
+            </p>
+          )}
+        {managed === 'cleanup' && shown?.issueSync !== 'pending' && (
+          <p role="status">Checking generated branches for cleanup…</p>
         )}
-        {managed === 'cleanup' && <p role="status">Checking generated branches for cleanup…</p>}
         {rows.map((repo) => {
           const terminalPr = repo.pr && ['closed', 'merged'].includes(repo.prState ?? '');
           return (

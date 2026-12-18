@@ -397,6 +397,27 @@ describe('IntentComposePage', () => {
     expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
   });
 
+  it('shows a hosted GitHub source without requesting unsupported attachment imports', async () => {
+    trackerAttachments.mockClear();
+    get.mockResolvedValue(
+      draftIntent({
+        hostedCopilot: { model: 'approved-model' },
+        executionEnabled: true,
+        source: {
+          bindingId: 'github-issues-1',
+          provider: 'github-issues',
+          instance: null,
+          resourceId: '7',
+          resourceType: 'issue',
+          resourceUrl: 'https://github.com/team/app/issues/7',
+        },
+      }),
+    );
+    renderPage(undefined, { wizardStep: 1, importTrackerAttachments: true });
+    expect(await screen.findByText('Start from an issue')).toBeInTheDocument();
+    expect(trackerAttachments).not.toHaveBeenCalled();
+  });
+
   it('starts a hosted draft with its approved model and the saved revision without selecting an AWS CLI', async () => {
     get.mockResolvedValue(
       draftIntent({ hostedCopilot: { model: 'approved-model' }, executionEnabled: true }),

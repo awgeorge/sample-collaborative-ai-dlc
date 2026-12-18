@@ -50,6 +50,7 @@ export interface ProjectRepo {
 // only writes synthetic GitHub-issues bindings via the migration; Phase 3
 // adds Jira and the connect/select UI.
 export interface TrackerBinding {
+  managed?: boolean;
   connectionUserId?: string | null;
   cloudId?: string | null;
   externalProjectId?: string | null;

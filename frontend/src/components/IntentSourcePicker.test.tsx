@@ -348,3 +348,35 @@ describe('IntentSourcePicker', () => {
     expect(lastRequest()).toEqual(['open', undefined, {}]);
   });
 });
+
+it('offers open managed issues even if the first GitHub page contains only PRs', async () => {
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  try {
+    listIssuePages.mockImplementation(async function* () {
+      yield { items: [], totalCount: null, done: false };
+      yield { items: [issue('7', 'Issue')], totalCount: null, done: true };
+    });
+    const tracker = { ...binding('github-issues'), managed: true, externalProjectKey: 'team/app' };
+    const select = vi.fn();
+    render(
+      <IntentSourcePicker
+        project={{ id: 'p1', trackers: [tracker] } as unknown as Project}
+        selected={null}
+        onSelect={select}
+      />,
+    );
+    expect(screen.getByText(/issue closes after all requests merge/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Closed' })).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    await userEvent.click(await screen.findByRole('button', { name: /Issue 7/ }));
+    expect(select).toHaveBeenCalledWith(expect.objectContaining({ resourceId: '7' }), tracker);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

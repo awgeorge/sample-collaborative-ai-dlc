@@ -259,6 +259,7 @@ it('tracks hosted reviews and cleanup without offering manual delivery actions',
       delivery={{
         status: 'succeeded',
         githubPhase: 'complete',
+        issueSync: 'closed',
         repositories: [
           { ...published, prState: 'merged', cleanup: 'removed' },
           { ...repo, repoId: 'owner/lib', status: 'no_change', cleanup: 'retained' },
@@ -266,6 +267,7 @@ it('tracks hosted reviews and cleanup without offering manual delivery actions',
       }}
     />,
   );
+  expect(screen.getByText(/source GitHub issue closed/)).toBeInTheDocument();
   expect(screen.getByText(/was merged/)).toBeInTheDocument();
   expect(screen.getByText('Generated branches removed.')).toBeInTheDocument();
   expect(screen.getByText(/kept for safety/)).toBeInTheDocument();

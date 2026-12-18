@@ -777,7 +777,7 @@ function IntentComposePageContent() {
               }
               onRemove={removeAttachment}
             >
-              {intent?.source && projectId && intentId && (
+              {!hosted && intent?.source && projectId && intentId && (
                 <TrackerAttachmentImport
                   key={`${intentId}:${intent.source.bindingId}:${intent.source.resourceId}`}
                   projectId={projectId}

@@ -1001,6 +1001,7 @@ export interface IntentDetail {
 }
 
 export interface IntentDelivery {
+  issueSync?: 'blocked' | 'retry' | 'closed' | 'waiting' | 'pending';
   githubPhase?: 'publishing' | 'tracking' | 'cleanup' | 'complete';
   status: 'unknown' | 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'partial' | 'no_change';
   message?: string | null;
