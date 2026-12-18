@@ -1,3 +1,5 @@
+import { issueFixture } from './intent-issue-fixture.js';
+import { createGitHubIssues } from '../intent-github-issues.js';
 import { deliveryFixture } from './intent-delivery-fixture.js';
 import { artifact as sampleArtifact } from './artifact-fixture.js';
 import { githubFixture } from './intent-github-fixture.js';
@@ -27,6 +29,12 @@ import { intentFixture } from './intent-fixture.js';
 
 let platform, pool, container;
 const githubBindings = [];
+const issueAccess = vi.fn();
+const issues = createGitHubIssues({
+  bindings: githubBindings,
+  access: issueAccess,
+  origin: 'https://dashboard.invalid',
+});
 const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const keyId = 'https://test.vault.azure.net/keys/intent/' + randomUUID().replaceAll('-', '');
 const publicKeyFor = async (id) => (id === keyId ? publicKey : null);
@@ -49,6 +57,7 @@ beforeAll(async () => {
   platform = await createPostgresPlatform({
     intentLaunch: {
       github: githubBindings,
+      issues,
       route: 'c'.repeat(64),
       model: 'selected-model',
       releaseSha256: 'd'.repeat(64),
@@ -761,7 +770,9 @@ it.for([false, true])(
     };
     if (hosted) {
       onTestFinished(github.cleanup);
+      github.bindings[0].issueReaderInstallationId = 10;
       githubBindings.push(...github.bindings);
+      github.tracker = await seedIssue(f, github.bindings[0]);
       restoreDispatcher();
     }
     const snapshots = new Map();
@@ -923,7 +934,10 @@ it.for([false, true])(
 async function verifyDelivery(f, github, branch, repos) {
   const remote = deliveryFixture(github);
   // Rebuild the dispatcher from persisted state for every tick.
-  const tick = () => f.make({ githubAccess: remote.access }).reconcileDelivery();
+  const tracker = github.tracker;
+  const access = (...args) =>
+    args[2] === 'issues:write' ? tracker.access(...args) : remote.access(...args);
+  const tick = () => f.make({ githubAccess: access }).reconcileDelivery();
   const delivery = async () => (await f.execution.getExecutionRecords(f.executionId)).deliveries[0];
   expect(await delivery()).toMatchObject({ phase: 'publishing', status: 'in_progress' });
   expect(await f.intent.reconcileDelivery('other', {})).toBe('idle');
@@ -959,12 +973,38 @@ async function verifyDelivery(f, github, branch, repos) {
     repositories: [{ prState: 'merged' }, { prState: 'closed' }],
   });
   expect(remote.deleted).toEqual([]);
+  expect(tracker.writes).toEqual([]);
+  tracker.faults.lostComment = true;
+  expect(await tick()).toBe('retry');
+  expect(tracker.writes).toEqual(['comment']);
+  expect(tracker.comments[0].body).toContain(
+    'https://dashboard.invalid/space/' + f.scope.projectId + '/intent/' + f.executionId,
+  );
+  for (const repo of repos) {
+    expect(tracker.comments[0].body).toContain('https://github.com/' + repo + '/pull/1');
+    expect(tracker.comments[0].body).toContain('https://github.com/' + repo + '/tree/' + branch);
+  }
+  delete tracker.faults.lostComment;
+  tracker.faults.paged = true;
+  await deliveryDue(f);
+  for (let i = 0; i < 3; i++) expect(await tick()).toBe('done');
+  expect((await delivery()).tracker.state).toBe('WAITING_FOR_MERGE');
+  expect(tracker.writes).toEqual(['comment']);
+  expect(tracker.issue.state).toBe('open');
   remote.merge(remote.pulls[1]);
   await deliveryDue(f);
   expect(await tick()).toBe('done');
   expect(await tick()).toBe('done');
   expect((await delivery()).phase).toBe('cleanup');
   expect(remote.pulls).toHaveLength(2);
+  tracker.faults.lostClose = true;
+  expect(await tick()).toBe('retry');
+  expect(remote.deleted).toEqual([]);
+  expect(tracker.comments[1].body).toContain('All delivery pull requests have merged');
+  await deliveryDue(f);
+  for (let i = 0; i < 3; i++) expect(await tick()).toBe('done');
+  expect((await delivery()).tracker.state).toBe('COMPLETED');
+  expect(tracker.writes).toEqual(['comment', 'comment', 'close']);
   const unrelated = branch + '--s1-unit-other';
   github.git(repos[0], ['update-ref', 'refs/heads/' + unrelated, github.head(repos[0], branch)]);
   github.faults.lostDelete = repos[0];
@@ -996,4 +1036,26 @@ function deliveryDue(f) {
     "UPDATE process_records SET data=data || $2::jsonb WHERE execution_id=$1 AND record_key LIKE 'DELIVERY#%'",
     [f.executionId, { availableAt: '2000-01-01' }],
   );
+}
+
+// The lower-level schedule fixture starts from an existing execution. Give
+// it the same source pin as a configured dashboard draft.
+async function seedIssue(f, binding) {
+  const tracker = issueFixture(binding);
+  issueAccess.mockImplementation(tracker.access);
+  const project = { id: f.scope.projectId, gitRepo: binding.repo };
+  const pin = await issues.pin(project, {
+    bindingId: issues.trackers(project)[0].id,
+    resourceId: '7',
+    resourceType: 'issue',
+  });
+  await pool.query('UPDATE executions SET data=data || $2::jsonb WHERE execution_id=$1', [
+    f.executionId,
+    { source: pin.source },
+  ]);
+  await pool.query(
+    "INSERT INTO process_records(execution_id,record_key,data) VALUES($1,'INTENT_ISSUE',$2)",
+    [f.executionId, { sk: 'INTENT_ISSUE', executionId: f.executionId, ...pin }],
+  );
+  return tracker;
 }

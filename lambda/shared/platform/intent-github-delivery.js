@@ -1,3 +1,4 @@
+import { syncGitHubIssue } from './intent-github-sync.js';
 import { deliveryMarkers, selectDeliveryPr, withDeliveryMarker } from '../delivery-marker.js';
 import { mergedUnitPrDelivered } from '../unit-pr-delivery.js';
 import { githubRepository, verifyGitHub as check } from './intent-github-http.js';
@@ -212,5 +213,6 @@ export function createGitHubDelivery(access) {
       check((await head(update.name.slice('refs/heads/'.length))) === null);
     return 'removed';
   }
-  return { publish, cleanup };
+  const syncIssue = (task, beforeWrite) => syncGitHubIssue(access, task, beforeWrite);
+  return { publish, cleanup, syncIssue };
 }

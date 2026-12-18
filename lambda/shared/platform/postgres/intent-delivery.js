@@ -1,3 +1,4 @@
+import { queueIssue, reconcileIssue } from './intent-tracker.js';
 import { deliveryStatus } from '../../final-delivery-view.js';
 import { newDeliveryMarker } from '../../delivery-marker.js';
 import { deliveryKey } from '../../v2-process-keys.js';
@@ -54,7 +55,7 @@ async function unitRefs(db, ticket, row) {
 
 // One repository per timer claim. A full pass must establish delivery in
 // every repository before the first cleanup claim becomes eligible.
-function advance(record, now) {
+function advance(record, now, issue) {
   const rows = record.repositories;
   const phase = record.phase;
   record.updatedAt = now;
@@ -83,6 +84,7 @@ function advance(record, now) {
   } else {
     record.phase = record.status === 'succeeded' ? 'tracking' : 'publishing';
   }
+  if (!cleanup && issue) queueIssue(record, now);
 }
 
 export function createIntentDelivery({ pool, binding, load, read, put, ids, clock }) {
@@ -165,6 +167,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
   async function reconcile(route, provider) {
     const ticket = await claim(route);
     if (!ticket) return 'idle';
+    if (ticket.tracker?.due) return reconcileIssue({ ticket, owned, provider, put, clock, ids });
     const cleaning = ticket.phase === 'cleanup';
     const beforeWrite = () =>
       owned(ticket, async (context) => {
@@ -208,7 +211,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
             reason: 'GitHub delivery could not be verified. The controller will check again.',
           };
     }
-    return owned(ticket, async ({ db, record, row }) => {
+    return owned(ticket, async ({ db, record, row, run }) => {
       if (!cleaning) {
         delete row.prState;
         delete row.draft;
@@ -216,7 +219,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
       }
       Object.assign(row, outcome);
       if (row.pr) row.prMatch = true;
-      advance(record, clock());
+      advance(record, clock(), run.plan.githubIssue);
       await put(db, record);
       return row.status === 'uncertain' || row.cleanup === 'retry' ? 'retry' : 'done';
     });
