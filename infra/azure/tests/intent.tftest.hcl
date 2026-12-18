@@ -861,3 +861,78 @@ run "retain_intent_worker" {
     error_message = "Keep the previous private pool when selecting a new image and runtime."
   }
 }
+
+run "dashboard_intent_release" {
+  command = plan
+  variables {
+    telemetry               = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
+    intent_drain_verifier   = { client_id = "99999999-8888-0000-0000-000000000001", object_id = "99999999-8888-0000-0000-000000000002" }
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+      github = {
+        app_id     = "12345"
+        app_key_id = "https://aidlctest-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
+        repositories = [{
+          projectId = "project", repo = "example/app", repositoryId = 33, installationId = 41, issueReaderInstallationId = 42, baseBranch = "main"
+        }]
+      }
+    }
+    quorum = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "intent-copilot"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+    intent_dashboard = {
+      model          = "pinned-v1"
+      release_sha256 = sha256("dashboard-release")
+      issue_reader   = { app_id = "24680", app_key_id = "https://aidlctest-git.vault.azure.net/keys/reader/0123456789abcdef0123456789abcdef" }
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+
+  assert {
+    condition = (
+      !azurerm_function_app_flex_consumption.applications["api"].enabled &&
+      output.intent_deployment.dashboard.INTENT_COPILOT_MODEL == "pinned-v1" &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings.INTENT_RELEASE_SHA256 == sha256("dashboard-release") &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings.INTENT_HUB_NAME == "IntentRunV1" &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings.INTENT_STORAGE_ACCOUNT == "aidlctestijobs" &&
+      azurerm_function_app_flex_consumption.applications["api"].app_settings.INTENT_GITHUB_READER_APP_ID == "24680" &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["api"].app_settings), "INTENT_GITHUB_APP_KEY_ID") &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["broker"].app_settings), "INTENT_RELEASE_SHA256")
+    )
+    error_message = "The stopped API must share the exact private route and receive only reader authority."
+  }
+}
+
+run "reject_unbound_dashboard" {
+  command = plan
+  variables {
+    intent_dashboard = { release_sha256 = sha256("bad"), model = "auto" }
+  }
+  expect_failures = [var.intent_dashboard]
+}

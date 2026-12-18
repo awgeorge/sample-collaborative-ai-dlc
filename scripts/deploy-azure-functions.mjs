@@ -13,23 +13,28 @@ import { federatedCredential, management, releaseGroup, uuid } from './azure-rel
 
 const readJson = async (file) => JSON.parse(await readFile(file, 'utf8'));
 
-export function deploymentSites(binding, targets = functionTargets) {
+export function deploymentSite(binding, target) {
   const group = releaseGroup(binding);
-  const { prefix, sites } = binding;
+  const suffix = target.slice('azure-'.length);
+  const id = group + '/providers/Microsoft.Web/sites/' + binding.prefix + '-' + suffix;
+  const identity =
+    group +
+    '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' +
+    binding.prefix +
+    '-' +
+    (suffix === 'api' ? 'control' : suffix);
+  return { target, id, identity };
+}
+
+export function deploymentSites(binding, targets = functionTargets) {
+  const { sites } = binding;
   if (Object.keys(sites).length !== targets.length)
     throw new Error('Invalid Quorum deployment binding');
   return targets.map((target) => {
-    const suffix = target.slice('azure-'.length);
-    const id = group + '/providers/Microsoft.Web/sites/' + prefix + '-' + suffix;
-    if (sites[target]?.toLowerCase() !== id.toLowerCase())
+    const site = deploymentSite(binding, target);
+    if (sites[target]?.toLowerCase() !== site.id.toLowerCase())
       throw new Error('Unexpected deployment site for ' + target);
-    const identity =
-      group +
-      '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' +
-      prefix +
-      '-' +
-      (suffix === 'api' ? 'control' : suffix);
-    return { target, id, identity };
+    return site;
   });
 }
 

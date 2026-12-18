@@ -56,7 +56,56 @@ variable "intent_applications" {
   }
 }
 
+variable "intent_dashboard" {
+  description = "Opt in the stopped dashboard API to a specific approved intent release. No worker or task hub credentials."
+  type = object({
+    release_sha256 = string
+    model          = string
+    issue_reader   = optional(object({ app_id = string, app_key_id = string }))
+  })
+  default = null
+
+  validation {
+    condition = var.intent_dashboard == null ? true : try(
+      var.intent_host != null && var.intent_drain_verifier != null && var.quorum_applications != null &&
+      var.intent_applications.workflow_version == var.quorum_host.workflow_version &&
+      var.intent_applications.runtime_profile == var.quorum_host.runtime_profile &&
+      var.intent_applications.oauth_client_id == var.quorum_host.oauth_client_id &&
+      can(regex("^[a-f0-9]{64}$", var.intent_dashboard.release_sha256)) &&
+      can(regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$", var.intent_dashboard.model)) &&
+    lower(var.intent_dashboard.model) != "auto", false)
+    error_message = "A pinned digest and model, managed intent drain and an API with matching workflow, runtime and OAuth client are required."
+  }
+  validation {
+    condition = var.intent_dashboard == null ? true : (
+      try(anytrue([for r in var.intent_applications.github.repositories : r.issueReaderInstallationId != null]), false) ?
+      try(
+        can(regex("^[1-9][0-9]{0,15}$", var.intent_dashboard.issue_reader.app_id)) &&
+        can(regex("^https://[a-z0-9-]+[.]vault[.]azure[.]net/keys/[A-Za-z0-9-]{1,127}/[a-f0-9]{32}$", var.intent_dashboard.issue_reader.app_key_id)) &&
+        var.intent_dashboard.issue_reader.app_id != var.intent_applications.github.app_id &&
+        var.intent_dashboard.issue_reader.app_key_id != var.intent_applications.github.app_key_id,
+      false) : var.intent_dashboard.issue_reader == null
+    )
+    error_message = "Issue import needs a separate reader App and versioned signing key only when a repository has an issue reader installation."
+  }
+}
+
 locals {
+  # Only stable non-secret routing inputs enter the journal fingerprint.
+  # The digest is verified against the actual manifest at each transition.
+  intent_dashboard = var.intent_dashboard == null ? null : merge({
+    APPLICATION_ORIGIN   = try(var.quorum_applications.application_origin, null)
+    INTENT_COPILOT_MODEL = var.intent_dashboard.model
+    }, var.intent_dashboard.issue_reader == null ? {} : {
+    INTENT_GITHUB_READER_APP_ID = var.intent_dashboard.issue_reader.app_id
+    INTENT_GITHUB_READER_KEY_ID = var.intent_dashboard.issue_reader.app_key_id
+  })
+  intent_launch_settings = local.intent_dashboard == null ? {} : merge(local.intent_dashboard, {
+    AZURE_INTENT_START_ENABLED = "true"
+    INTENT_HUB_NAME            = try(var.intent_applications.hub_name, null)
+    INTENT_STORAGE_ACCOUNT     = try(var.intent_applications.storage_account, null)
+    INTENT_RELEASE_SHA256      = var.intent_dashboard.release_sha256
+  })
   intent_github = try(var.intent_applications.github, null)
   intent_github_api_settings = local.intent_github == null ? {} : {
     INTENT_GITHUB_REPOSITORIES = jsonencode([for repo in local.intent_github.repositories : {
@@ -147,7 +196,7 @@ output "intent_github_api_settings" {
 }
 
 output "intent_deployment" {
-  value = one([for key, app in local.intent_apps : merge(local.quorum_registry, local.intent_drain ? { drain_client_id = var.intent_drain_verifier.client_id } : {}, {
+  value = one([for key, app in local.intent_apps : merge(local.quorum_registry, local.intent_dashboard == null ? {} : { dashboard = local.intent_dashboard }, local.intent_drain ? { drain_client_id = var.intent_drain_verifier.client_id } : {}, {
     kind          = "intent-applications"
     client_id     = var.deployer_client_id
     publisher_id  = var.quorum_worker_publisher.client_id
@@ -161,7 +210,7 @@ output "intent_deployment" {
       max_sessions      = local.intent_workers[local.intent_active_key].max_sessions
       copilot_egress    = var.intent_pool.copilot_egress
       public_key_sha256 = sha256(local.intent_public_key)
-      route_sha256      = sha256(jsonencode(local.intent_settings))
+      route_sha256      = sha256(local.intent_dashboard == null ? jsonencode(local.intent_settings) : jsonencode({ settings = local.intent_settings, dashboard = local.intent_dashboard }))
     }
   })])
   depends_on = [azurerm_function_app_flex_consumption.intent, azurerm_private_endpoint.intent, azurerm_role_assignment.intent_executor, azurerm_role_assignment.intent_key, azurerm_role_assignment.intent_releases, azurerm_role_assignment.quorum_release_reader]

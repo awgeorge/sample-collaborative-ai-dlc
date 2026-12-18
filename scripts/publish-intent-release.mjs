@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { intentSiteControls, manageIntentSites } from './intent-lifecycle.mjs';
 import { verifyIntentDrainTarget, withVerifiedIntentDrain } from './quorum-drain.mjs';
 import { createHash } from 'node:crypto';
+import { isPinnedCopilotModel } from '../lambda/shared/platform/quorum-model.js';
 import { intentTaskHub } from '../lambda/azure-api/config.js';
 import { intentGitHubConfiguration } from '../lambda/shared/platform/azure/intent-github.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
@@ -24,8 +25,10 @@ import {
 } from './quorum-release-journal.mjs';
 
 // Match Terraform jsonencode, including the legacy HTML and line escapes.
-export function intentRouteHash(settings) {
-  const json = canonicalJson(settings).replace(
+export function intentRouteHash(settings, dashboard) {
+  // Preserve existing receipts. The digest is checked against the release
+  // manifest on each activation, not incorporated in the stable route.
+  const json = canonicalJson(dashboard === undefined ? settings : { settings, dashboard }).replace(
     /[<>&\u2028\u2029]/g,
     (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
   );
@@ -200,11 +203,34 @@ export function verifyIntentBinding(binding, release) {
     !uuid.test(binding.publisher_id) ||
     binding.client_id.toLowerCase() === binding.publisher_id.toLowerCase() ||
     Object.keys(binding.settings).length !== sites.length ||
-    intentRouteHash(binding.settings) !== binding.pool_settings.route_sha256 ||
+    intentRouteHash(binding.settings, binding.dashboard) !== binding.pool_settings.route_sha256 ||
     binding.settings['azure-intent-controller'].INTENT_RUNTIME_VERSION !== release.runtime_version
   )
     throw new Error('Expected the approved intent deployment binding and runtime');
   for (const { target } of sites) verifyHostBinding(binding, target);
+  if (binding.dashboard !== undefined) {
+    const controller = binding.settings['azure-intent-controller'];
+    const dashboard = binding.dashboard;
+    const fields = [
+      'APPLICATION_ORIGIN',
+      'INTENT_COPILOT_MODEL',
+      'INTENT_GITHUB_READER_APP_ID',
+      'INTENT_GITHUB_READER_KEY_ID',
+    ];
+    if (
+      !binding.drain_client_id ||
+      !dashboard ||
+      Object.keys(dashboard).some((name) => !fields.includes(name)) ||
+      !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(dashboard.APPLICATION_ORIGIN) ||
+      !isPinnedCopilotModel(dashboard.INTENT_COPILOT_MODEL)
+    )
+      throw new Error('Invalid dashboard binding');
+    // Compare the reader against the controller's signing authority without
+    // ever forwarding publication credentials to the API.
+    const reader = intentGitHubConfiguration({ ...controller, ...dashboard }, true);
+    if (!reader && fields.slice(2).some((key) => Object.hasOwn(dashboard, key)))
+      throw new Error('Unexpected dashboard reader');
+  }
   return poolTarget(binding, release.worker_digest, 'intent');
 }
 
@@ -376,7 +402,14 @@ export async function publishIntentRelease({
   await verifyPools();
   async function deploy(drain) {
     const controls = lifecycle
-      ? intentSiteControls({ binding, source, request, verifyHost: verifyLiveHost, wait })
+      ? intentSiteControls({
+          binding,
+          source,
+          request,
+          verifyHost: verifyLiveHost,
+          wait,
+          approvedHash,
+        })
       : undefined;
     let result;
     if (lifecycle && !plan.completed) {
@@ -412,6 +445,7 @@ export async function publishIntentRelease({
       },
     });
     await verifyStopped();
+    if (rollback) await controls.verifyDashboard(false);
     const { journal_anchor } = await plan.complete(operations);
     return { ...receipt, ...result, operations, journal_anchor };
   }

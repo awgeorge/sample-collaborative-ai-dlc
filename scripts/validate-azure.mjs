@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
 import {
   azureApiConfiguration,
+  azureIntentLaunchConfiguration,
   azureQuorumConfiguration,
   intentTaskHub,
 } from '../lambda/azure-api/config.js';
@@ -235,7 +236,7 @@ try {
   );
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
-  let hostPlan, intentPlan, managedPlan;
+  let hostPlan, intentPlan, managedPlan, dashboardPlan;
   await run(
     [
       'test',
@@ -248,6 +249,7 @@ try {
       if (event.test_plan) {
         if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
         if (event['@testrun'] === 'managed_intent_release') managedPlan = event.test_plan;
+        if (event['@testrun'] === 'dashboard_intent_release') dashboardPlan = event.test_plan;
         if (event['@testrun'] === 'intent_private_release') intentPlan = event.test_plan;
       } else {
         console.log(event['@message']);
@@ -261,6 +263,25 @@ try {
   verifyIntentPlan(intentPlan, false);
   assert.ok(managedPlan, 'Missing managed intent deployment');
   verifyIntentPlan(managedPlan, true);
+  assert.ok(dashboardPlan, 'Missing dashboard deployment');
+  verifyIntentPlan(dashboardPlan, true);
+  const api = dashboardPlan.resource_changes.find(
+    (resource) =>
+      resource.type === 'azurerm_function_app_flex_consumption' &&
+      resource.name === 'applications' &&
+      resource.index === 'api',
+  ).change.after.app_settings;
+  const launch = azureIntentLaunchConfiguration(api, {
+    getToken: () => assert.fail('Unexpected live authentication'),
+  });
+  assert.equal(launch.model, 'pinned-v1');
+  assert.equal(
+    launch.releaseSha256,
+    createHash('sha256').update('dashboard-release').digest('hex'),
+  );
+  assert.equal(launch.github[0].issueReaderInstallationId, 42);
+  assert.ok(launch.issues);
+
   console.log('Private intent host settings verified.');
   console.log('Quorum host, controller and consent settings verified.');
 } finally {

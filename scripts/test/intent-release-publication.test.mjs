@@ -453,7 +453,17 @@ const githubSettings = {
   INTENT_GITHUB_APP_KEY_ID: 'https://aidlctest-git.vault.azure.net/keys/github/' + 'b'.repeat(32),
 };
 
-async function hosted(t, github = false) {
+async function hosted(t, github = false, dashboard = false) {
+  const api =
+    dashboard &&
+    (
+      await fixture(t, {
+        targets: ['azure-api'],
+        changeSite(site) {
+          if (faults.liveApi) site.properties.state = 'Running';
+        },
+      })
+    ).options;
   const running = new Set(),
     writes = [],
     pools = new Map();
@@ -486,6 +496,38 @@ async function hosted(t, github = false) {
       Object.assign(binding.settings['azure-intent-controller'], githubSettings);
       binding.pool_settings.route_sha256 = intentRouteHash(binding.settings);
     }
+    if (dashboard) {
+      const controller = binding.settings['azure-intent-controller'];
+      const [repository] = JSON.parse(controller.INTENT_GITHUB_REPOSITORIES);
+      controller.INTENT_GITHUB_REPOSITORIES = JSON.stringify([
+        { ...repository, issueReaderInstallationId: 94 },
+      ]);
+      binding.dashboard = {
+        APPLICATION_ORIGIN: 'https://app.example.org',
+        INTENT_COPILOT_MODEL: 'pinned-v1',
+        INTENT_GITHUB_READER_APP_ID: '456',
+        INTENT_GITHUB_READER_KEY_ID:
+          'https://aidlctest-git.vault.azure.net/keys/reader/' + 'e'.repeat(32),
+      };
+      binding.pool_settings.route_sha256 = intentRouteHash(binding.settings, binding.dashboard);
+      f.dashboard = {
+        ...binding.dashboard,
+        PLATFORM_PROVIDER: 'azure',
+        AZURE_CONTROL_CLIENT_ID: id(4),
+        ENTRA_TENANT_ID: binding.tenant_id,
+        AZURE_POSTGRES_URL:
+          'postgres://aidlctest-control@aidlctest-postgres.postgres.database.azure.com/aidlc',
+        AZURE_BLOB_ENDPOINT: controller.AZURE_BLOB_ENDPOINT,
+        AZURE_RUNTIME_PROFILE: 'copilot',
+        AZURE_WORKFLOW_VERSION: 'v1',
+        COPILOT_OAUTH_CLIENT_ID: 'fixture',
+        AZURE_INTENT_START_ENABLED: 'true',
+        INTENT_HUB_NAME: 'IntentRunV1',
+        INTENT_STORAGE_ACCOUNT: 'aidlctestijobs',
+        INTENT_RELEASE_SHA256: apps.approvedHash,
+        INTENT_GITHUB_REPOSITORIES: controller.INTENT_GITHUB_REPOSITORIES,
+      };
+    }
     const own = maintenance(binding);
     guard ??= own;
     journal ??= f.journal;
@@ -495,6 +537,14 @@ async function hosted(t, github = false) {
     Object.assign(apps.env, guard.env);
     apps.fetcher = async (url, request) => {
       const { pathname } = new URL(url);
+      if (dashboard && pathname.startsWith(api.binding.sites['azure-api'])) {
+        if (pathname.endsWith('/config/appsettings/list')) {
+          assert.equal(request.method, 'POST');
+          return Response.json({ properties: { ...f.dashboard, ...faults.api?.(running) } });
+        }
+        assert.equal(request.method, 'GET');
+        return api.fetcher(url, request);
+      }
       if (pathname.includes('/sessionPools/'))
         return pools.get(pathname.split('/').at(-1))(url, request);
       const target = targets.find((name) => pathname.startsWith(binding.sites[name]));
@@ -874,4 +924,59 @@ test('rechecks site settings after long scans and registrations before opening a
   assert.equal(running.size, 0);
   assert.equal(state.row.active, null);
   assert.deepEqual(settings(), first.apps.binding.settings);
+});
+
+test('checks the private API against the manifest, controller and GitHub reader before admission', async (t) => {
+  const { first, stage, initial, writes, state, faults, running } = await hosted(t, true, true);
+  assert.ok((await stage(first, 'readiness')).ready);
+  for (const change of [
+    { INTENT_RELEASE_SHA256: hash('stale') },
+    { INTENT_HUB_NAME: 'OtherHub' },
+    { INTENT_STORAGE_ACCOUNT: 'aidlctestqjobs' },
+    { COPILOT_OAUTH_CLIENT_ID: 'other' },
+    { INTENT_COPILOT_MODEL: 'auto' },
+    { INTENT_GITHUB_REPOSITORIES: '[]' },
+    { INTENT_GITHUB_READER_APP_ID: '123' },
+    { INTENT_GITHUB_READER_KEY_ID: undefined },
+    { INTENT_GITHUB_APP_KEY_ID: 'unexpected' },
+    { IntentStorage: 'overridden' },
+  ]) {
+    faults.api = () => change;
+    await assert.rejects(stage(first, 'activate'), /Dashboard launch profile/);
+    assert.equal(state.row.active, null);
+  }
+  delete faults.api;
+  faults.liveApi = true;
+  await assert.rejects(stage(first, 'activate'), /stopped private/);
+  assert.deepEqual(writes, []);
+  faults.liveApi = false;
+  faults.api = (hosts) => (hosts.size === 3 ? { INTENT_HUB_NAME: 'changed' } : {});
+  await assert.rejects(stage(first, 'activate'), /Dashboard launch profile/);
+  assert.equal(state.row.active, null);
+  assert.equal(running.size, 0);
+  delete faults.api;
+  await stage(first, 'activate');
+  faults.liveApi = true;
+  await stage(first, 'activate');
+  assert.equal(state.row.active, initial.sha256);
+  faults.api = () => ({ INTENT_HUB_NAME: 'wrong' });
+  await assert.rejects(stage(first, 'readiness'), /Dashboard launch profile/);
+  await stage(first, 'drain');
+  assert.equal(state.row.active, null);
+});
+
+test('a dashboard still pinned to the newer release blocks rollback and a retry checks the restored target', async (t) => {
+  const { first, stage, candidate, state, writes } = await hosted(t, true, true);
+  const second = await candidate(hash('newer'));
+  const next = await stage(second, 'applications');
+  const restore = () => stage(first, 'rollback', next, rollbackEnv(second));
+  const approved = first.dashboard.INTENT_RELEASE_SHA256;
+  first.dashboard.INTENT_RELEASE_SHA256 = next.sha256;
+  await assert.rejects(restore(), /Dashboard launch profile/);
+  assert.deepEqual(writes, []);
+  first.dashboard.INTENT_RELEASE_SHA256 = approved;
+  await restore();
+  assert.equal(state.row.active, null);
+  first.dashboard.INTENT_RELEASE_SHA256 = next.sha256;
+  await assert.rejects(restore(), /Dashboard launch profile/);
 });
