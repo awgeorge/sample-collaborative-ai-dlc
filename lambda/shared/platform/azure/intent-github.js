@@ -29,9 +29,15 @@ export function createIntentGitHubAccess({
     throw unavailable();
   const client =
     signer ?? new CryptographyClient(keyId, credential, { retryOptions: { maxRetries: 0 } });
-  return async (projectId, binding, contents) => {
+  return async (projectId, binding, contents, pullRequests) => {
     requireGitHubBinding(bindings, projectId, binding);
-    if (!['read', 'write'].includes(contents)) throw unavailable();
+    if (
+      !['read', 'write'].includes(contents) ||
+      (pullRequests !== undefined && !['read', 'write'].includes(pullRequests)) ||
+      (contents === 'write' && pullRequests === 'write')
+    )
+      throw unavailable();
+    const requested = { contents, ...(pullRequests && { pull_requests: pullRequests }) };
     try {
       const now = Math.floor(clock() / 1000);
       const input =
@@ -54,7 +60,7 @@ export function createIntentGitHubAccess({
           },
           body: JSON.stringify({
             repository_ids: [binding.repositoryId],
-            permissions: { contents },
+            permissions: requested,
           }),
         },
       );
@@ -72,9 +78,10 @@ export function createIntentGitHubAccess({
         typeof token !== 'string' ||
         !token ||
         !(Date.parse(expires) > clock()) ||
-        permissions?.contents !== contents ||
+        Object.entries(requested).some(([name, level]) => permissions?.[name] !== level) ||
         Object.entries(permissions).some(
-          ([name, level]) => name !== 'contents' && !(name === 'metadata' && level === 'read'),
+          ([name, level]) =>
+            !Object.hasOwn(requested, name) && !(name === 'metadata' && level === 'read'),
         ) ||
         !Array.isArray(repositories) ||
         repositories?.length !== 1 ||

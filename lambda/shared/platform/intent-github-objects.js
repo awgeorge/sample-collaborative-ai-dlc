@@ -1,19 +1,14 @@
 import { createHash } from 'node:crypto';
-import { githubApiBase, githubFetch } from '../git-providers/github-instance.js';
-import { isSafeRef, repoCheckoutPath } from '../repo-validation.js';
+import { githubRepository, verifyGitHub as check } from './intent-github-http.js';
+import { repoCheckoutPath } from '../repo-validation.js';
 import {
   checkpointEntries,
   checkpointLimit,
   checkContent,
   validateEntry,
 } from './intent-checkpoint.js';
-import { readHttpJson } from './http.js';
 import { UnsupportedGitHubSnapshot } from './intent-github.js';
 
-const failed = () => new Error('GitHub repository verification failed');
-function check(value) {
-  if (!value) throw failed();
-}
 function sha(value) {
   check(typeof value === 'string' && /^[a-f0-9]{40}$/.test(value));
   return value;
@@ -86,38 +81,12 @@ function hashTree(dir) {
 
 export function createGitHubObjects(access) {
   async function client(projectId, binding, permissions) {
-    const { token, fetchImpl } = await access(projectId, binding, permissions);
-    const url = githubApiBase() + '/repos/' + binding.repo + '/git/';
-    async function request(path, body, method = body ? 'POST' : 'GET', missing = false) {
-      try {
-        const response = await githubFetch(fetchImpl, url + path, {
-          method,
-          redirect: 'error',
-          signal: AbortSignal.timeout(20000),
-          headers: {
-            Authorization: 'Bearer ' + token,
-            Accept: 'application/vnd.github+json',
-            'Content-Type': 'application/json',
-          },
-          body: body && JSON.stringify(body),
-        });
-        if (response.status !== (method === 'POST' ? 201 : 200)) {
-          await response.body?.cancel();
-          if (missing && response.status === 404) return null;
-          throw failed();
-        }
-        return await readHttpJson(response, checkpointLimit + 1024 * 1024);
-      } catch {
-        throw failed();
-      }
-    }
-    async function head(branch) {
-      check(isSafeRef(branch));
-      const ref = await request('ref/heads/' + branch, undefined, 'GET', true);
-      if (!ref) return null;
-      check(ref.ref === 'refs/heads/' + branch && ref.object?.type === 'commit');
-      return sha(ref.object.sha);
-    }
+    const { head, request: send } = githubRepository(
+      binding,
+      await access(projectId, binding, permissions),
+    );
+    const request = (path, body, method) =>
+      send('/git/' + path, { body, method, limit: checkpointLimit + 1024 * 1024 });
     // A lost write acknowledgement is reconciled by reading the exact ref.
     // Never move an unknown head, force a push or update a source branch.
     async function updateRef(branch, expected, next, beforeWrite) {

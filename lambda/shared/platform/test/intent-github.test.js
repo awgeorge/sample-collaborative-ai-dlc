@@ -118,3 +118,21 @@ it('denies expired, broadened or misdirected installation responses and sanitize
     'Hosted GitHub access unavailable',
   );
 });
+
+it('separates PR publication, polling and branch cleanup permissions', async () => {
+  for (const [contents, pull_requests] of [
+    ['read', 'write'],
+    ['read', 'read'],
+    ['write', 'read'],
+  ]) {
+    const permissions = { contents, pull_requests };
+    const { access, fetcher } = app({ permissions: { ...permissions, metadata: 'read' } });
+    await access(projectId, binding, contents, pull_requests);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).permissions).toEqual(permissions);
+    await expect(access(projectId, binding, contents)).rejects.toThrow();
+  }
+  const { access, signer } = app();
+  await expect(access(projectId, binding, 'write', 'write')).rejects.toThrow();
+  expect(signer.signData).not.toHaveBeenCalled();
+  await expect(access(projectId, binding, 'write', 'read')).rejects.toThrow();
+});
