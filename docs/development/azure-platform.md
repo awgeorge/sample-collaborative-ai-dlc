@@ -432,7 +432,8 @@ Immutable generation references and relationship snapshots are captured before a
 supersession; artifact and file retirement commit together without touching
 sibling stages. Aggregate archive snapshots are capped at 32 MiB, including
 metadata, before any write. The archive operation does not resume or rerun a
-stage; controller-wide rewind and hosted loop-back execution remain unimplemented.
+stage. The [sequential controller](#hosted-cancellation-listener-recovery-and-rewind)
+can rewind a run. Hosted loop-back execution remains unavailable.
 Execution-wide grants cannot invent a stage owner, and stage writes must name
 the intent's execution. Other graph operations return `operation_unavailable`.
 
@@ -624,7 +625,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-parallel scheduling, rewind and hosted Codex credential integration,
+parallel scheduling, multi-lane rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -992,8 +993,44 @@ access. Platform administrators also need membership.
 5. The private controller delivers queued starts and gate answers. Retain
    the matching API profile for in-flight answers. Closing admission blocks
    new starts while existing work drains. An unmatched release hash also
-   blocks new starts. Cancellation, native execution, hidden test releases,
-   autonomous gates and parallel scheduling are unavailable on this path.
+   blocks new starts. Native execution, hidden test releases, autonomous
+   gates and parallel scheduling are unavailable on this path.
+
+### Hosted cancellation, listener recovery and rewind
+
+Use the same opt-in API profile and POST under
+`/projects/{projectId}/intents/{intentId}`. Send the displayed
+`hostedCopilot.runVersion` as `ifRunVersion` on every request. Reload on
+a stale version. The API resolves the actual run and route, checks current
+space write access and applies the pinned stage decision policy. The
+controller serializes changes with worker callbacks and human answers.
+
+- **Cancel run** uses `/cancel` for `CREATED`, `WAITING` or `FAILED`. It
+  returns the cancelled intent with HTTP 200. A repeat for the same run
+  is safe. The controller retires pending gates, preserves answers, fences
+  further writes and queues a wake. A running stage must park or finish first.
+- **Recover run** uses `/recover` for `CREATED`, `RUNNING` or `WAITING`.
+  HTTP 202 acknowledges the request. The relay reuses the committed start
+  and its lease rules. It wakes a matching running listener or starts the
+  same instance ID if missing, failed or terminated. Pending starts stay
+  pending. Conflicting, suspended or completed instances need investigation.
+  Recovery preserves the cursor, credential, worker job, gate and attempt.
+- **Restart from a stage** uses `/rewind` for `WAITING`, `FAILED`,
+  `CANCELLED` or `SUCCEEDED`. Supply an executed `fromStageId` and optional
+  `guidance` up to 16 KiB. HTTP 202 returns `intent` and `steering`. The
+  caller needs decision access for every reached stage being replaced and
+  their own connected Copilot account. The transaction archives affected
+  stage records, artifacts and code, retires pending questions and targeted
+  guidance, and queues a new run with the original plan and pins. The worker
+  starts from the preceding retained stage's sealed workspace, or a clean
+  workspace at the first stage. New attempts require fresh checks and approvals.
+
+Recovery and rewind require the run's original application release hash
+in the API profile. Rewind also requires active admission. Drain blocks new
+runs while allowing existing listeners to recover. Deploy the API, dashboard,
+controller and credential broker together before enabling these controls.
+Older hosts assume attempt zero. Existing runs without a stored controller
+attempt still use zero. No additional database migration is required.
 
 ### Durable Functions intent orchestration
 
@@ -2508,10 +2545,11 @@ responses are bounded to 4 MiB; use `artifactContent=separate` to page document
 bodies without substituting empty content.
 
 Intent creation, list, update and detail responses report `executionEnabled`
-for the individual record. The hosted API marks eligible drafts and active
-runs with `hostedCopilot.model`. Imported or foreign-host records report
-`readOnly: true` and `executionEnabled: false`. The dashboard keeps recovery
-and Quorum controls disabled for hosted Copilot runs.
+for the individual record. The hosted API marks eligible drafts and runs
+with `hostedCopilot.model` and includes `hostedCopilot.runVersion` for
+[run controls](#hosted-cancellation-listener-recovery-and-rewind).
+Imported or foreign-host records report `readOnly: true` and
+`executionEnabled: false`. Quorum edits stay disabled for hosted Copilot runs.
 Ordinary current-platform draft/document collaboration remains separate;
 reading history does not approve, resume or start work. The graph cache is
 cleared on authenticated-session end, and the audit uses the application's
@@ -2519,11 +2557,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                             |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, parallel scheduling, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, public cancellation, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                   |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, hosted cancellation, listener recovery and sequential rewind, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                           |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, parallel scheduling, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                      |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

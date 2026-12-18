@@ -135,7 +135,8 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   decisions and loopback-only reviewed-bundle publication tooling.
 - Opt-in dashboard configuration and startup of sequential Copilot intents.
   Configured drafts capture an immutable methodology release and project
-  settings. Only trusted controller activities can admit a new run.
+  settings. Trusted controller activities handle admission, cancellation,
+  listener recovery and rewind.
 - Single-tenant Entra verifier/MSAL facade; separate per-user Copilot consent,
   binding/revocation code; Key Vault signing and grant retirement adapters.
 - Production Yjs protocol with PostgreSQL leases/Blob checkpoints and local
@@ -160,8 +161,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, parallel scheduling, rewind, public
-  cancellation and autonomous stage approvals.
+- Remaining gate kinds and drafts, parallel scheduling, multi-lane rewind
+  and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
@@ -197,7 +198,11 @@ code with a dedicated dispatcher. The [dashboard startup profile](docs/developme
 defaults to disabled. It requires a registered methodology, matching
 controller settings, read access to the admission hash and a separately
 activated application release. Keep the API hash in sync after rollback.
-Keep the same route and run across retries. The
+The [hosted lifecycle controls](docs/development/azure-platform.md#hosted-cancellation-listener-recovery-and-rewind)
+use the displayed run version. Recover an interrupted listener on its original
+run. A stage rewind requires active admission and the new starter's connection.
+Upgrade the API, dashboard, controller and broker together for nonzero attempts.
+The
 [isolated dispatch guide](docs/development/azure-platform.md#isolated-intent-workers)
 covers the job lease, signed pool protocol and recovery after worker loss.
 Keep the original profile available until every running and parked intent
@@ -314,6 +319,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted cancellation, listener recovery and rewind through `736199c1`
+passed 234 focused platform tests on loopback PostgreSQL and Azurite,
+446 dashboard tests and 25 packaging and publication tests on 2026-12-18.
+The dashboard build passed. Tests covered concurrent requests, stale versions,
+withdrawn access, admission drain, failed transactions, checkpoint selection
+and fresh approvals on repeated rewind. Durable client and model calls were
+simulated. Hosted delivery, credentials and session cleanup remain unqualified.
 
 Hosted intent startup through `d454dcee` passed 143 focused platform tests
 on local PostgreSQL and Azurite, 299 dashboard tests and 25 packaging and
