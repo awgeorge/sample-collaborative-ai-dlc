@@ -701,8 +701,10 @@ export function createIntentWorkflowRepository({
     // External calls are outside the transaction. Each is idempotent for
     // the captured callback and the final transition rechecks that callback.
     if (action.dispatch) {
-      const ack = await observe('intent.dispatch', () => dispatch(action.dispatch));
-      if (ack?.accepted !== true) throw new Error('Intent stage dispatch not acknowledged');
+      await observe('intent.dispatch', async () => {
+        const ack = await dispatch(action.dispatch);
+        if (ack?.accepted !== true) throw new Error('Intent stage dispatch not acknowledged');
+      });
       return current(
         scope,
         async ({ db, run, cursor, row }) => {

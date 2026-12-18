@@ -1,3 +1,4 @@
+import { markOperationFailed } from './telemetry.js';
 import { extractJsonObject } from '../extract-json-object.js';
 import { quorumCliModels } from '../quorum-models.js';
 import {
@@ -72,17 +73,21 @@ export function createQuorumPhaseHandler({ activities, oneShot, dispatchBudgetMs
       active = await current();
       return active ? result : null;
     };
+    const closeFailedPhase = async () => {
+      const edit = await activities.closeQuorumEdit({ ...scope, fromState: phase });
+      if (edit?.state === 'FAILED') markOperationFailed();
+    };
     if (phase === 'PLANNING') {
       const out = await generate(buildPlanPrompt(work), work.artifact.id, 1);
       if (!active) return { accepted: true };
       const plan = out?.ok && typeof out.text === 'string' ? extractJsonObject(out.text) : null;
       if (Array.isArray(plan?.items)) await activities.recordQuorumPlan({ ...scope, plan });
-      else await activities.closeQuorumEdit({ ...scope, fromState: phase });
+      else await closeFailedPhase();
     } else {
       const rewrites = await generateCandidates(work, generate);
       if (!active) return { accepted: true };
       if (rewrites) await activities.applyQuorumEdit({ ...scope, rewrites });
-      else await activities.closeQuorumEdit({ ...scope, fromState: phase });
+      else await closeFailedPhase();
     }
     return { accepted: true };
   };

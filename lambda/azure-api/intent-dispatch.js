@@ -359,7 +359,7 @@ export function createAzureIntentDispatcher({
   }
 
   async function reconcile() {
-    const ticket = await workers.claim(profile);
+    const ticket = await telemetry.run('intent.claim', () => workers.claim(profile));
     if (!ticket) return 'idle';
     return telemetry.run('intent.worker', () => reconcileTicket(ticket), {
       parent: ticket.traceparent,

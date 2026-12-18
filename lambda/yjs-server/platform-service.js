@@ -28,11 +28,11 @@ export function createPlatformCollaborationServer({
     secret,
     enforceScope: true,
     onMetrics: telemetry.collaboration,
-    verifyJwt: (token) =>
-      telemetry.run('yjs.authenticate', async () => {
-        const user = await platform.identity.validateAccessToken(token);
-        return { sub: user.userId, exp: user.expiresAt };
-      }),
+    observeAuthentication: (authenticate) => telemetry.run('yjs.authenticate', authenticate),
+    verifyJwt: async (token) => {
+      const user = await platform.identity.validateAccessToken(token);
+      return { sub: user.userId, exp: user.expiresAt };
+    },
     authorize: access.lookup,
     authorizeMessage: access.lookup,
     // Direct database authorization must observe canonical run/role changes on

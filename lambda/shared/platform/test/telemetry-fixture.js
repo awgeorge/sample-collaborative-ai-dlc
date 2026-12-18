@@ -41,5 +41,19 @@ export async function localCollector(onTestFinished, sample = '1', status = 200)
     spans: () => records('Spans', 'spans'),
     logs: () => records('Logs', 'logRecords'),
     metrics: () => records('Metrics', 'metrics'),
+    operations(name) {
+      const counts = {};
+      for (const metric of records('Metrics', 'metrics')) {
+        if (metric.name !== 'aidlc_operations') continue;
+        for (const point of metric.sum.dataPoints) {
+          const labels = Object.fromEntries(
+            point.attributes.map((a) => [a.key, a.value.stringValue]),
+          );
+          if (labels.operation === name)
+            counts[labels.outcome] = (counts[labels.outcome] ?? 0) + point.asDouble;
+        }
+      }
+      return counts;
+    },
   };
 }

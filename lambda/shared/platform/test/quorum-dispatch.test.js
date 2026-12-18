@@ -1,3 +1,5 @@
+import { localCollector } from './telemetry-fixture.js';
+import { unobserved } from '../telemetry.js';
 import { randomUUID } from 'node:crypto';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createAzureQuorumRunner } from '../../../azure-broker/quorum-runner.js';
@@ -264,7 +266,7 @@ it('binds the grant to its prompt, model, phase, attempt, document and current a
   expect((await f.receipts())[0].started).toBe(false);
 });
 
-async function service(f) {
+async function service(f, telemetry = unobserved) {
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const tenantId = randomUUID();
   const clientId = randomUUID();
@@ -289,16 +291,19 @@ async function service(f) {
   const credential = { getToken: vi.fn(async () => ({ token })) };
   const invokeIsolated = vi.fn().mockResolvedValue({ ok: true, text: '{"items":[]}' });
   const secrets = { get: vi.fn(async () => 'gho_fixtureOnly') };
-  const handle = createQuorumModelApi({
-    identity: { tenantId, audience, clientId, keySet: publicKey },
-    activities: (await f.open()).controllerActivities,
-    copilot: {
-      repository: accounts,
-      secrets,
-    },
-    invokeIsolated,
-    now: f.now,
-  });
+  const handle = telemetry.http(
+    'quorum.model',
+    createQuorumModelApi({
+      identity: { tenantId, audience, clientId, keySet: publicKey },
+      activities: (await f.open()).controllerActivities,
+      copilot: {
+        repository: accounts,
+        secrets,
+      },
+      invokeIsolated,
+      now: f.now,
+    }),
+  );
   const send = (body, access = token, signal) =>
     handle(
       new Request(origin + '/api/quorum/invoke', {
@@ -487,9 +492,12 @@ it('runs a signed worker turn through the private host and replays only the stor
   }
 });
 
-it('avoids claiming cancelled work and forwards later cancellation to the isolated runner', async () => {
+it('avoids claiming cancelled work and forwards later cancellation to the isolated runner', async ({
+  onTestFinished,
+}) => {
   const f = await pending();
-  const s = await service(f);
+  const collector = await localCollector(onTestFinished);
+  const s = await service(f, collector.host('aidlc-quorum'));
   const { grant } = await f.actions.reserveQuorumDispatch(f.request, 30000);
   expect((await s.send(grant, undefined, AbortSignal.abort())).status).toBe(409);
   expect(s.secrets.get).not.toHaveBeenCalled();
@@ -503,6 +511,8 @@ it('avoids claiming cancelled work and forwards later cancellation to the isolat
   });
   expect((await s.send(grant, undefined, controller.signal)).status).toBe(204);
   expect(cancelled).toBe(true);
+  await collector.shutdown();
+  expect(collector.operations('quorum.model')).toEqual({ rejected: 1, error: 1 });
   expect(await s.dispatch()(shot(f.request))).toEqual({ ok: false });
   expect(s.invokeIsolated).toHaveBeenCalledOnce();
 });

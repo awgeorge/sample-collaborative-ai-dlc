@@ -1,3 +1,6 @@
+import { createAzureIntentDispatcher } from '../../../azure-api/intent-dispatch.js';
+import { createIntentDelivery } from '../postgres/intent-delivery.js';
+import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { expect, it, vi } from 'vitest';
 import { createTelemetry } from '../azure/telemetry.js';
 import { observe, recordUsage, resumeTrace, traceFields, unobserved } from '../telemetry.js';
@@ -165,4 +168,49 @@ it('preserves application results when the collector refuses all signals', async
   });
   await c.shutdown();
   expect(new Set(c.batches.map((b) => b.path)).size).toBe(3);
+});
+
+it('distinguishes empty polls from failures before the timer can obtain a ticket', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const telemetry = c.host('aidlc-intent-controller');
+  const unavailable = new Error('private database failure');
+  const fail = async () => {
+    throw unavailable;
+  };
+  const claim = vi.fn().mockResolvedValueOnce(null).mockImplementation(fail);
+  const worker = createAzureIntentDispatcher({
+    platform: {
+      binding: {},
+      controllerActivities: { intentWorkflow: { workers: { claim } } },
+      grants: { retireGrant: fail, isRetired: fail },
+      blobs: { get: fail, put: fail, describe: fail },
+    },
+    taskHub: { name: 'IntentHub', account: 'intenttest' },
+    credential: { getToken: fail },
+    sign: fail,
+    engineEndpoint: 'https://engine.invalid/api/intent/engine',
+    modelEndpoint: 'https://model.invalid/v1',
+    mcpEndpoint: 'https://mcp.invalid/api',
+    poolOrigin: 'https://intent.region.sessions.azurecontainerapps.io',
+    keyId: 'https://test.vault.azure.net/keys/intent/' + '1'.repeat(32),
+    runtimeVersion: 'fixture',
+    telemetry,
+  });
+  const delivery = createIntentDelivery({ pool: { connect: fail } });
+  const signal = (take) =>
+    deliverWorkflowSignals({ outbox: { claim: take }, workflow: { signal: fail }, telemetry });
+  await expect(signal(async () => [])).resolves.toEqual({ delivered: 0 });
+  await expect(signal(fail)).rejects.toBe(unavailable);
+  expect(await worker.reconcile()).toBe('idle');
+  await expect(worker.reconcile()).rejects.toBe(unavailable);
+  await expect(delivery.reconcile('route', {}, telemetry)).rejects.toBe(unavailable);
+  await c.shutdown();
+  for (const name of ['workflow.claim', 'intent.claim'])
+    expect(c.operations(name)).toEqual({ idle: 1, error: 1 });
+  expect(c.operations('github.claim')).toEqual({ error: 1 });
+  expect(c.spans()).toHaveLength(3);
+  expect(c.logs()).toHaveLength(3);
+  expect(JSON.stringify(c.batches)).not.toContain('private database failure');
 });

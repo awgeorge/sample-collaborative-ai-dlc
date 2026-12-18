@@ -46,6 +46,7 @@ export const createCollaborationServer = ({
   cluster = null,
   logger = console,
   onMetrics,
+  observeAuthentication = (execute) => execute(),
   allowLoopback = false,
   authorize = null,
   authorizeMessage = authorize,
@@ -168,6 +169,36 @@ export const createCollaborationServer = ({
     });
   };
 
+  async function authenticate(req, socket) {
+    const url = new URL(req.url, 'http://localhost');
+    const token = url.searchParams.get('token');
+    if (!token) return { status: 401 };
+    let identity;
+    try {
+      identity = await verifyJwt(token);
+    } catch {
+      return { status: 401 };
+    }
+    if (socket.destroyed || draining) return null;
+    const docName = docNameFromPath(url.pathname);
+    const access = verifyRealtimeAccess({
+      token: url.searchParams.get('docToken'),
+      secret,
+      requiredScope: requiredScopeForYjsDoc(docName),
+      sub: identity.sub,
+    });
+    if (!access.ok && enforceScope) return { status: 403 };
+    const permissionTarget = {
+      docName,
+      sub: identity.sub,
+      scope: requiredScopeForYjsDoc(docName),
+    };
+    const checkedAt = Date.now();
+    const permissions = authorize ? await authorize(permissionTarget) : { read: true, write: true };
+    if (!permissions.read) return { status: 403 };
+    return { status: 200, docName, access, permissions, permissionTarget, checkedAt };
+  }
+
   server.on('upgrade', async (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     if (
@@ -183,34 +214,13 @@ export const createCollaborationServer = ({
     const deadline = setTimeout(() => socket.destroy(), config.handshakeMs);
     deadline.unref?.();
     try {
-      const url = new URL(req.url, 'http://localhost');
-      const token = url.searchParams.get('token');
-      if (!token) return reject(socket, 401);
-      let identity;
-      try {
-        identity = await verifyJwt(token);
-      } catch {
-        return reject(socket, 401);
+      const authenticated = await observeAuthentication(() => authenticate(req, socket));
+      if (!authenticated) return socket.destroy();
+      if (authenticated.status !== 200) {
+        rejectedConnections++;
+        return reject(socket, authenticated.status);
       }
-      if (socket.destroyed || draining) return socket.destroy();
-      const docName = docNameFromPath(url.pathname);
-      const access = verifyRealtimeAccess({
-        token: url.searchParams.get('docToken'),
-        secret,
-        requiredScope: requiredScopeForYjsDoc(docName),
-        sub: identity.sub,
-      });
-      if (!access.ok && enforceScope) return reject(socket, 403);
-      const permissionTarget = {
-        docName,
-        sub: identity.sub,
-        scope: requiredScopeForYjsDoc(docName),
-      };
-      const checkedAt = Date.now();
-      const permissions = authorize
-        ? await authorize(permissionTarget)
-        : { read: true, write: true };
-      if (!permissions.read) return reject(socket, 403);
+      const { docName, access, permissions, permissionTarget, checkedAt } = authenticated;
       let lease = null;
       if (cluster) {
         const routed = verifyRoute(req.headers['x-yjs-route'], secret, docName, cluster.id);

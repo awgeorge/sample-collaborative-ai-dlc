@@ -4,7 +4,7 @@ groups:
       - alert: AidlcWorkflowFailures
         expr: |
           sum by (aidlc_environment, operation) (
-            increase(aidlc_operations_total{operation=~"workflow.signal|intent.step|intent.dispatch|intent.worker|quorum.phase|quorum.model|github.delivery",outcome=~"error|retry"}[10m])
+            increase(aidlc_operations_total{operation=~"workflow.claim|intent.claim|github.claim|workflow.signal|intent.step|intent.dispatch|intent.worker|quorum.phase|quorum.model|github.delivery",outcome=~"error|retry"}[10m])
           ) >= 3
         for: 2m
         labels:

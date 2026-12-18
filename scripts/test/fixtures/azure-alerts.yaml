@@ -64,3 +64,21 @@ tests:
             exp_annotations:
               summary: Collaboration persistence failure in test
               description: Check snapshot storage and database lease health before restarting any document owner.
+
+  - interval: 1m
+    input_series:
+      - series: 'aidlc_operations_total{aidlc_environment="test", operation="intent.claim", outcome="error"}'
+        values: '0 5+0x4'
+      - series: 'aidlc_operations_total{aidlc_environment="test", operation="workflow.claim", outcome="idle"}'
+        values: '0+12x5'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AidlcWorkflowFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              aidlc_environment: test
+              operation: intent.claim
+            exp_annotations:
+              summary: Repeated intent.claim errors or retries in test
+              description: Use the workflow and delivery panels, then inspect the matching error traces before retrying work.

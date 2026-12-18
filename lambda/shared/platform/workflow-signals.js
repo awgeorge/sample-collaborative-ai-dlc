@@ -12,11 +12,13 @@ export async function deliverWorkflowSignals({
   if (typeof workflow?.signal !== 'function')
     throw new PlatformError('WORKFLOW_UNAVAILABLE', 'Workflow transport is not configured', 501);
 
-  const batch = await outbox.claim({
-    executionId: target,
-    ...(workflow.intentRoute ? { intentRoute: workflow.intentRoute } : {}),
-    ...(workflow.quorumOnly ? { quorumOnly: true } : {}),
-  });
+  const batch = await telemetry.run('workflow.claim', () =>
+    outbox.claim({
+      executionId: target,
+      ...(workflow.intentRoute ? { intentRoute: workflow.intentRoute } : {}),
+      ...(workflow.quorumOnly ? { quorumOnly: true } : {}),
+    }),
+  );
   const results = await Promise.allSettled(
     batch.map(({ id, executionId, runId, name, payload, leaseId, traceparent }) =>
       telemetry.run(

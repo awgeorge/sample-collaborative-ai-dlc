@@ -1,3 +1,4 @@
+import { markOperationFailed } from '../telemetry.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { conditionalFailure, requireFields } from '../contracts.js';
 import { boundedQuorumResult, isPinnedQuorumModel, isQuorumPrompt } from '../quorum-model.js';
@@ -108,15 +109,18 @@ export function createQuorumDispatchActivities({ withEditor, clock, deadline }) 
         return true;
       });
     },
-    finishQuorumInvocation(grant, result) {
-      return claimed(grant, async ({ db, key, row }) => {
+    async finishQuorumInvocation(grant, result) {
+      const saved = boundedQuorumResult(result);
+      await claimed(grant, async ({ db, key, row }) => {
         if (!row.started) throw unavailable();
         await db.query(
           'UPDATE quorum_dispatches SET result=$4 WHERE execution_id=$1 AND record_key=$2 AND dispatch_key=$3',
-          [...key, boundedQuorumResult(result)],
+          [...key, saved],
         );
         return true;
       });
+      if (!saved.ok) markOperationFailed();
+      return true;
     },
     async readQuorumResult(request) {
       requireFields(request, fields);

@@ -30,6 +30,9 @@ const operations = new Set([
   'intent.merge',
   'intent.repository',
   'github.delivery',
+  'workflow.claim',
+  'intent.claim',
+  'github.claim',
   'workflow.signal',
   'quorum.phase',
   'quorum.check',
@@ -212,32 +215,45 @@ export function createTelemetry(service, env = process.env) {
       let result = 'error';
       try {
         const value = await inTelemetryScope(scope, execute);
-        result = outcome(value);
+        result = scope.failed
+          ? 'error'
+          : operation.endsWith('.claim') &&
+              (value == null || (Array.isArray(value) && !value.length))
+            ? 'idle'
+            : outcome(value);
         return value;
       } finally {
         const elapsed = (performance.now() - started) / 1000;
         const attributes = { ...labels, operation, outcome: result };
-        const active = open();
-        active.setAttributes(attributes);
-        if (result === 'error' || result === 'retry')
-          active.setStatus({ code: SpanStatusCode.ERROR });
-        const ctx = trace.setSpan(ROOT_CONTEXT, active);
-        calls.add(1, attributes, ctx);
-        duration.record(elapsed, attributes, ctx);
-        if (
-          result !== 'idle' &&
-          (active.isRecording() || result === 'error' || result === 'denied' || result === 'retry')
-        ) {
-          const failed = result === 'error' || result === 'retry';
-          logger.emit({
-            context: ctx,
-            body: operation,
-            attributes,
-            severityText: failed ? 'ERROR' : 'INFO',
-            severityNumber: failed ? 17 : 9,
-          });
+        // Empty polls count as a heartbeat without a span or log per timer tick.
+        if (result === 'idle' && !span) {
+          calls.add(1, attributes);
+          duration.record(elapsed, attributes);
+        } else {
+          const active = open();
+          active.setAttributes(attributes);
+          if (result === 'error' || result === 'retry')
+            active.setStatus({ code: SpanStatusCode.ERROR });
+          const ctx = trace.setSpan(ROOT_CONTEXT, active);
+          calls.add(1, attributes, ctx);
+          duration.record(elapsed, attributes, ctx);
+          if (
+            active.isRecording() ||
+            result === 'error' ||
+            result === 'denied' ||
+            result === 'retry'
+          ) {
+            const failed = result === 'error' || result === 'retry';
+            logger.emit({
+              context: ctx,
+              body: operation,
+              attributes,
+              severityText: failed ? 'ERROR' : 'INFO',
+              severityNumber: failed ? 17 : 9,
+            });
+          }
+          active.end();
         }
-        active.end();
       }
     },
     http(operation, handler) {

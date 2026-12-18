@@ -33,3 +33,10 @@ export function resumeTrace(record) {
 export function recordUsage(samples) {
   current.getStore()?.usage(samples);
 }
+
+// A transport acknowledgement or successful cleanup can follow a failed
+// attempt. Preserve the caller's response and mark only this operation.
+export function markOperationFailed() {
+  const scope = current.getStore();
+  if (scope) scope.failed = true;
+}

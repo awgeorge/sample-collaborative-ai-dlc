@@ -167,7 +167,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
   }
 
   async function reconcile(route, provider, telemetry = unobserved) {
-    const ticket = await claim(route);
+    const ticket = await telemetry.run('github.claim', () => claim(route));
     if (!ticket) return 'idle';
     return telemetry.run('github.delivery', () => reconcileTicket(ticket, provider));
   }
