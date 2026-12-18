@@ -59,6 +59,10 @@ test('only manual protected publication can request OIDC and the build only prod
   const upload = prepare.steps.find((step) => step.uses?.startsWith('actions/upload-artifact'));
   assert.equal(upload.with.name, 'intent-${{ github.run_id }}-${{ github.run_attempt }}');
   const last = publish.steps.at(-1);
+  assert.equal(
+    last.env.INTENT_APPROVED_NPM_SHA256,
+    "${{ (inputs.stage == 'worker' || inputs.stage == 'applications') && vars.INTENT_APPROVED_NPM_SHA256 || '' }}",
+  );
   assert.equal(last.env.INTENT_APPROVED_SHA256, '${{ vars.INTENT_APPROVED_SHA256 }}');
   assert.equal(last.env.INTENT_RELEASE_BINDING, '${{ vars.INTENT_RELEASE_BINDING }}');
   assert.equal(last.env.INTENT_RELEASE_FROM, '${{ vars.INTENT_RELEASE_FROM }}');

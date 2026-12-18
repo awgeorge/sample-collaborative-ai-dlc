@@ -17,6 +17,7 @@ import {
 } from './azure-release-registry.mjs';
 import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
 import { intentFunctionTargets } from './package-azure-functions.mjs';
+import { verifiedCatalog } from '../lambda/agentcore/checks/intent-npm-catalog.js';
 import { verifyIntentRelease } from './package-intent-release.mjs';
 import {
   intentJournalTarget,
@@ -310,7 +311,17 @@ export async function publishIntentRelease({
           },
         }
       : await verifyIntentRelease(directory, revision, approvedHash);
-  const { worker_digest, runtime_version } = release;
+  // Forward publication must match both the trusted checkout and the
+  // protected approval. Lifecycle work follows the anchored release hash,
+  // even after the default branch has adopted a different catalog.
+  const { worker_digest, runtime_version, npm_approval_sha256 } = release;
+  if (
+    !lifecycle &&
+    (release.version !== 2 ||
+      npm_approval_sha256 !== env.INTENT_APPROVED_NPM_SHA256 ||
+      npm_approval_sha256 !== verifiedCatalog().sha256)
+  )
+    throw new Error('Missing or mismatched intent npm approval');
   const reference = registry.hostname + '/intent-worker@' + worker_digest;
   const from = env.INTENT_RELEASE_FROM;
   let pool;
@@ -357,6 +368,7 @@ export async function publishIntentRelease({
     revision,
     sha256: approvedHash,
     image: reference,
+    ...(npm_approval_sha256 && { npm_approval_sha256 }),
     worker_digest,
     runtime_version,
   };

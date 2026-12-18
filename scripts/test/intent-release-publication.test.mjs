@@ -9,6 +9,9 @@ import { maintenance } from './helpers/intent-drain.mjs';
 import { mockRegistry, mockJournal } from './helpers/azure-release.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
 
+const reviewed = readFileSync(
+  new URL('../../lambda/shared/platform/intent-npm-approval.json', import.meta.url),
+);
 const login = 'aidlctestimages.azurecr.io';
 const registry = group + '/providers/Microsoft.ContainerRegistry/registries/aidlctestimages';
 const journalUrl =
@@ -71,7 +74,7 @@ function siteSettings(role, pool) {
 
 async function setup(
   t,
-  { managed, version = runtime, changeSettings, changeSite, ...behavior } = {},
+  { managed, version = runtime, catalog = reviewed, changeSettings, changeSite, ...behavior } = {},
 ) {
   const accounts = {
     controller: 'aidlctestictrl',
@@ -99,11 +102,14 @@ async function setup(
     },
   });
   const { directory, digests, binding } = options;
-  const { manifest } = fixtureImage(directory, { runtimeVersion: version });
+  const npmApproval = catalog ? hash(catalog) : undefined;
+  if (catalog) writeFileSync(path.join(directory, 'npm-approval.json'), catalog);
+  const { manifest } = fixtureImage(directory, { runtimeVersion: version, npmApproval });
   const bytes = readFileSync(path.join(directory, 'worker/blobs/sha256', manifest.digest.slice(7)));
   const content = JSON.stringify({
     kind: 'intent',
-    version: 1,
+    version: catalog ? 2 : 1,
+    npm_approval_sha256: npmApproval,
     revision,
     worker_digest: manifest.digest,
     runtime_version: version,
@@ -193,12 +199,13 @@ async function setup(
   const worker = {
     ...common,
     stage: 'worker',
+    env: { INTENT_APPROVED_NPM_SHA256: npmApproval },
     binding: { ...base, kind: 'intent-worker', client_id: id(6) },
   };
   const apps = {
     ...common,
     stage: 'applications',
-    env: { INTENT_RELEASE_FROM: 'initial' },
+    env: { INTENT_RELEASE_FROM: 'initial', INTENT_APPROVED_NPM_SHA256: npmApproval },
     journalTransport: journal,
     credential: {
       getToken: async (scope) =>
@@ -237,11 +244,35 @@ test('only the intent publisher can upload a missing approved digest, once', asy
   properties.publicNetworkAccess = 'Disabled';
   const result = await publishIntentRelease(worker);
   assert.equal(result.runtime_version, runtime);
+  assert.equal(result.npm_approval_sha256, hash(reviewed));
   assert.ok(remote.writes.length > 0);
   remote.writes = [];
   await publishIntentRelease(worker);
   assert.deepEqual(remote.writes, []);
   assert.deepEqual(sent, []);
+});
+
+test('forward publication requires the protected npm digest, candidate and trusted checkout to agree before authentication', async (t) => {
+  for (const catalog of [reviewed, Buffer.concat([reviewed, Buffer.from('\n')]), null]) {
+    const { worker, apps, calls, remote, sent } = await setup(t, { catalog });
+    const approvals = [undefined, '', hash('other')];
+    if (catalog !== reviewed) approvals.push(catalog ? hash(catalog) : hash(reviewed));
+    for (const options of [worker, apps]) {
+      for (const digest of approvals) {
+        await assert.rejects(
+          publishIntentRelease({
+            ...options,
+            env: { ...options.env, INTENT_APPROVED_NPM_SHA256: digest },
+          }),
+          /intent npm approval/,
+        );
+      }
+    }
+    assert.deepEqual(calls, []);
+    assert.deepEqual(remote.writes, []);
+    assert.equal(remote.reads, 0);
+    assert.deepEqual(sent, []);
+  }
 });
 
 test('rejects mixed roles, versions, approval and destinations before authentication', async (t) => {
@@ -343,7 +374,7 @@ test('a changed controller freezes further uploads until the original settings a
   await assert.rejects(publishIntentRelease(f.apps), /private intent settings/);
   assert.deepEqual(f.sent, [targets[0]]);
   await assert.rejects(
-    publishIntentRelease({ ...f.apps, env: { INTENT_RELEASE_FROM: hash('other') } }),
+    publishIntentRelease({ ...f.apps, env: { ...f.apps.env, INTENT_RELEASE_FROM: hash('other') } }),
     /exact pending/,
   );
   drift = false;
@@ -597,6 +628,7 @@ async function hosted(t, github = false, dashboard = false) {
       stage: action,
       env: {
         ...f.apps.env,
+        ...(action !== 'applications' && { INTENT_APPROVED_NPM_SHA256: undefined }),
         INTENT_ACTIVATION_ENABLED: 'true',
         ...(action === 'applications' && {
           INTENT_SOURCE_BINDING: JSON.stringify(first.apps.binding),

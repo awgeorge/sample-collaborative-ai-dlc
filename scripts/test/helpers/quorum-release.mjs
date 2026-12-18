@@ -14,7 +14,7 @@ export function temporaryRelease(t) {
 
 export function fixtureImage(
   directory,
-  { platform, user, external, source = revision, runtimeVersion } = {},
+  { platform, user, external, source = revision, runtimeVersion, npmApproval } = {},
 ) {
   const worker = path.join(directory, 'worker');
   const blobs = path.join(worker, 'blobs/sha256');
@@ -38,6 +38,7 @@ export function fixtureImage(
       ...(runtimeVersion ? { Env: ['RUNTIME_MCP_CREDENTIALS=gateway_only'] } : {}),
       Labels: {
         'org.opencontainers.image.revision': source,
+        ...(npmApproval ? { 'io.aidlc.intent.npm-approval-sha256': npmApproval } : {}),
         ...(runtimeVersion ? { 'io.aidlc.intent.runtime-version': runtimeVersion } : {}),
       },
     },

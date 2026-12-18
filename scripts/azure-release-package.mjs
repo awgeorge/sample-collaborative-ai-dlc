@@ -10,6 +10,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const manifestType = 'application/vnd.oci.image.manifest.v1+json';
 const configType = 'application/vnd.oci.image.config.v1+json';
 const layerType = 'application/vnd.oci.image.layer.v1.tar+gzip';
+const npmLabel = 'io.aidlc.intent.npm-approval-sha256';
 const runtimeLabel = 'io.aidlc.intent.runtime-version';
 const revisionLabel = 'org.opencontainers.image.revision';
 
@@ -32,7 +33,7 @@ async function blob(directory, descriptor, type) {
   return { bytes, digest: descriptor.digest };
 }
 
-async function workerImage(directory, revision, profile, runtimeVersion) {
+async function workerImage(directory, revision, profile, runtimeVersion, npmApproval) {
   const { manifests } = JSON.parse(await readFile(path.join(directory, 'index.json')));
   if (!Array.isArray(manifests) || manifests.length !== 1)
     throw new Error('Expected exactly one worker manifest');
@@ -56,6 +57,7 @@ async function workerImage(directory, revision, profile, runtimeVersion) {
       JSON.stringify(['node', '/opt/' + profile.name + '/index.js']) ||
     (profile.name === 'intent' &&
       (runtime.Labels[runtimeLabel] !== intentRuntimeVersion(runtimeVersion) ||
+        runtime.Labels[npmLabel] !== npmApproval ||
         !runtime.Env?.includes('RUNTIME_MCP_CREDENTIALS=gateway_only')))
   )
     throw new Error('Unexpected worker platform, revision or command');
@@ -68,7 +70,14 @@ export async function verifyAzureRelease(profile, directory, revision, approvedH
   const bytes = await readFile(path.join(directory, 'release.json'));
   if (sha256(bytes) !== approvedHash) throw new Error('Unapproved release');
   const release = JSON.parse(bytes);
-  if (release.version !== 1 || !revisionPattern.test(revision) || release.revision !== revision)
+  // v1 remains readable for anchored historical releases. Only intent
+  // candidates have an independently approved package catalog in v2.
+  const hasCatalog = profile.name === 'intent' && release.version === 2;
+  if (
+    (!hasCatalog && (release.version !== 1 || release.npm_approval_sha256 !== undefined)) ||
+    !revisionPattern.test(revision) ||
+    release.revision !== revision
+  )
     throw new Error('Unexpected release version or revision');
   if (
     profile.name === 'intent' &&
@@ -76,11 +85,23 @@ export async function verifyAzureRelease(profile, directory, revision, approvedH
       Object.keys(release.functions ?? {}).length !== profile.targets.length)
   )
     throw new Error('Unexpected intent release contents');
+  if (hasCatalog) {
+    const file = path.join(directory, 'npm-approval.json');
+    const stat = await lstat(file);
+    if (
+      !stat.isFile() ||
+      !stat.size ||
+      stat.size > 128 * 1024 ||
+      sha256(await readFile(file)) !== release.npm_approval_sha256
+    )
+      throw new Error('Unapproved npm catalog');
+  }
   const image = await workerImage(
     path.join(directory, 'worker'),
     revision,
     profile,
     release.runtime_version,
+    release.npm_approval_sha256,
   );
   if (image.manifest.digest !== release.worker_digest) throw new Error('Unapproved worker image');
   for (const name of profile.targets) {
@@ -99,10 +120,15 @@ export async function prepareAzureRelease(
   // Never reuse a candidate directory, including after a failed scan.
   await mkdir(directory, { mode: 0o700 });
   const context = await mkdtemp(path.join(tmpdir(), profile.name + '-context-'));
-  let runtimeVersion;
+  let runtimeVersion, npmApproval;
   try {
     const version = await profile.packageWorker(context);
-    if (profile.name === 'intent') runtimeVersion = intentRuntimeVersion(version);
+    if (profile.name === 'intent') {
+      runtimeVersion = intentRuntimeVersion(version);
+      const bytes = await readFile(path.join(context, 'checks/npm-approval.json'));
+      npmApproval = sha256(bytes);
+      await writeFile(path.join(directory, 'npm-approval.json'), bytes, { flag: 'wx' });
+    }
     run(
       'docker',
       [
@@ -114,7 +140,14 @@ export async function prepareAzureRelease(
         '--sbom=false',
         '--label',
         revisionLabel + '=' + revision,
-        ...(runtimeVersion ? ['--label', runtimeLabel + '=' + runtimeVersion] : []),
+        ...(runtimeVersion
+          ? [
+              '--label',
+              runtimeLabel + '=' + runtimeVersion,
+              '--label',
+              npmLabel + '=' + npmApproval,
+            ]
+          : []),
         '--output',
         'type=oci,dest=worker,tar=false',
         context,
@@ -125,7 +158,7 @@ export async function prepareAzureRelease(
     await rm(context, { recursive: true, force: true });
   }
   const worker = path.join(directory, 'worker');
-  const { manifest } = await workerImage(worker, revision, profile, runtimeVersion);
+  const { manifest } = await workerImage(worker, revision, profile, runtimeVersion, npmApproval);
   // Same pinned scanner and OS severity gate as container-images.yml. Scan
   // the local layout read-only without a Docker socket or registry login.
   run(
@@ -154,11 +187,13 @@ export async function prepareAzureRelease(
   );
   const functions = await packageFunctions(directory);
   const release = {
-    version: 1,
+    version: runtimeVersion ? 2 : 1,
     revision,
     worker_digest: manifest.digest,
     functions,
-    ...(runtimeVersion ? { kind: 'intent', runtime_version: runtimeVersion } : {}),
+    ...(runtimeVersion
+      ? { kind: 'intent', runtime_version: runtimeVersion, npm_approval_sha256: npmApproval }
+      : {}),
   };
   const bytes = JSON.stringify(release, null, 2) + '\n';
   await writeFile(path.join(directory, 'release.json'), bytes, { flag: 'wx' });

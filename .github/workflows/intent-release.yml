@@ -121,6 +121,7 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           INTENT_RELEASE_BINDING: ${{ vars.INTENT_RELEASE_BINDING }}
+          INTENT_APPROVED_NPM_SHA256: ${{ (inputs.stage == 'worker' || inputs.stage == 'applications') && vars.INTENT_APPROVED_NPM_SHA256 || '' }}
           INTENT_APPROVED_SHA256: ${{ vars.INTENT_APPROVED_SHA256 }}
         with:
           script: |
