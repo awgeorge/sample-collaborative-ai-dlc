@@ -623,7 +623,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection, intent activation and rollback, parallel
+execution-integrated release selection, parallel
 scheduling, rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
@@ -1220,8 +1220,9 @@ and the extension bundle CDN. They receive no worker Copilot rule.
 ### Private intent pool and release
 
 The manual **Intent Release** workflow prepares one immutable candidate and
-publishes it in two independently protected stages. It never applies Terraform,
-changes settings or starts a site. The Terraform inputs default off. A stopped
+publishes it in two independently protected stages. Separate protected stages
+[manage hosted releases](#hosted-intent-drain-activation-and-rollback).
+The Terraform inputs default off. A stopped
 host alone does not prove that its durable work has drained. Before replacing a
 pool, key, route or runtime, finish or explicitly retire all running and parked
 work and verify session cleanup. Keep the original profile available until then.
@@ -1248,7 +1249,7 @@ work and verify session cleanup. Keep the original profile available until then.
    `max_sessions` and optional `copilot_egress`. The last eighth of the primary VNet range
    hosts a dedicated internal Container Apps environment with private DNS,
    zero ready sessions and a 600-second cooldown. The registry pull identity
-   has lifecycle `None`. Only the controller gets session execution and
+   has lifecycle `None`. Among runtime roles, only the controller gets session execution and
    cryptographic use of the dedicated key. Peers get key read access.
 4. **Bind the stopped hosts.** Supply `intent_applications` with
    `controller_hostname`, `hub_name`, `storage_account`, `workflow_version`,
@@ -1268,7 +1269,8 @@ work and verify session cleanup. Keep the original profile available until then.
    skips successes and can retry a confirmed failed tail. A missing operation
    ID, conflicting source, configuration drift or changed history halts the
    release. Reconcile ambiguous submissions independently before any further
-   publication. Intent activation, drain verification and rollback remain separate.
+   publication. For managed maintenance, install the admission guard and
+   configure the verifier before publishing.
 
 **Workflow controls.** Set repository variable `INTENT_RELEASES_ENABLED=true`
 only after configuring the private `intent-release` runner and environment-bound
@@ -1293,6 +1295,96 @@ and other private services. Qualify DNS, routing, isolation, token redemption,
 provider traffic and denied destinations in a disposable session before
 activation. The release checks the pool's egress switch. Live firewall
 behavior requires a separate network check.
+
+### Hosted intent drain, activation and rollback
+
+The manually dispatched **Intent Release** workflow can manage a dedicated
+[managed host](#managed-intent-functions-and-task-hub). All stages run the
+current default-branch tooling. Lifecycle stages can select an earlier
+successful prepare run from the same workflow, repository and branch. Supply
+only the stage and prepare run ID at dispatch. Keep release data and approvals
+in protected environments. The workflow never applies Terraform.
+
+**Provisioning and upgrade prerequisites**
+
+1. Use the managed binding pass to set `intent_drain_verifier` to a separate
+   Entra service principal's `client_id` and `object_id`. Preserve the new
+   `intent_deployment` and `intent_drain` outputs. Terraform creates and
+   protects the [Durable storage](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-azure-storage-provider)
+   Instances table, work-item queue and one control queue per partition
+   before initial activation. For an existing hub verify the entire inventory
+   and import owned resources first. Never replace missing history or queues
+   with empty resources to pass verification.
+2. In a drained maintenance window, after the ordinary schema migrations,
+   have the schema owner run `infra/azure/intent-drain.sql` on the dedicated
+   database. This optional install is separate from ZIP migrations. It starts
+   closed and preserves admission on repeat installation. Map the verifier
+   principal to the exact `intent_drain.database_user` with database connect,
+   schema usage, SELECT on `aidlc_schema`, `intent_admission` and
+   `intent_drain_status`, and UPDATE on only `intent_admission.active_sha256`
+   and `intent_admission.initialized`. Keep application table access and
+   trigger ownership away from this role. Runtime roles need no admission
+   privileges. The guard covers all new intent runs in this database.
+3. Give the private runner connectivity to PostgreSQL, hub storage and both
+   pools in addition to the publication endpoints. Terraform grants the
+   verifier table read, queue service Reader and Session Executor on retained
+   pools. The last role can also execute sessions. Restrict federation for
+   both the verifier and the deployer to their protected jobs. Use one
+   exclusive deployment path. Recorded successful OneDeploy operations
+   cannot rule out a later out-of-band upload. The deployer also needs site
+   start/stop, function inventory and app settings read/write. The workflow
+   rejects unmanaged settings before replacing a site's settings map.
+4. In `intent-applications` and the three environments below, use the
+   deployer's Azure IDs, `INTENT_RELEASE_BINDING` from `intent_deployment`
+   and `INTENT_DRAIN_BINDING` from `intent_drain`. Protect the approved
+   manifest hash and retain the verified journal anchor independently.
+   Pin `INTENT_JOURNAL_ANCHOR` for all lifecycle stages and subsequent
+   managed updates. Keep the current and predecessor candidates available
+   for the recovery window. Only drain can proceed after artifact expiry,
+   using the prepare run metadata, protected binding and anchored journal.
+
+**Stage selection**
+
+| Stage                | Protected environment | Approved candidate and source                                                                                                                                                                               |
+| -------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readiness`, `drain` | `intent-maintenance`  | Current committed release. Set both `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_FROM` to its manifest hash.                                                                                                |
+| `activate`           | `intent-activation`   | Same current-release pins. Requires repository switch `INTENT_ACTIVATION_ENABLED=true` and restricted worker egress.                                                                                        |
+| `rollback`           | `intent-rollback`     | Requires `INTENT_ROLLBACK_ENABLED=true`. Approve the previous candidate's hash, binding and prepare run. Set `INTENT_RELEASE_FROM` and `INTENT_SOURCE_BINDING` to the outgoing hash and deployment binding. |
+
+The verifier holds a PostgreSQL advisory lock across the operation.
+New starts during the lock or while admission is closed receive
+`INTENT_DRAINING` (503). Existing runs can advance and deliver signals.
+Checks cover nonterminal runs including parked questions, undelivered
+signals and unfinished worker jobs before and after inspecting all instance
+pages, queue inventory and depths, and source and target sessions. Unknown
+status, incomplete evidence or outstanding work blocks the change. Queue
+depths are approximate. Keep other producers and administrative writers out
+of the maintenance window.
+
+- **Check and activate.** `readiness` verifies an idle current release
+  without changing persistent admission or site state. `activate` verifies
+  the release again, starts broker, gateway and controller in order and
+  checks [registered functions](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/list-functions?view=rest-appservice-2025-05-01)
+  before admitting new work. A failed start attempts shutdown while admission
+  is closed. Retry the same approval after an interrupted transition.
+- **Drain and upgrade.** `drain` closes admission persistently. Busy hosts
+  stay running for cleanup. Resolve outstanding work and repeat the stage.
+  Once idle, it stops and disables controller, gateway and broker in order.
+  Drain before applying any Terraform changes to active sites. Terraform
+  declares a stopped baseline. Keep `intent_pool.worker_digest` stable,
+  add each new digest to `intent_pool.additional_workers` with its
+  `runtime_version` and `max_sessions`, and select `active_worker_digest`.
+  For a worker change supply the former deployment binding as
+  `INTENT_SOURCE_BINDING` in `applications`. Keep the hub, database, key,
+  peer routes and egress policy fixed. Repeat drain checks before each upload.
+- **Rollback.** The stage drains both pools and stops the hosts, switches
+  the stopped controller to the retained pool and runtime, and uploads
+  the verified predecessor ZIPs. For a partial forward deployment use
+  the pending release as source and the last completed one as destination.
+  Repeating the same approval verifies recorded IDs and skips successful
+  uploads. An unknown operation ID requires independent reconciliation.
+  Save the new journal anchor, align Terraform's selected worker with the
+  restored binding while stopped, then use a separate `activate` approval.
 
 ### Governed Copilot intent stages
 
@@ -2374,8 +2466,8 @@ session-scoped query cache.
 | Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub and endpoints, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                          |
-| Missing implementation, not merely an unrun cloud check          | Automated intent drain, activation and rollback, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                        |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                             |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                         |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

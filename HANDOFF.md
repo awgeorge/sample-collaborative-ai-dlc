@@ -95,7 +95,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   restricted worker egress, stopped Functions sites, private endpoints and
   dedicated task hub storage. The manual release workflow
   binds the worker and three ZIPs to one candidate, checks the stopped sites
-  and journals uploads. Hosted execution stays disabled.
+  and journals uploads. Optional managed stages fence admission, check
+  PostgreSQL, Durable queues, instances and worker sessions, and activate
+  or restore the last verified release. Hosted execution stays disabled.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -152,8 +154,7 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Automated intent drain checks, activation and rollback, hosted Codex
-  token integration and end-to-end agent execution with live providers.
+- Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, new-intent pin capture, parallel
@@ -206,7 +207,11 @@ For new installations the [managed Functions and hub guide](docs/development/azu
 covers the two provisioning passes. Bootstrap with `intent_host`, then pin
 the returned site names and hub account alongside the approved worker.
 Existing external sites keep their original binding when this option is
-absent. SQL grants, consent integration and activation remain separate.
+absent. For [managed maintenance](docs/development/azure-platform.md#hosted-intent-drain-activation-and-rollback)
+review the separate admission SQL, identity grants, retained workers and
+protected approvals. Drain before infrastructure changes. Rollback leaves
+hosts stopped until a separate activation. Consent integration still needs
+live configuration.
 The controller has no HTTP start route.
 
 The [governed Copilot guide](docs/development/azure-platform.md#governed-copilot-intent-stages)
@@ -304,6 +309,12 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Managed intent maintenance through `95d00be9` passed 126 focused release
+and packaging tests, 50 mocked Azure Terraform plans and 32 intent tests
+using disposable loopback PostgreSQL 17.7 on 2026-12-18. Azure responses
+were simulated. Live registration, permissions, queue and session visibility,
+admission cutover and rollback still need deployment qualification.
 
 Private intent hosting through `dca91b8b` passed 48 mocked Azure Terraform
 plans, 100 focused packaging and release tests and four host tests on
