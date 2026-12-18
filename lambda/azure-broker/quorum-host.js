@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { app } from '@azure/functions';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
@@ -73,11 +74,12 @@ export async function registerQuorumModelHost({
       copilot: { repository: createCopilotAuthorizationRepository(pool), secrets },
       invokeIsolated: runner,
     });
+    const telemetry = functionTelemetry(app, 'aidlc-quorum', env);
     app.http('quorum-model', {
       route: 'quorum/invoke',
       authLevel: 'anonymous',
       methods: ['POST'],
-      handler,
+      handler: telemetry.http('quorum.model', handler),
     });
     app.hook.appTerminate(close);
   } catch (error) {

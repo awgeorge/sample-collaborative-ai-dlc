@@ -1,3 +1,5 @@
+import { app } from '@azure/functions';
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { intentHostConfiguration } from '../shared/platform/azure/intent-configuration.js';
 import { createIntentGitHubAccess } from '../shared/platform/azure/intent-github.js';
 import { intentRuntimeVersion } from '../shared/platform/azure/intent-routes.js';
@@ -22,6 +24,7 @@ export async function startIntentController(env, { pool, getClient } = {}) {
     throw new TypeError('Separate intent pool and task hub storage are required');
   await openIntentHost({ env, pool, clientId: config.clientId }, ({ platform, credential }) => {
     registerIntentController({
+      telemetry: functionTelemetry(app, 'aidlc-intent-controller', env),
       platform,
       taskHub,
       getClient,

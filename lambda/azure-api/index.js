@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { app } from '@azure/functions';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
@@ -18,8 +19,10 @@ const platform = await createAzurePlatform({
   quorumDispatch,
   intentLaunch: azureIntentLaunchConfiguration(process.env, credential),
 });
+const telemetry = functionTelemetry(app, 'aidlc-api');
 registerPlatformApi({
   platform,
+  telemetry,
   origin: process.env.APPLICATION_ORIGIN,
   taskHub: quorumDispatch?.taskHub,
   oneShot: platform.controllerActivities.dispatchQuorumModel,
@@ -30,23 +33,26 @@ if (platform.realtime)
     runOnStartup: false,
     useMonitor: true,
     handler: () =>
-      publishApplicationEvents({
-        outbox: platform.applicationEvents,
-        realtime: platform.realtime,
-      }),
+      telemetry.run('events.publish', () =>
+        publishApplicationEvents({
+          outbox: platform.applicationEvents,
+          realtime: platform.realtime,
+        }),
+      ),
   });
 if (platform.files)
   app.timer('discussion-file-cleanup', {
     schedule: '0 */5 * * * *',
     runOnStartup: false,
     useMonitor: true,
-    handler: async () => {
-      await Promise.all([
-        platform.files.cleanup(),
-        platform.controllerActivities.intentWorkflow.files?.cleanup(),
-        platform.controllerActivities.intentWorkflow.cleanupGateDrafts(),
-      ]);
-    },
+    handler: () =>
+      telemetry.run('storage.cleanup', async () => {
+        await Promise.all([
+          platform.files.cleanup(),
+          platform.controllerActivities.intentWorkflow.files?.cleanup(),
+          platform.controllerActivities.intentWorkflow.cleanupGateDrafts(),
+        ]);
+      }),
   });
 app.hook.appTerminate(async () => {
   await platform.close();

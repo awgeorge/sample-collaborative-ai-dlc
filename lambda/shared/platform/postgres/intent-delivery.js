@@ -1,3 +1,4 @@
+import { resumeTrace, unobserved } from '../telemetry.js';
 import { queueIssue, reconcileIssue } from './intent-tracker.js';
 import { deliveryStatus } from '../../final-delivery-view.js';
 import { newDeliveryMarker } from '../../delivery-marker.js';
@@ -160,13 +161,18 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
         (row.status === 'no_change') !== (expected.status === 'no_change')
       )
         throw conditionalFailure();
+      resumeTrace(run);
       return action({ db, meta, run, record, row });
     });
   }
 
-  async function reconcile(route, provider) {
+  async function reconcile(route, provider, telemetry = unobserved) {
     const ticket = await claim(route);
     if (!ticket) return 'idle';
+    return telemetry.run('github.delivery', () => reconcileTicket(ticket, provider));
+  }
+
+  async function reconcileTicket(ticket, provider) {
     if (ticket.tracker?.due) return reconcileIssue({ ticket, owned, provider, put, clock, ids });
     const cleaning = ticket.phase === 'cleanup';
     const beforeWrite = () =>

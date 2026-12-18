@@ -1,3 +1,4 @@
+import { resumeTrace } from '../telemetry.js';
 import { GATE_ANSWER_MAX_BYTES, gateAnswerBytes } from '../../gate-answer.js';
 import { gateDocumentKind, validGateDraft } from '../../gate-draft.js';
 import { retireGateDraft } from './gate-documents.js';
@@ -90,6 +91,7 @@ async function hostedGateOwner(db, read, meta, gate, intentRoute) {
       : meta.status !== 'WAITING' || meta.pendingHumanTaskId !== gate.humanTaskId)
   )
     throw forbidden();
+  resumeTrace(run);
   return (
     gate.kind === 'question' && !!gate.stageCallbackId && gate.stageCallbackId === cursor?.callback
   );

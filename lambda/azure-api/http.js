@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { PlatformError } from '../shared/platform/contracts.js';
 import { authenticatedHttp } from '../shared/platform/http.js';
 import { createApplicationHttp } from '../shared/platform/application-http.js';
@@ -6,9 +7,15 @@ import { createApplicationHttp } from '../shared/platform/application-http.js';
  * Only migrated routes are registered. Missing platform domains fail explicitly;
  * new intent starts also require a configured controller route.
  */
-export function createAzureApi({ platform, origin, workflow, log = console }) {
+export function createAzureApi({
+  platform,
+  origin,
+  workflow,
+  log = console,
+  telemetry = unobserved,
+}) {
   const application = createApplicationHttp({ platform, workflow, log });
-  return authenticatedHttp({
+  const handler = authenticatedHttp({
     identity: platform.identity,
     origin,
     log,
@@ -41,4 +48,17 @@ export function createAzureApi({ platform, origin, workflow, log = console }) {
       );
     },
   });
+  if (telemetry === unobserved) return handler;
+  return (request) => {
+    const path = new URL(request.url).pathname;
+    const operation =
+      request.method === 'POST'
+        ? /\/intents\/[^/]+\/(?:gates\/[^/]+\/)?(start|answer|cancel|recover|rewind)$/.exec(
+            path,
+          )?.[1]
+        : request.method === 'PUT' && /\/gates\/[^/]+\/draft$/.test(path)
+          ? 'draft'
+          : null;
+    return telemetry.http('api.' + (operation || 'request'), handler)(request);
+  };
 }

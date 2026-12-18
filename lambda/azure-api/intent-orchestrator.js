@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import * as durable from 'durable-functions';
 import { intentScope } from '../shared/platform/intent-workflow.js';
 import { intentInstanceId, intentOrchestrator, intentWake } from './intent-client.js';
@@ -30,7 +31,12 @@ function* orchestrate({ df }) {
   df.continueAsNew(scope);
 }
 
-export function registerIntentOrchestration({ activities, dispatch, route }) {
+export function registerIntentOrchestration({
+  activities,
+  dispatch,
+  route,
+  telemetry = unobserved,
+}) {
   if (
     !route ||
     typeof dispatch !== 'function' ||
@@ -39,21 +45,22 @@ export function registerIntentOrchestration({ activities, dispatch, route }) {
     throw new TypeError('A trusted intent dispatcher and workflow are required');
   durable.app.orchestration(intentOrchestrator, orchestrate);
   durable.app.activity(step, {
-    handler: async (input) => {
-      try {
-        const scope = intentScope(input);
-        if (scope.route !== route) throw new Error('Wrong intent route');
-        const { state } = await activities.intentWorkflow.step(scope, { activities, dispatch });
-        if (!['RUNNING', 'WAITING', ...outcomes].includes(state))
-          throw new Error('Invalid intent state');
-        return { state };
-      } catch (error) {
-        // A Quorum edit can hold a parked gate longer than an activity retry
-        // window. The reconciliation timer will check again after it settles.
-        if (error?.code === 'quorum_edit_active') return { state: 'WAITING' };
-      }
-      // Durable stores activity errors. Do not attach provider error details.
-      throw new Error('Intent workflow step failed');
-    },
+    handler: (input) =>
+      telemetry.run('intent.step', async () => {
+        try {
+          const scope = intentScope(input);
+          if (scope.route !== route) throw new Error('Wrong intent route');
+          const { state } = await activities.intentWorkflow.step(scope, { activities, dispatch });
+          if (!['RUNNING', 'WAITING', ...outcomes].includes(state))
+            throw new Error('Invalid intent state');
+          return { state };
+        } catch (error) {
+          // A Quorum edit can hold a parked gate longer than an activity retry
+          // window. The reconciliation timer will check again after it settles.
+          if (error?.code === 'quorum_edit_active') return { state: 'WAITING' };
+        }
+        // Durable stores activity errors. Do not attach provider error details.
+        throw new Error('Intent workflow step failed');
+      }),
   });
 }

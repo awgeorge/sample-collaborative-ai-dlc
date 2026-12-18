@@ -36,7 +36,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
         (
           await db.query(
             `WITH pending AS (
-           SELECT w.id, e.project_id FROM workflow_outbox w JOIN executions e USING(execution_id)
+           SELECT w.id, e.project_id, r.data->>'traceparent' AS traceparent FROM workflow_outbox w JOIN executions e USING(execution_id)
            LEFT JOIN process_records r ON r.execution_id=w.execution_id AND r.record_key='INTENT#'||w.run_id
            WHERE w.delivered_at IS NULL
            AND CASE WHEN $8::text IS NOT NULL THEN
@@ -60,7 +60,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
            AND (lease_until IS NULL OR lease_until<=now()) ORDER BY w.created_at,w.id
            LIMIT $1 FOR UPDATE OF w SKIP LOCKED
          ) UPDATE workflow_outbox o SET lease_id=$2,lease_until=now()+$3*interval '1 second',attempts=attempts+1
-         FROM pending WHERE o.id=pending.id RETURNING o.*,pending.project_id`,
+         FROM pending WHERE o.id=pending.id RETURNING o.*,pending.project_id,pending.traceparent`,
             [
               limit,
               leaseId,
@@ -79,6 +79,7 @@ export function createWorkflowOutbox(pool, binding, quorumRoute = null) {
           name: row.signal_name,
           payload: intentRoute ? { ...row.payload, projectId: row.project_id } : row.payload,
           leaseId: row.lease_id,
+          ...(row.traceparent && { traceparent: row.traceparent }),
         })),
       );
     },

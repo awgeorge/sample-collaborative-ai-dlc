@@ -1,3 +1,4 @@
+import { resumeTrace } from '../telemetry.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -175,6 +176,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         !(expiresAt > now())
       )
         throw denied();
+      resumeTrace(job);
       if (attachmentId !== undefined) {
         const file =
           run.plan.issueFiles?.find((pin) => pin.attachmentId === attachmentId) ??

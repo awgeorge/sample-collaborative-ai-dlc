@@ -1,3 +1,4 @@
+import { traceFields } from '../telemetry.js';
 import { pinAnswerFiles } from './intent-gate-files.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -68,6 +69,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
           {
             executionId,
             sk,
+            ...traceFields(),
             scope,
             profile,
             sessionId: ids(),

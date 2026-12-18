@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { app } from '@azure/functions';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createDatabase, verifyDatabase } from '../shared/platform/postgres/database.js';
@@ -37,11 +38,15 @@ export async function startIntentBroker(env) {
   });
   try {
     await verifyDatabase(pool);
+    const telemetry = functionTelemetry(app, 'aidlc-intent-broker', env);
     app.http('intent-copilot-redemption', {
       route: intentRoutes.copilot,
       methods: ['POST'],
       authLevel: 'anonymous',
-      handler: createIntentCopilotApi({ pool, binding, publicKeyFor, oauthClientId, secrets }),
+      handler: telemetry.http(
+        'copilot.redeem',
+        createIntentCopilotApi({ pool, binding, publicKeyFor, oauthClientId, secrets }),
+      ),
     });
     app.hook.appTerminate(() => pool.end());
   } catch (error) {

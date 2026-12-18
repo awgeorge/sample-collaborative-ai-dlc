@@ -56,6 +56,7 @@ const outcomes = new Map([
   ['done', 'done'],
 ]);
 function outcome(value) {
+  if (value === false) return 'retry';
   if (value?.status === 401 || value?.status === 403) return 'denied';
   if (value?.status >= 500 || value?.ok === false) return 'error';
   if (value?.status >= 400) return 'rejected';
@@ -244,5 +245,13 @@ export function createTelemetry(service, env = process.env) {
       await Promise.allSettled([traces.shutdown(), logs.shutdown(), metrics.shutdown()]);
     },
   };
+  return telemetry;
+}
+
+// Functions indexes multiple handlers in the same process. Register one
+// bounded flush per host, never a provider per invocation.
+export function functionTelemetry(app, service, env = process.env) {
+  const telemetry = createTelemetry(service, env);
+  if (telemetry !== unobserved) app.hook.appTerminate(() => telemetry.shutdown());
   return telemetry;
 }

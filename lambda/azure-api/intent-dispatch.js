@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { createAzureGrantKeys, keyReference } from '../shared/platform/azure/grants.js';
 import { isSessionPoolOrigin } from '../shared/platform/azure/quorum-configuration.js';
@@ -147,6 +148,7 @@ export function createAzureIntentDispatcher({
   sign,
   githubAccess,
   blobs = platform.blobs,
+  telemetry = unobserved,
 }) {
   const route = intentRoute(taskHub);
   const workers = platform.controllerActivities.intentWorkflow?.workers;
@@ -359,6 +361,12 @@ export function createAzureIntentDispatcher({
   async function reconcile() {
     const ticket = await workers.claim(profile);
     if (!ticket) return 'idle';
+    return telemetry.run('intent.worker', () => reconcileTicket(ticket), {
+      parent: ticket.traceparent,
+    });
+  }
+
+  async function reconcileTicket(ticket) {
     let stopped = false;
     try {
       if (!(await processJob(ticket))) return 'pending';
@@ -479,7 +487,7 @@ export function createAzureIntentDispatcher({
   };
   const delivery = githubAccess && createGitHubDelivery(githubAccess);
   const reconcileDelivery = () =>
-    platform.controllerActivities.intentWorkflow.reconcileDelivery(route, delivery);
+    platform.controllerActivities.intentWorkflow.reconcileDelivery(route, delivery, telemetry);
   return Object.assign(dispatch, {
     reconcile,
     route,

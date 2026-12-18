@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { app } from '@azure/functions';
 import * as durable from 'durable-functions';
 import { deliverWorkflowSignals } from '../shared/platform/workflow-signals.js';
@@ -17,6 +18,7 @@ export function registerPlatformApi({
   dispatchIntent,
   intentWorker,
   taskHub,
+  telemetry = unobserved,
   getClient = durable.getClient,
 }) {
   const http = {
@@ -26,7 +28,7 @@ export function registerPlatformApi({
   };
   const intents = dispatchIntent !== undefined || intentWorker !== undefined;
   if (!intents && oneShot === undefined) {
-    app.http('platform-api', { ...http, handler: createAzureApi({ platform, origin }) });
+    app.http('platform-api', { ...http, handler: createAzureApi({ platform, origin, telemetry }) });
     return;
   }
   const activities = platform.controllerActivities;
@@ -39,23 +41,24 @@ export function registerPlatformApi({
       intentWorker,
       dispatchIntent,
       getClient,
+      telemetry,
     });
   } else {
     if (platform.provider === 'azure' && !taskHub?.name)
       throw new TypeError('A Quorum task hub is required');
-    registerQuorumOrchestration({ activities, oneShot });
+    registerQuorumOrchestration({ activities, oneShot, telemetry });
     workflow = (context) => {
       const client = getClient(context);
       if (taskHub && client.taskHubName !== taskHub.name) return undefined;
       return createQuorumWorkflow({ activities, client });
     };
-    registerSignals('quorum-signals', platform, workflow);
+    registerSignals('quorum-signals', platform, workflow, telemetry);
   }
   app.http('platform-api', {
     ...http,
     extraInputs: [durable.input.durableClient()],
     handler: (request, context) =>
-      createAzureApi({ platform, origin, workflow: workflow(context) })(request),
+      createAzureApi({ platform, origin, telemetry, workflow: workflow(context) })(request),
   });
   if (intents) return;
   // Run separately so a failing task hub cannot keep expired edits locked.
@@ -67,14 +70,14 @@ export function registerPlatformApi({
   });
 }
 
-function registerSignals(name, platform, workflow) {
+function registerSignals(name, platform, workflow, telemetry) {
   app.timer(name, {
     schedule: '*/15 * * * * *',
     runOnStartup: false,
     useMonitor: true,
     extraInputs: [durable.input.durableClient()],
     handler: (_timer, context) =>
-      deliverWorkflowSignals({ outbox: platform.outbox, workflow: workflow(context) }),
+      deliverWorkflowSignals({ outbox: platform.outbox, workflow: workflow(context), telemetry }),
   });
 }
 
@@ -84,11 +87,12 @@ export function registerIntentController({
   taskHub,
   intentWorker,
   dispatchIntent,
+  telemetry = unobserved,
   getClient = durable.getClient,
 }) {
   if (intentWorker !== undefined) {
     if (dispatchIntent !== undefined) throw new TypeError('Choose one intent dispatcher');
-    dispatchIntent = createAzureIntentDispatcher({ ...intentWorker, platform, taskHub });
+    dispatchIntent = createAzureIntentDispatcher({ ...intentWorker, platform, taskHub, telemetry });
   }
   const activities = platform.controllerActivities;
   const route = intentRoute(taskHub);
@@ -113,10 +117,11 @@ export function registerIntentController({
   registerIntentOrchestration({
     activities,
     dispatch: dispatchIntent,
+    telemetry,
     route,
   });
   const workflow = (context) =>
     createIntentClient({ client: getClient(context), taskHub, intent: activities.intentWorkflow });
-  registerSignals('intent-signals', platform, workflow);
+  registerSignals('intent-signals', platform, workflow, telemetry);
   return workflow;
 }

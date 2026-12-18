@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { app } from '@azure/functions';
 import { intentHostConfiguration } from '../shared/platform/azure/intent-configuration.js';
 import { intentRoutes } from '../shared/platform/azure/intent-routes.js';
@@ -57,6 +58,7 @@ export async function startIntentGateway(env, { pool: providedPool } = {}) {
     { env, pool: providedPool, clientId: config.clientId },
     ({ platform, pool, credential }) => {
       const { publicKeyFor } = createAzureGrantKeys({ credential, keyId: config.keyId });
+      const telemetry = functionTelemetry(app, 'aidlc-intent-gateway', env);
       const handlers = createIntentGatewayHandlers({
         platform,
         pool,
@@ -68,7 +70,7 @@ export async function startIntentGateway(env, { pool: providedPool } = {}) {
           route: intentRoutes[name],
           methods: ['POST'],
           authLevel: 'anonymous',
-          handler,
+          handler: telemetry.http('worker.' + name, handler),
         });
     },
   );

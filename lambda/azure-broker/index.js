@@ -1,3 +1,4 @@
+import { functionTelemetry } from '../shared/platform/azure/telemetry.js';
 import { app } from '@azure/functions';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createDatabase, verifyDatabase } from '../shared/platform/postgres/database.js';
@@ -49,15 +50,19 @@ try {
         ? undefined
         : createAzureSecretStore({ vaultUrl: tokenVault, credential }),
   });
+  const telemetry = functionTelemetry(app, 'aidlc-broker', process.env);
   app.http('copilot-consent', {
     route: 'agent-auth/copilot/{*operation}',
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
     authLevel: 'anonymous',
-    handler: createCopilotBrokerApi({
-      identity,
-      authorization,
-      origin: required('APPLICATION_ORIGIN'),
-    }),
+    handler: telemetry.http(
+      'copilot.consent',
+      createCopilotBrokerApi({
+        identity,
+        authorization,
+        origin: required('APPLICATION_ORIGIN'),
+      }),
+    ),
   });
   app.hook.appTerminate(() => pool.end());
 } catch (error) {

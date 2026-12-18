@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import * as durable from 'durable-functions';
 import { quorumScope } from '../shared/platform/quorum-signals.js';
 import { createQuorumPhaseHandler } from '../shared/platform/quorum-workflow.js';
@@ -42,30 +43,32 @@ function* orchestrate({ df }) {
   }
 }
 
-export function registerQuorumOrchestration({ activities, oneShot }) {
+export function registerQuorumOrchestration({ activities, oneShot, telemetry = unobserved }) {
   // Reserve time in the five-minute Functions invocation for controller I/O.
   const handle = createQuorumPhaseHandler({ activities, oneShot, dispatchBudgetMs: 240_000 });
   durable.app.orchestration(quorumOrchestrator, orchestrate);
   durable.app.activity(inspect, {
-    handler: async (input) => {
-      try {
-        const { state, deadlineAt } = await activities.checkQuorumDeadline(quorumScope(input));
-        return { state, deadlineAt };
-      } catch {
-        throw new Error('Quorum deadline check failed');
-      }
-    },
+    handler: (input) =>
+      telemetry.run('quorum.check', async () => {
+        try {
+          const { state, deadlineAt } = await activities.checkQuorumDeadline(quorumScope(input));
+          return { state, deadlineAt };
+        } catch {
+          throw new Error('Quorum deadline check failed');
+        }
+      }),
   });
   durable.app.activity(work, {
-    handler: async ({ scope, phase }) => {
-      try {
-        await handle(scope, phase);
-        return true;
-      } catch {
-        // Durable persists errors as well as return values. Keep model and
-        // provider details, prompts and document content out of its history.
-        throw new Error('Quorum work failed');
-      }
-    },
+    handler: ({ scope, phase }) =>
+      telemetry.run('quorum.phase', async () => {
+        try {
+          await handle(scope, phase);
+          return true;
+        } catch {
+          // Durable persists errors as well as return values. Keep model and
+          // provider details, prompts and document content out of its history.
+          throw new Error('Quorum work failed');
+        }
+      }),
   });
 }

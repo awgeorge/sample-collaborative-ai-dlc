@@ -1,3 +1,4 @@
+import { localCollector } from './telemetry-fixture.js';
 import { createPlatformAuthorization } from '../authorization.js';
 import { createCollaborationAccess } from '../collaboration.js';
 import { PostgresStore } from '../../../yjs-server/postgres-store.js';
@@ -508,8 +509,9 @@ it('rolls back the run and starter claim when the outbox insert fails', async ()
   await expect(controller.start(request)).resolves.toMatchObject({ status: 'CREATED' });
 });
 
-function api(userId, enabled = true, host = platform) {
+function api(userId, enabled = true, host = platform, telemetry) {
   const handle = createAzureApi({
+    telemetry,
     origin: 'https://dashboard.invalid',
     platform: {
       ...host,
@@ -701,6 +703,93 @@ it('rejects unauthorized projects and forged release settings on direct creation
     status: 201,
     body: { status: 'DRAFT', executionEnabled: true },
   });
+});
+
+it('joins API, outbox, activity and worker dispatch across cold hosts without changing the signal or dispatch', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const { request } = await prepared();
+  const { projectId, intentId, userId } = request;
+  await connect(userId);
+  const call = api(userId, true, platform, c.host('api'));
+  const result = await call(
+    '/projects/' + projectId + '/intents/' + intentId + '/start',
+    'POST',
+    request.input,
+  );
+  expect(result.status).toBe(200);
+  expect(JSON.stringify(result)).not.toContain('traceparent');
+  const meta = await platform.execution.getExecution(intentId);
+  const scope = {
+    projectId,
+    intentId,
+    orchestratorRunId: meta.orchestratorRunId,
+    route: intentLaunch.route,
+  };
+  const signal = vi.fn(async () => ({ accepted: true }));
+  await deliverWorkflowSignals({
+    outbox: platform.outbox,
+    executionId: intentId,
+    workflow: { intentRoute: scope.route, signal },
+    telemetry: c.host('relay'),
+  });
+  expect(signal).toHaveBeenCalledOnce();
+  expect(JSON.stringify(signal.mock.calls)).not.toContain('traceparent');
+  const profile = randomUUID();
+  const dispatch = vi.fn((input) => controller.workers.accept(input, profile));
+  for (let i = 0; i < 2; i++)
+    await c
+      .host('controller')
+      .run('intent.step', () =>
+        controller.step(scope, { activities: platform.controllerActivities, dispatch }),
+      );
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(JSON.stringify(dispatch.mock.calls)).not.toContain('traceparent');
+  const ticket = await controller.workers.claim(profile);
+  expect(ticket.traceparent).toMatch(/^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/);
+  const sample = {
+    executionId: intentId,
+    requestId: randomUUID(),
+    recordedAt: new Date().toISOString(),
+    samples: [{ metrics: { tokensInput: 47, tokensOutput: 9 }, measured: true }],
+  };
+  const { ownership } = dispatch.mock.calls[0][0];
+  await c.host('gateway').run(
+    'worker.engine',
+    async () => {
+      const usage = { ...sample, stageInstanceId: ownership.stageInstanceId, ownership };
+      await platform.execution.recordStageUsage(usage);
+      await platform.execution.recordStageUsage(usage);
+    },
+    { parent: ticket.traceparent },
+  );
+  await c.shutdown();
+  const startSpan = c.spans().find((s) => s.name === 'api.start');
+  const spans = c.spans().filter((s) => s.traceId === startSpan.traceId);
+  expect(spans.map((s) => s.name).toSorted()).toEqual([
+    'api.start',
+    'intent.dispatch',
+    'intent.step',
+    'intent.step',
+    'worker.engine',
+    'workflow.signal',
+  ]);
+  expect(spans.find((s) => s.name === 'workflow.signal').parentSpanId).toBe(startSpan.spanId);
+  expect(spans.find((s) => s.name === 'worker.engine').parentSpanId).toBe(
+    spans.find((s) => s.name === 'intent.dispatch').spanId,
+  );
+  const usage = c.metrics().find((m) => m.name === 'aidlc_model_usage');
+  expect(usage.sum.dataPoints.map((p) => p.asDouble).toSorted((a, b) => a - b)).toEqual([9, 47]);
+  for (const value of [
+    projectId,
+    intentId,
+    userId,
+    scope.orchestratorRunId,
+    ticket.grantId,
+    ownership.stageCallbackId,
+  ])
+    expect(JSON.stringify(c.batches)).not.toContain(value);
 });
 
 async function hostedRun(twoStages = false, parallel = false, options) {

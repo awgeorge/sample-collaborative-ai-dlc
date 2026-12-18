@@ -1,3 +1,4 @@
+import { observe, resumeTrace, traceFields } from '../telemetry.js';
 import { cleanupGateDrafts, retireGateDraft } from './gate-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
@@ -159,6 +160,7 @@ export function createIntentWorkflowRepository({
         {
           executionId: scope.intentId,
           sk: key(scope),
+          ...traceFields(),
           scope,
           plan: plan.github && !restart ? { ...plan, githubDelivery: 1 } : plan,
           index: 0,
@@ -291,6 +293,7 @@ export function createIntentWorkflowRepository({
     transaction(pool, async (db) => {
       const { meta, run } = await load(db, scope);
       if (!run) throw conditionalFailure();
+      if (work === inspect) resumeTrace(run);
       if (meta.orchestratorRunId !== scope.orchestratorRunId) return { state: 'SUPERSEDED' };
       if (terminal.includes(meta.status)) return { state: meta.status };
       const context = { db, meta, run };
@@ -679,10 +682,11 @@ export function createIntentWorkflowRepository({
     const scope = intentScope(input);
     const action = await current(scope, inspect);
     if (action.state) return action;
-    if (action.git) return gitProgress.execute(action, dispatch);
+    if (action.git)
+      return observe('intent.repository', () => gitProgress.execute(action, dispatch));
     if (action.merge) {
       const result = dispatch.integrate
-        ? await dispatch.integrate(action.merge)
+        ? await observe('intent.merge', () => dispatch.integrate(action.merge))
         : { ok: !action.merge.lane && !action.merge.repos.length, integrationResults: [] };
       return current(scope, (context) => sections.integrate(context, action.merge, result));
     }
@@ -697,7 +701,7 @@ export function createIntentWorkflowRepository({
     // External calls are outside the transaction. Each is idempotent for
     // the captured callback and the final transition rechecks that callback.
     if (action.dispatch) {
-      const ack = await dispatch(action.dispatch);
+      const ack = await observe('intent.dispatch', () => dispatch(action.dispatch));
       if (ack?.accepted !== true) throw new Error('Intent stage dispatch not acknowledged');
       return current(
         scope,
