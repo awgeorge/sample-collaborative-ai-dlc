@@ -95,6 +95,20 @@ beforeEach(() => {
 });
 
 describe('AppHeader notification bell', () => {
+  it('skips the AWS unread-count query when using Azure Web PubSub', () => {
+    vi.stubEnv('VITE_REALTIME_PROVIDER', 'azure-web-pubsub');
+    try {
+      renderHeader('/dashboard');
+      expect(screen.queryByTestId('notification-bell')).not.toBeInTheDocument();
+      expect(api.get).not.toHaveBeenCalledWith(
+        '/users/me/notifications/unread-count',
+        expect.anything(),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     '/dashboard',
     '/my-work',

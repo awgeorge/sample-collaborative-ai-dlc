@@ -4,6 +4,7 @@
 // components/project-settings/; this page only loads the project and routes
 // between tabs.
 
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { useState, useEffect, useCallback } from 'react';
 import { useSpacePermissions } from '@/contexts/SpacePermissionsContext';
 import { useParams, useNavigate, useSearchParams } from 'react-router';
@@ -38,7 +39,7 @@ const TAB_IDS = [
   'environment',
   'source-control',
   'trackers',
-  'notifications',
+  ...(supportsNotifications() ? ['notifications' as const] : []),
 ] as const;
 type TabId = (typeof TAB_IDS)[number];
 const DEFAULT_TAB: TabId = 'general';
@@ -202,9 +203,11 @@ export default function ProjectSettings() {
               <TabsTrigger value="trackers" className="gap-1.5 px-3.5">
                 <ClipboardList className="h-3.5 w-3.5" /> Trackers
               </TabsTrigger>
-              <TabsTrigger value="notifications" className="gap-1.5 px-3.5">
-                <Bell className="h-3.5 w-3.5" /> Notifications
-              </TabsTrigger>
+              {supportsNotifications() && (
+                <TabsTrigger value="notifications" className="gap-1.5 px-3.5">
+                  <Bell className="h-3.5 w-3.5" /> Notifications
+                </TabsTrigger>
+              )}
             </TabsList>
 
             <TabsContent value="general" className="mt-5">
@@ -242,9 +245,11 @@ export default function ProjectSettings() {
             <TabsContent value="trackers" className="mt-5">
               <TrackersTab project={project} canEdit={canEdit} reload={loadProject} />
             </TabsContent>
-            <TabsContent value="notifications" className="mt-5">
-              <NotificationsTab projectId={projectId} canEdit={canEdit} />
-            </TabsContent>
+            {supportsNotifications() && (
+              <TabsContent value="notifications" className="mt-5">
+                <NotificationsTab projectId={projectId} canEdit={canEdit} />
+              </TabsContent>
+            )}
           </Tabs>
         ) : null}
       </div>

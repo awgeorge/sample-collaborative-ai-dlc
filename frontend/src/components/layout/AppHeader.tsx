@@ -1,3 +1,4 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { Link, useNavigate, useParams, useLocation } from 'react-router';
 import { Search, ChevronLeft, ChevronRight, Settings, UserRoundCog, LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -193,7 +194,7 @@ export function AppHeader({ onOpenCommand }: AppHeaderProps) {
       {/* Right: theme + notifications + user */}
       <ThemeToggle />
 
-      <NotificationBell />
+      {supportsNotifications() && <NotificationBell />}
 
       {/* User menu */}
       <DropdownMenu onOpenChange={(open) => open && preloadSettingsChunks()}>

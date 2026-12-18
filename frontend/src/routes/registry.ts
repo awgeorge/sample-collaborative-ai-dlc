@@ -7,6 +7,7 @@
 // Query descriptors here must come from the factories the pages read with
 // (lib/intentEntry.ts, …), never from literal keys.
 
+import { supportsNotifications } from '@/lib/notificationSupport';
 import type { ComponentType, LazyExoticComponent } from 'react';
 import { matchPath } from 'react-router';
 import type { QueryKey, FetchQueryOptions as QueryOptions } from '@tanstack/react-query';
@@ -93,12 +94,16 @@ export const APP_ROUTES: readonly RouteEntry[] = [
     page: pages.MyWork,
     idleNext: () => idleCandidates('page').slice(0, 2),
   },
-  {
-    // No data is warmed: the list is first requested when the page or the
-    // panel under the bell is opened.
-    path: '/notifications',
-    page: pages.Notifications,
-  },
+  ...(supportsNotifications()
+    ? [
+        {
+          // No data is warmed: the list is first requested when the page or the
+          // panel under the bell is opened.
+          path: '/notifications',
+          page: pages.Notifications,
+        },
+      ]
+    : []),
   {
     path: '/browse-spaces',
     page: pages.BrowseSpaces,

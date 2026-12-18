@@ -48,6 +48,20 @@ describe('AccountSettings', () => {
     expect(screen.getByLabelText('Current password')).toBeVisible();
   });
 
+  it('leaves out the AWS notification settings on Entra deployments', () => {
+    vi.stubEnv('VITE_AUTH_PROVIDER', 'entra');
+    try {
+      mocks.user = user('sso');
+      render(<AccountSettings />);
+      expect(screen.getByText('agent credentials')).toBeInTheDocument();
+      expect(screen.queryByText('notification settings')).not.toBeInTheDocument();
+      expect(screen.queryByText('Slack account')).not.toBeInTheDocument();
+      expect(screen.queryByText(/and notifications/)).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('hides the password change from federated users', () => {
     mocks.user = user('sso');
     render(<AccountSettings />);

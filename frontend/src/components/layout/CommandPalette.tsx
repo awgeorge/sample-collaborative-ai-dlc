@@ -1,3 +1,4 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { useNavigate } from 'react-router';
 import { useEffect, useCallback, useMemo, useRef, useState } from 'react';
 import * as VisuallyHidden from '@radix-ui/react-visually-hidden';
@@ -67,12 +68,16 @@ const PAGES: PageEntry[] = [
     icon: Inbox,
     keywords: ['inbox', 'attention', 'questions'],
   },
-  {
-    label: 'Notifications',
-    path: '/notifications',
-    icon: Bell,
-    keywords: ['bell', 'unread', 'mentions', 'replies'],
-  },
+  ...(supportsNotifications()
+    ? [
+        {
+          label: 'Notifications',
+          path: '/notifications',
+          icon: Bell,
+          keywords: ['bell', 'unread', 'mentions', 'replies'],
+        },
+      ]
+    : []),
   {
     label: 'Browse spaces',
     path: '/browse-spaces',

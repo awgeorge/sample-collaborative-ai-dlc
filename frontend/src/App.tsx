@@ -1,3 +1,4 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { Suspense } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
@@ -87,22 +88,26 @@ function AppRouteTree() {
               />
             ),
           )}
-          <Route
-            path="/slack/account/callback"
-            element={
-              <ProtectedRoute>
-                <SlackCallback personal />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/slack/callback"
-            element={
-              <ProtectedRoute requirePlatformAdmin>
-                <SlackCallback />
-              </ProtectedRoute>
-            }
-          />
+          {supportsNotifications() && (
+            <>
+              <Route
+                path="/slack/account/callback"
+                element={
+                  <ProtectedRoute>
+                    <SlackCallback personal />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/slack/callback"
+                element={
+                  <ProtectedRoute requirePlatformAdmin>
+                    <SlackCallback />
+                  </ProtectedRoute>
+                }
+              />
+            </>
+          )}
           <Route
             path={TRACKER_PROVIDERS['jira-cloud'].callbackPath}
             element={
@@ -160,7 +165,7 @@ const router = createBrowserRouter([
     path: '*',
     element: (
       <>
-        <PushNotifications />
+        {supportsNotifications() && <PushNotifications />}
         <AppRouteTree />
       </>
     ),
