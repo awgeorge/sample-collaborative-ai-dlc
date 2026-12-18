@@ -1,11 +1,18 @@
+import { hash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { PlatformError } from '../lambda/shared/platform/contracts.js';
 
-export async function readPlatformJson(file, { code, kind }) {
-  const maxBytes = 128 * 1024 * 1024;
+export async function readPlatformJson(file, options) {
+  return (await readPlatformJsonFile(file, options)).value;
+}
+
+export async function readPlatformJsonFile(file, { code, kind, maxBytes = 128 * 1024 * 1024 }) {
   const invalid = () =>
-    new PlatformError(code, `An explicit regular ${kind} JSON file up to 128 MiB is required`);
+    new PlatformError(
+      code,
+      `An explicit regular ${kind} JSON file within the size limit is required`,
+    );
   if (!file) throw invalid();
   const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -19,7 +26,11 @@ export async function readPlatformJson(file, { code, kind }) {
       chunks.push(chunk);
     }
     try {
-      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+      const bytes = Buffer.concat(chunks);
+      return {
+        value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
+        sha256: hash('sha256', bytes),
+      };
     } catch {
       throw new PlatformError(code, `Expected a valid UTF-8 JSON ${kind} file`);
     }
