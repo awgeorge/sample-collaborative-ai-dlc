@@ -1,6 +1,6 @@
 import { localCollector } from './telemetry-fixture.js';
 import { randomUUID, randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { createDatabase } from '../postgres/database.js';
@@ -59,9 +59,11 @@ beforeAll(async () => {
   };
   access = createCollaborationAccess(platform, { secret });
 });
+afterEach(async () => {
+  for (const client of clients.splice(0)) client.close();
+  for (const server of servers.splice(0)) await server.close();
+});
 afterAll(async () => {
-  for (const client of clients) client.close();
-  for (const server of servers) await server.close();
   await container?.delete();
   await pool?.end();
 });
@@ -181,6 +183,13 @@ it('syncs two authenticated members, denies viewers and revoked members, and res
   // A new revision must refuse connections to a live owner, then recover the
   // same durable draft once the old revision has drained.
   const restarted = await start(undefined, true);
+  const members = await new PostgresStore({ pool, blobs: platform.blobs }).members(Date.now());
+  const revisions = members.filter(({ id }) =>
+    [server.cluster.id, restarted.cluster.id].includes(id),
+  );
+  expect(revisions).toHaveLength(2);
+  for (const revision of revisions)
+    expect(revision).toMatchObject({ address: null, acceptingDocuments: false });
   await expect(join(restarted, document, owner, scope)).rejects.toThrow(/503/);
   a.close();
   b.close();

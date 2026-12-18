@@ -139,7 +139,9 @@ export class ClusterCoordinator {
         draining: this.draining,
         documents: this.leases.size + this.claimsInFlight,
         maxDocuments: this.manager.config.maxDocuments,
-        acceptingDocuments: this.acceptingDocuments(),
+        // Local admission is checked in hasRoom. Never invite another host to
+        // assign a document to a revision that cannot receive peer traffic.
+        acceptingDocuments: !this.singleReplica && this.acceptingDocuments(),
         expiresAt: Math.ceil((now + this.leaseMs) / 1000),
       };
       await this.store.register(member);
