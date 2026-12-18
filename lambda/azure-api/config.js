@@ -1,4 +1,5 @@
 import { intentRoute } from './intent-client.js';
+import { intentGitHubBindings } from '../shared/platform/intent-github.js';
 import { quorumModelConfiguration } from '../shared/platform/azure/quorum-configuration.js';
 import { PlatformError } from '../shared/platform/contracts.js';
 
@@ -73,7 +74,9 @@ export function azureIntentLaunchConfiguration(env = process.env) {
       'https://' + account + '.blob.core.windows.net'
   )
     throw new PlatformError('INVALID_INTENT_PROFILE', 'A dedicated intent route is required', 503);
+  const github = intentGitHubBindings(env);
   return {
+    ...(github && { github }),
     route: intentRoute({ name: env.INTENT_HUB_NAME, account }),
     model: env.INTENT_COPILOT_MODEL,
     oauthClientId: env.COPILOT_OAUTH_CLIENT_ID,

@@ -1,4 +1,6 @@
 import { createIntentSections } from './intent-sections.js';
+import { beginGitPublication, createGitProgress } from './intent-github.js';
+import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
@@ -82,6 +84,8 @@ export function createIntentWorkflowRepository({
     // Catalog reads can use other connections. Recheck the snapshot under
     // the execution lock before committing the plan and its start together.
     const plan = await loadIntentPlan(library, before);
+    if (intentLaunch?.github && before.repos?.length)
+      plan.github = bindIntentGitHub(before, intentLaunch.github);
     return transaction(pool, async (db) => {
       const { meta, run } = await load(db, scope);
       if (meta.orchestratorRunId !== scope.orchestratorRunId) throw conditionalFailure();
@@ -116,6 +120,7 @@ export function createIntentWorkflowRepository({
           index: 0,
           round: 0,
           copilot,
+          ...(plan.github && { github: {} }),
           ...restart,
         },
         true,
@@ -200,12 +205,8 @@ export function createIntentWorkflowRepository({
     const before = await transaction(pool, inspectDraft);
     if (before.existing) return before.existing;
     const plan = await loadIntentPlan(library, before.draft);
-    if (plan.unitProducerId && before.draft.repos?.length)
-      throw new PlatformError(
-        'UNSUPPORTED_INTENT_PLAN',
-        'Hosted lane integration requires a repository merge provider',
-        409,
-      );
+    if (before.draft.repos?.length)
+      plan.github = bindIntentGitHub(before.draft, intentLaunch.github);
     const scope = intentScope({
       projectId,
       intentId,
@@ -226,6 +227,11 @@ export function createIntentWorkflowRepository({
         orchestratorRunId: scope.orchestratorRunId,
         agentCli: 'copilot',
         intentReleaseSha256: intentLaunch.releaseSha256,
+        ...(plan.github && {
+          branch: intentGitBranch(scope),
+          baseBranch: plan.github[0].baseBranch,
+          baseBranches: Object.fromEntries(plan.github.map((b) => [b.repo, b.baseBranch])),
+        }),
       };
       const copilot = await enqueue(db, scope, meta, plan, intentLaunch.oauthClientId);
       meta.credentialBinding = copilot.binding;
@@ -491,6 +497,7 @@ export function createIntentWorkflowRepository({
 
   async function inspect(context) {
     const { db, meta, run, cursor, row, stage } = context;
+    if (run.github && (!run.github.seed || run.github.pending)) return gitProgress.inspect(context);
     await checkEditWindow(db, meta);
     const { executionId, orchestratorRunId } = meta;
     if (!cursor) return run.section ? sections.schedule(context) : sections.enter(context);
@@ -576,7 +583,7 @@ export function createIntentWorkflowRepository({
     return advance(context);
   }
 
-  async function advance(context) {
+  async function advance(context, published = false) {
     const { run, cursor, stage } = context;
     if (cursor?.slug) {
       cursor.index++;
@@ -584,6 +591,8 @@ export function createIntentWorkflowRepository({
     }
     if (stage && stage.stageId === run.plan.unitProducerId && !(await sections.promote(context)))
       return finish(context, 'FAILED', 'Reviewed unit dependency plan changed');
+    if (stage && run.github && !published)
+      return beginGitPublication(context, run.checkpoint, put, clock);
     run.index++;
     run.round = 0;
     delete run.validationGateId;
@@ -607,10 +616,13 @@ export function createIntentWorkflowRepository({
     ids,
   });
 
+  const gitProgress = createGitProgress({ current, put, clock, ids, advance, sections });
+
   async function step(input, { activities, dispatch }) {
     const scope = intentScope(input);
     const action = await current(scope, inspect);
     if (action.state) return action;
+    if (action.git) return gitProgress.execute(action, dispatch);
     if (action.merge) {
       const result = dispatch.integrate
         ? await dispatch.integrate(action.merge)

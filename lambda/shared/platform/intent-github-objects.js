@@ -198,6 +198,7 @@ export function createGitHubObjects(access) {
     checkpoint,
     branch,
     prior,
+    initial,
     pin,
     lane,
     date,
@@ -208,7 +209,7 @@ export function createGitHubObjects(access) {
     const original = files(seed, prefix);
     check(pin.repo === binding.repo && gitTreeId(original.values()) === pin.tree);
     const available = new Set([...original.values()].map((f) => f.sha));
-    const parent = prior ?? pin;
+    const parent = prior ?? initial ?? pin;
     const identity = {
       name: 'AI-DLC Engine',
       email: 'aidlc-engine@users.noreply.github.com',

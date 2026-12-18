@@ -38,7 +38,7 @@ export async function createPostgresPlatform({
     );
   const pinned = validatePlatformBinding(binding);
   if (intentLaunch !== undefined) {
-    requireFields(intentLaunch, ['model', 'route', 'oauthClientId', 'releaseSha256']);
+    requireFields(intentLaunch, ['model', 'route', 'oauthClientId', 'releaseSha256', 'github']);
     requireIdentifier(intentLaunch.oauthClientId, 'oauthClientId');
     if (
       !blobs ||

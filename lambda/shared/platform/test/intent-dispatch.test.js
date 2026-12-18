@@ -1,4 +1,6 @@
 import { artifact as sampleArtifact } from './artifact-fixture.js';
+import { githubFixture } from './intent-github-fixture.js';
+import { intentGitBranch } from '../intent-github.js';
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtemp, realpath, rm, mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -23,6 +25,7 @@ import { verifyGatewayGrant } from '../../gateway-grant.js';
 import { intentFixture } from './intent-fixture.js';
 
 let platform, pool, container;
+const githubBindings = [];
 const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const keyId = 'https://test.vault.azure.net/keys/intent/' + randomUUID().replaceAll('-', '');
 const publicKeyFor = async (id) => (id === keyId ? publicKey : null);
@@ -43,6 +46,13 @@ beforeAll(async () => {
   container = service.getContainerClient('intent-' + randomUUID());
   await container.create();
   platform = await createPostgresPlatform({
+    intentLaunch: {
+      github: githubBindings,
+      route: 'c'.repeat(64),
+      model: 'selected-model',
+      releaseSha256: 'd'.repeat(64),
+      oauthClientId: randomUUID(),
+    },
     provider: 'local',
     pool,
     binding: {
@@ -65,7 +75,7 @@ afterAll(async () => {
   await pool?.end();
 });
 
-async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}]) {
+async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) {
   const endpoints = bundle && hostedIntentEndpoints(bundle.env);
   const copilotEndpoint = endpoints?.copilotEndpoint ?? 'https://broker.invalid/api/intent/copilot';
   const provider = copilotCommand
@@ -77,6 +87,7 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}]) {
     ? await copilotFixture(platform, pool)
     : await intentFixture(platform, stages, {
         agentCli: 'codex',
+        ...(repos && { repos, gitProvider: 'github' }),
         cliModels: { codex: 'pinned' },
       });
   const engineEndpoint = endpoints?.engineEndpoint ?? 'https://engine.invalid/api/intent/engine';
@@ -668,92 +679,156 @@ it('publishes a replay-safe workspace join after verified scoped blob reads', as
   expect((await integrate({ ...input, repos: ['repo'] })).ok).toBe(false);
 });
 
-it('dispatches signed isolated lanes and restores their joined workspace in the downstream worker', async () => {
-  const f = await setup(undefined, undefined, undefined, [
-    { produces: ['unit-of-work-dependency'] },
-    { forEach: 'unit-of-work' },
-    {},
-  ]);
-  const snapshots = new Map();
-  f.execute.mockImplementation(async (payload, { store, env }) => {
-    const {
-      executionId,
-      stageInstanceId,
-      stageCallbackId,
-      orchestratorRunId,
-      workspaceDir,
-      stageId,
-      unitSlug,
-    } = payload;
-    const ownership = { stageInstanceId, stageCallbackId, orchestratorRunId };
-    const input = { executionId, stageInstanceId, ownership };
-    snapshots.set(unitSlug ?? stageId, (await readdir(workspaceDir)).toSorted());
-    if (unitSlug) {
-      expect(payload.sectionIndex).toBe(1);
-      const plan = await store.getUnitPlan(executionId);
-      expect(plan.units.some((u) => u.slug === unitSlug)).toBe(true);
-      await writeFile(join(workspaceDir, unitSlug), unitSlug);
-    } else if (stageId === f.placements[0].stageId) {
-      const thread = randomUUID(),
-        sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
-      await mkdir(sessions);
-      await writeFile(
-        join(sessions, 'rollout-' + thread + '.jsonl'),
-        JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+it.for([false, true])(
+  'joins signed isolated lanes and restores downstream work with GitHub %s',
+  async (hosted, { onTestFinished }) => {
+    const repos = hosted ? ['sample/app', 'sample/library'] : undefined;
+    const f = await setup(
+      undefined,
+      undefined,
+      undefined,
+      [{ produces: ['unit-of-work-dependency'] }, { forEach: 'unit-of-work' }, {}],
+      repos,
+    );
+    const github = hosted && (await githubFixture(f.scope.projectId, repos));
+    const branch = intentGitBranch(f.scope);
+    const restoreDispatcher = () => {
+      const next = f.make({ githubAccess: github.access });
+      f.dispatch.integrate = next.integrate;
+      f.dispatch.repository = next.repository;
+    };
+    if (hosted) {
+      onTestFinished(github.cleanup);
+      githubBindings.push(...github.bindings);
+      restoreDispatcher();
+    }
+    const snapshots = new Map();
+    f.execute.mockImplementation(async (payload, { store, env }) => {
+      const {
+        executionId,
+        stageInstanceId,
+        stageCallbackId,
+        orchestratorRunId,
+        workspaceDir,
+        stageId,
+        unitSlug,
+      } = payload;
+      const ownership = { stageInstanceId, stageCallbackId, orchestratorRunId };
+      const input = { executionId, stageInstanceId, ownership };
+      const dirs = hosted ? repos.map((r) => join(workspaceDir, r)) : [workspaceDir];
+      snapshots.set(
+        unitSlug ?? stageId,
+        (await readdir(dirs[0]))
+          .filter((n) => !['dir', 'dir.txt', 'readme'].includes(n))
+          .toSorted(),
       );
-      await store.updateStageState({
-        ...input,
-        state: 'RUNNING',
-        cli: 'codex',
-        cliSessionId: thread,
-      });
-      await writeFile(join(workspaceDir, 'plan'), 'reviewed');
+      if (hosted) {
+        expect(payload.hostedGitHub).toBe(true);
+        for (const [i, dir] of dirs.entries())
+          expect(await readFile(join(dir, 'readme'), 'utf8')).toBe(repos[i] + ' readme');
+      }
+      if (unitSlug) {
+        expect(payload.sectionIndex).toBe(1);
+        const plan = await store.getUnitPlan(executionId);
+        expect(plan.units.some((u) => u.slug === unitSlug)).toBe(true);
+        for (const dir of dirs) await writeFile(join(dir, unitSlug), unitSlug);
+      } else if (stageId === f.placements[0].stageId) {
+        const thread = randomUUID(),
+          sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
+        await mkdir(sessions);
+        await writeFile(
+          join(sessions, 'rollout-' + thread + '.jsonl'),
+          JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+        );
+        await store.updateStageState({
+          ...input,
+          state: 'RUNNING',
+          cli: 'codex',
+          cliSessionId: thread,
+        });
+        for (const dir of dirs) await writeFile(join(dir, 'plan'), 'reviewed');
+      }
+      await store.updateStageState({ ...input, state: 'SUCCEEDED' });
+      return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+    });
+    async function settle() {
+      for (let i = 0; i < 30; i++) {
+        const outcome = await f.step();
+        if (outcome.state !== 'RUNNING') return outcome.state;
+      }
+      throw new Error('Controller failed to settle');
     }
-    await store.updateStageState({ ...input, state: 'SUCCEEDED' });
-    return { ok: true, state: 'SUCCEEDED', stageInstanceId };
-  });
-  async function settle() {
-    for (let i = 0; i < 30; i++) {
-      const outcome = await f.step();
-      if (outcome.state !== 'RUNNING') return outcome.state;
+    async function processJobs() {
+      for (let i = 0; i < 60; i++) {
+        const result = await f.tick();
+        if (result === 'idle') return;
+        if (result === 'pending') await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error('Isolated worker did not finish');
     }
-    throw new Error('Controller failed to settle');
-  }
-  async function processJobs() {
-    for (let i = 0; i < 60; i++) {
-      const result = await f.tick();
-      if (result === 'idle') return;
-      if (result === 'pending') await new Promise((resolve) => setTimeout(resolve, 15));
+    await f.start();
+    if (hosted) expect(await settle()).toBe('WAITING');
+    await processJobs();
+    const dag = [
+      '```yaml',
+      'units:',
+      ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
+      '```',
+    ].join('\n');
+    await platform.knowledge.createArtifact(f.scope, {
+      ...sampleArtifact('dag', f.worker().stageInstanceId, dag),
+      artifactType: 'unit-of-work-dependency',
+    });
+    expect(await settle()).toBe('WAITING');
+    await f.answer('approve');
+    await settle();
+    await processJobs();
+    if (hosted) {
+      github.faults.offline = repos[1];
+      expect(await settle()).toBe('WAITING');
+      const first = github.head(repos[0], branch);
+      expect(github.git(repos[0], ['show', first + ':a'])).toBe('a');
+      expect(github.git(repos[1], ['ls-tree', '--name-only', branch])).not.toContain('\na\n');
+      const writes = github.writes.length;
+      expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
+      expect(f.dispatch).toHaveBeenCalledTimes(2);
+      restoreDispatcher();
+      expect(await settle()).toBe('WAITING');
+      expect(github.writes).toHaveLength(writes);
+      delete github.faults.offline;
+      github.faults.lost = repos[1];
+      expect(await settle()).toBe('WAITING');
+      expect(github.writes).toHaveLength(writes + 2);
+      expect((await f.execution.getUnit(f.executionId, 1, 'a')).state).toBe('MERGING');
+      restoreDispatcher();
+      expect(await settle()).toBe('WAITING');
+      expect(github.writes).toHaveLength(writes + 2);
+      expect(github.head(repos[0], branch)).toBe(first);
+      const unit = await f.execution.getUnit(f.executionId, 1, 'a');
+      expect(unit.state).toBe('MERGED');
+      expect(unit.integrationResults.map((r) => r.repo)).toEqual(repos);
     }
-    throw new Error('Isolated worker did not finish');
-  }
-  await f.start();
-  await processJobs();
-  const dag = [
-    '```yaml',
-    'units:',
-    ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
-    '```',
-  ].join('\n');
-  await platform.knowledge.createArtifact(f.scope, {
-    ...sampleArtifact('dag', f.worker().stageInstanceId, dag),
-    artifactType: 'unit-of-work-dependency',
-  });
-  expect(await settle()).toBe('WAITING');
-  await f.answer('approve');
-  await settle();
-  await processJobs();
-  expect(await settle()).toBe('WAITING');
-  await f.answer('approve');
-  await settle();
-  await f.answer('autonomous');
-  await settle();
-  await processJobs();
-  expect(f.errors).toEqual([]);
-  expect(await settle()).toBe('WAITING');
-  await processJobs();
-  expect(await settle()).toBe('SUCCEEDED');
-  expect(snapshots.get('b')).toEqual(['a', 'plan']);
-  expect(snapshots.get('c')).toEqual(['a', 'plan']);
-  expect(snapshots.get(f.placements[2].stageId)).toEqual(['a', 'b', 'c', 'plan']);
-});
+    expect(await settle()).toBe('WAITING');
+    await f.answer('approve');
+    await settle();
+    await f.answer('autonomous');
+    await settle();
+    await processJobs();
+    expect(f.errors).toEqual([]);
+    expect(await settle()).toBe('WAITING');
+    await processJobs();
+    expect(await settle()).toBe('SUCCEEDED');
+    expect(snapshots.get('b')).toEqual(['a', 'plan']);
+    expect(snapshots.get('c')).toEqual(['a', 'plan']);
+    expect(snapshots.get(f.placements[2].stageId)).toEqual(['a', 'b', 'c', 'plan']);
+    if (hosted) {
+      for (const repo of repos) {
+        for (const slug of ['a', 'b', 'c'])
+          expect(github.git(repo, ['show', branch + ':' + slug])).toBe(slug);
+        expect(github.git(repo, ['rev-list', '--count', 'main'])).toBe('1');
+      }
+      expect(f.execute).toHaveBeenCalledTimes(5);
+    }
+  },
+  30000,
+);

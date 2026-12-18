@@ -15,6 +15,7 @@ import { createIntentClient, intentRoute } from '../../../azure-api/intent-clien
 import { azureIntentLaunchConfiguration } from '../../../azure-api/config.js';
 import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { loadIntentPlan } from '../intent-workflow.js';
+import { intentGitBranch } from '../intent-github.js';
 
 import { artifact } from './artifact-fixture.js';
 import { createIntentCopilotAuthorization } from '../postgres/intent-copilot.js';
@@ -28,6 +29,7 @@ const intentLaunch = {
   releaseSha256: 'b'.repeat(64),
 };
 const database = 'intent_start_' + randomUUID().replaceAll('-', '');
+const approvedRepos = [];
 let root, pool, platform, owner, other, actor, release, controller;
 const user = () =>
   platform.identities.resolve({ issuer: 'https://issuer.invalid', subject: randomUUID() });
@@ -44,7 +46,7 @@ beforeAll(async () => {
   await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
   const objects = new Map();
   platform = await createPostgresPlatform({
-    intentLaunch,
+    intentLaunch: { ...intentLaunch, github: approvedRepos },
     provider: 'local',
     pool,
     binding: {
@@ -683,6 +685,14 @@ it('rejects unauthorized projects and forged release settings on direct creation
 async function hostedRun(twoStages = false, parallel = false, options) {
   const { request, signals } = await prepared(twoStages, parallel, options);
   const { userId, projectId, intentId } = request;
+  if (options?.gitRepo)
+    approvedRepos.push({
+      projectId,
+      repo: options.gitRepo,
+      baseBranch: 'stable',
+      repositoryId: 54,
+      installationId: 21,
+    });
   await connect(userId);
   const call = api(userId);
   const resource = '/projects/' + projectId + '/intents/' + intentId;
@@ -1094,6 +1104,86 @@ function managedWork(f) {
   }
   return work;
 }
+
+it('admits bound GitHub lanes but rechecks the starter before accepting pinned source', async () => {
+  const f = await hostedRun(true, true, { gitRepo: 'sample/allowed' });
+  const { projectId, intentId } = f.scope;
+  const meta = await platform.execution.getExecution(intentId);
+  expect(meta.branch).toBe(intentGitBranch(f.scope));
+  expect(meta.baseBranches).toEqual({ 'sample/allowed': 'stable' });
+  f.dispatch.repository = vi.fn(async ({ kind, bindings }) => {
+    expect(kind).toBe('pin');
+    expect(bindings[0]).toMatchObject({ projectId, repositoryId: 54 });
+    await platform.membership.change({
+      spaceId: projectId,
+      userId: f.userId,
+      actorId: owner,
+      role: null,
+      before: await platform.membership.get(projectId, f.userId),
+      action: 'member-removed',
+    });
+    return [{ repo: 'sample/allowed', sha: '1'.repeat(40), tree: '2'.repeat(40) }];
+  });
+  await expect(f.step()).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
+  await expect(f.step()).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
+  expect(f.dispatch.repository).toHaveBeenCalledOnce();
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+
+it('rewinds GitHub work onto a new branch from the retained verified commit without repinning', async () => {
+  const repo = 'sample/allowed';
+  const f = await hostedRun(true, false, { gitRepo: repo });
+  const work = managedWork(f);
+  const source = { repo, sha: '1'.repeat(40), tree: '2'.repeat(40) };
+  const head = { repo, sha: '3'.repeat(40), tree: '4'.repeat(40) };
+  const seed = { ref: randomUUID(), dispatchId: '1'.repeat(64) };
+  const branch = intentGitBranch(f.scope);
+  const repository = vi.fn(async (task) => {
+    if (task.kind === 'pin') return [source];
+    if (task.kind === 'checkout') return seed;
+    if (task.kind === 'prepare') return { ...head, branch: task.branch, expected: null };
+  });
+  f.dispatch.repository = repository;
+  const settle = async () => {
+    for (let i = 0; i < 15; i++) {
+      const { state } = await f.step();
+      if (state !== 'RUNNING') return state;
+    }
+    throw new Error('Expected dispatch or terminal result');
+  };
+  expect(await settle()).toBe('WAITING');
+  const upstream = await work('SUCCEEDED', { ...seed, github: [source] });
+  expect(await settle()).toBe('WAITING');
+  const retained = { ...upstream, github: [head] };
+  await work('FAILED', retained);
+  expect(await settle()).toBe('FAILED');
+  const request = { fromStageId: f.dispatch.mock.calls.at(-1)[0].stage.stageId };
+  const binding = approvedRepos.find((b) => b.projectId === f.scope.projectId);
+  const index = approvedRepos.indexOf(binding);
+  approvedRepos[index] = { ...binding, repositoryId: 98 };
+  expect((await f.post('rewind', request)).status).toBe(409);
+  approvedRepos[index] = binding;
+  expect((await f.post('rewind', request)).status).toBe(202);
+  const meta = await platform.execution.getExecution(f.scope.intentId);
+  f.scope.orchestratorRunId = meta.orchestratorRunId;
+  expect(meta.branch).not.toBe(branch);
+  expect(meta.branch).toBe(intentGitBranch(f.scope));
+  expect(await settle()).toBe('WAITING');
+  await work('SUCCEEDED', retained);
+  expect(await settle()).toBe('WAITING');
+  const gate = (await platform.execution.getExecution(f.scope.intentId)).pendingHumanTaskId;
+  const answer = await f.call(f.resource + '/gates/' + gate + '/answer', 'POST', {
+    answer: { decision: 'approve' },
+  });
+  expect(answer.status).toBe(200);
+  expect(await settle()).toBe('SUCCEEDED');
+  const calls = repository.mock.calls.map(([task]) => task);
+  expect(calls.filter((t) => t.kind === 'pin')).toHaveLength(1);
+  expect(calls.findLast((t) => t.kind === 'prepare')).toMatchObject({
+    initial: head,
+    branch: meta.branch,
+  });
+});
 
 it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
   const f = await hostedRun(true);

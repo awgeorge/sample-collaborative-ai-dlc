@@ -19,6 +19,7 @@ import {
 import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
 import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
+import { createGitHubObjects } from '../shared/platform/intent-github-objects.js';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 class InvalidEvidence extends Error {}
@@ -31,7 +32,7 @@ const laneScope = (stage) =>
 
 // Only the stage command's pinned inputs cross the pool boundary. The
 // worker reads answers and current process state through the signed store.
-function command({ meta, dispatch, validationGateId, approvalGuidance }, copilot) {
+function command({ meta, dispatch, validationGateId, approvalGuidance, hostedGitHub }, copilot) {
   ensure(meta.agentCli === (copilot ? 'copilot' : 'codex'));
   if (copilot)
     ensure(
@@ -42,6 +43,7 @@ function command({ meta, dispatch, validationGateId, approvalGuidance }, copilot
     ...planProjectionOptions(meta, {}),
     ...dispatch.ownership,
     stageId: dispatch.stage.stageId,
+    ...(hostedGitHub && { hostedGitHub: true }),
     ...laneScope(dispatch.stage),
     requestedCli: meta.agentCli,
     resumeFrom: dispatch.resumeHumanTaskId,
@@ -126,6 +128,7 @@ export function createAzureIntentDispatcher({
   runtimeVersion,
   fetcher = fetch,
   sign,
+  githubAccess,
   blobs = platform.blobs,
 }) {
   const route = intentRoute(taskHub);
@@ -360,8 +363,9 @@ export function createAzureIntentDispatcher({
 
   // Run outside the SQL lock. Retries address the same immutable object.
   // Workspace integration alone cannot attest to a repository merge.
-  async function integrate({ scope, base, head, lane, dispatchId, repos }) {
-    if (scope.route !== route || repos.length) return { ok: false };
+  async function integrate({ scope, base, head, lane, dispatchId, repos, hostedGitHub }) {
+    if (scope.route !== route || (repos.length && !(hostedGitHub && githubAccess)))
+      return { ok: false };
     const load = async (ref) => (await readSaved(blobs, scope, ref, ref.dispatchId)).checkpoint;
     let checkpoint;
     try {
@@ -383,7 +387,16 @@ export function createAzureIntentDispatcher({
         return { ok: false };
       throw error;
     }
-    const { stageInstanceId } = checkpoint;
+    return {
+      ok: true,
+      checkpoint: await saveWorkspace(scope, checkpoint),
+      integrationResults: [],
+    };
+  }
+
+  async function saveWorkspace(scope, checkpoint) {
+    const { stageInstanceId, dispatchId } = checkpoint;
+    validateCheckpoint(checkpoint, dispatchId);
     const bytes = Buffer.from(
       JSON.stringify({
         dispatchId,
@@ -400,16 +413,46 @@ export function createAzureIntentDispatcher({
       dispatchId.slice(20, 32),
     ].join('-');
     const ref = await blobs.put(scope, bytes, { objectId });
-    return {
-      ok: true,
-      checkpoint: { ...ref, dispatchId, stageInstanceId, cli: null, cliSessionId: null },
-      integrationResults: [],
-    };
+    return { ...ref, dispatchId, stageInstanceId, cli: null, cliSessionId: null };
+  }
+
+  const objects = githubAccess && createGitHubObjects(githubAccess);
+  async function repository(task) {
+    const { scope, kind, bindings, binding, lane } = task;
+    ensure(scope.route === route && objects);
+    const { projectId } = scope;
+    const load = async (ref) => (await readSaved(blobs, scope, ref, ref.dispatchId)).checkpoint;
+    if (kind === 'pin') {
+      const pins = [];
+      for (const b of bindings) pins.push(await objects.pin(projectId, b));
+      return pins;
+    }
+    if (kind === 'checkout')
+      return saveWorkspace(scope, {
+        version: 1,
+        dispatchId: task.key,
+        stageInstanceId: 'github-source',
+        cli: null,
+        cliSessionId: null,
+        entries: await objects.checkout(projectId, bindings, task.pins),
+      });
+    if (kind === 'prepare')
+      return objects.prepare({
+        ...task,
+        projectId,
+        seed: await load(task.seed),
+        checkpoint: await load(task.checkpoint),
+        ...(lane && { lane: { ...lane, checkpoint: await load(lane.checkpoint) } }),
+      });
+    if (kind === 'publish') return objects.publish(projectId, binding, task.result);
+    ensure(kind === 'verify' && task.prepared.length === bindings.length);
+    for (const [index, b] of bindings.entries())
+      await objects.verify(projectId, b, task.prepared[index]);
   }
 
   const dispatch = (input) => {
     if (input.scope.route !== route) throw new TypeError('Intent route changed');
     return workers.accept(input, profile);
   };
-  return Object.assign(dispatch, { reconcile, route, integrate });
+  return Object.assign(dispatch, { reconcile, route, integrate, ...(objects && { repository }) });
 }

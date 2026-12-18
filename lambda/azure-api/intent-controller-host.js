@@ -1,4 +1,5 @@
 import { intentHostConfiguration } from '../shared/platform/azure/intent-configuration.js';
+import { createIntentGitHubAccess } from '../shared/platform/azure/intent-github.js';
 import { intentRuntimeVersion } from '../shared/platform/azure/intent-routes.js';
 import { isSessionPoolOrigin } from '../shared/platform/azure/quorum-configuration.js';
 import { intentTaskHub } from './config.js';
@@ -25,6 +26,7 @@ export async function startIntentController(env, { pool, getClient } = {}) {
       taskHub,
       getClient,
       intentWorker: {
+        githubAccess: createIntentGitHubAccess({ env, credential }),
         credential,
         poolOrigin,
         runtimeVersion,

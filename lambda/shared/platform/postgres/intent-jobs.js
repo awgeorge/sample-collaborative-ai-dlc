@@ -204,6 +204,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         job,
         approvalGuidance,
         meta,
+        hostedGitHub: Boolean(run.github),
         dispatch: dispatchFor(run, stage, cursor),
         checkpoint: cursor.checkpoint,
         validationGateId: cursor.validationGateId,

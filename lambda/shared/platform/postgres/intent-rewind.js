@@ -7,6 +7,7 @@ import {
   requireIdentifier,
 } from '../contracts.js';
 import { intentKey } from '../intent-workflow.js';
+import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
 import { stageInstanceId } from '../../v2-execution-plan.js';
 import { stageFor, sameLane } from './intent-cursor.js';
 import { archiveRecord, resetStage } from './intent-restart.js';
@@ -127,12 +128,28 @@ async function snapshot({ db, meta, run, decide }, read, requested) {
     }
   }
   const previous = stages[first - 1];
-  const checkpoint =
+  let checkpoint =
     previous?.parallelSection != null
       ? joins[previous.parallelSection].checkpoint
       : (await priorWorkspace(db, read, run, rows.get(previous?.stageInstanceId)))?.checkpoint;
   if (first && run.workerProfile && !checkpoint?.ref)
     throw conditionalFailure('Missing upstream checkpoint');
+  let github;
+  if (run.github) {
+    const { pins, seed } = run.github;
+    if (!seed || !pins) throw conditionalFailure('Missing pinned GitHub source');
+    const receipt =
+      first && (await read(meta.executionId, 'INTENT_GIT#' + checkpoint.dispatchId, db));
+    const initial = first ? receipt?.heads : pins;
+    if (
+      !initial ||
+      initial.length !== pins.length ||
+      pins.some((p, i) => p.repo !== initial[i].repo)
+    )
+      throw conditionalFailure('Missing verified GitHub history');
+    github = { pins, seed, initial };
+    checkpoint = { ...(checkpoint ?? seed), github: initial };
+  }
   // Replay only retained per-lane changes against the new section head.
   // Reusing the full old snapshot would resurrect discarded sibling edits.
   const prefixes = [];
@@ -162,6 +179,7 @@ async function snapshot({ db, meta, run, decide }, read, requested) {
       if (row.unitSlug) resetAttempts[row.stageInstanceId] = row.attempt + 1;
     }
   const restart = {
+    ...(github && { github }),
     ...(Object.keys(resetAttempts).length && { resetAttempts }),
     index,
     checkpoint,
@@ -205,6 +223,11 @@ export function createIntentRewind({
       )
         throw conditionalFailure('Rewind requires a parked or finished run on its pinned release');
       const { executionId } = meta;
+      if (
+        run.github &&
+        !isDeepStrictEqual(run.plan.github, bindIntentGitHub(meta, intentLaunch.github))
+      )
+        throw conditionalFailure('The GitHub repository binding changed');
       const { stages } = run.plan;
       const { restart, touched, sections, fromStageId } = await snapshot(context, read, requested);
       const { index } = restart;
@@ -218,6 +241,7 @@ export function createIntentRewind({
         ...meta,
         status: 'CREATED',
         orchestratorRunId: restartId,
+        ...(restart.github && { branch: intentGitBranch(scope) }),
         startedBy: actor,
         rewindFromStageId: fromStageId,
         ...(sections.size && { constructionAutonomyMode: null, hostedLanesParked: false }),

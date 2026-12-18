@@ -1,4 +1,5 @@
 import { resetStage } from './intent-restart.js';
+import { beginGitPublication } from './intent-github.js';
 import { isDeepStrictEqual } from 'node:util';
 import { selectCurrentArtifactHeads } from '../../artifact-identity.js';
 import {
@@ -344,6 +345,7 @@ export function createIntentSections({
         lane: next.checkpoint,
         dispatchId,
         repos: meta.repos ?? [],
+        ...(run.github && { hostedGitHub: true }),
       };
       await put(db, run);
       return { merge: section.merging };
@@ -374,7 +376,7 @@ export function createIntentSections({
     return advance(context);
   }
 
-  async function integrate(context, input, result) {
+  async function integrate(context, input, result, published = false) {
     const { run, db, meta } = context;
     await checkEditWindow(db, meta);
     const lane = run.section?.lanes.find((l) => l.slug === input.unitSlug);
@@ -388,6 +390,14 @@ export function createIntentSections({
     )
       return running;
     const { integrationResults, checkpoint } = result ?? {};
+    if (
+      run.github &&
+      !input.restore &&
+      !published &&
+      result?.ok &&
+      checkpoint?.dispatchId === input.dispatchId
+    )
+      return beginGitPublication(context, checkpoint, put, clock);
     const verified = unitCompletion(
       {
         meta,
@@ -398,7 +408,7 @@ export function createIntentSections({
     );
     if (
       !result?.ok ||
-      verified.integrated !== 1 ||
+      (!input.restore && verified.integrated !== 1) ||
       (run.workerProfile && (!checkpoint?.ref || checkpoint.dispatchId !== input.dispatchId))
     )
       return failed({ ...context, cursor: lane }, 'Lane integration incomplete');
