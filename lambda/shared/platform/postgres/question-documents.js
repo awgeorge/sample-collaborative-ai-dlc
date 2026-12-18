@@ -1,0 +1,52 @@
+import { withoutGateDraft } from '../../gate-draft.js';
+import { PlatformError } from '../contracts.js';
+
+// Retire exactly one document in the answer / cancellation / rewind
+// transaction. The scope row serializes even a first claim with no lease
+// yet, using the same lock order as the Yjs PostgreSQL store.
+export async function retireQuestionDraft(db, meta, gate, now) {
+  if (meta.intentRoute && gate.kind === 'question' && gate.stageCallbackId) {
+    const documentId = 'intent-sq-' + meta.intentId + '-' + encodeURIComponent(gate.humanTaskId);
+    const scope = 'scope#intent:' + meta.intentId;
+    await db.query('INSERT INTO document_scopes(scope_id) VALUES($1) ON CONFLICT DO NOTHING', [
+      scope,
+    ]);
+    await db.query('SELECT scope_id FROM document_scopes WHERE scope_id=$1 FOR UPDATE', [scope]);
+    await db.query(
+      `INSERT INTO document_leases(document_id,scope_id,data) VALUES($1,$2,$3)
+       ON CONFLICT(document_id) DO UPDATE SET data =
+       (document_leases.data - 'ownerId' - 'ownerAddress' - 'leaseToken' - 'leaseUntil') || EXCLUDED.data`,
+      [documentId, scope, { documentId, deletedAt: now }],
+    );
+  }
+  return withoutGateDraft(gate);
+}
+
+// Blob deletion is retryable and never blocks a decision. A deleted document
+// cannot renew or checkpoint. Keep its tombstone to fence late claims.
+export async function cleanupQuestionDrafts(pool, blobs) {
+  const { rows } = await pool.query(
+    `SELECT document_id,scope_id,data->>'snapshotKey' AS ref FROM document_leases
+     WHERE document_id LIKE 'intent-sq-%' AND data ? 'deletedAt' AND data ? 'snapshotKey'
+     ORDER BY data->>'deletedAt' LIMIT 50`,
+  );
+  let failed = false;
+  for (const { document_id, scope_id, ref } of rows) {
+    try {
+      await blobs.remove({ projectId: 'collaboration', intentId: scope_id }, ref);
+      await pool.query(
+        `UPDATE document_leases SET data=data - 'snapshotKey' - 'snapshotBytes' - 'snapshotVersion'
+         WHERE document_id=$1 AND data ? 'deletedAt' AND data->>'snapshotKey'=$2`,
+        [document_id, ref],
+      );
+    } catch {
+      failed = true;
+    }
+  }
+  if (failed)
+    throw new PlatformError(
+      'QUESTION_CLEANUP_PENDING',
+      'Question checkpoint cleanup remains pending',
+      503,
+    );
+}

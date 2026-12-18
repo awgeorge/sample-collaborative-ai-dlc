@@ -1,4 +1,4 @@
-import { withoutGateDraft } from '../../gate-draft.js';
+import { cleanupQuestionDrafts, retireQuestionDraft } from './question-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
@@ -482,6 +482,7 @@ export function createIntentWorkflowRepository({
   }
   async function retireGate({ db, meta, stage, run }, supersededBy) {
     const { executionId, pendingHumanTaskId: id } = meta;
+    const supersededAt = clock();
     if (run.section) {
       const pending = await db.query(
         "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'HUMAN#%' AND data->>'orchestratorRunId'=$2 AND data->>'status'='pending'",
@@ -489,9 +490,9 @@ export function createIntentWorkflowRepository({
       );
       for (const { data: gate } of pending.rows)
         await put(db, {
-          ...withoutGateDraft(gate),
+          ...(await retireQuestionDraft(db, meta, gate, supersededAt)),
           status: 'superseded',
-          supersededAt: clock(),
+          supersededAt,
           supersededBy,
           ...executionTypeStateIndex({
             executionId,
@@ -512,9 +513,9 @@ export function createIntentWorkflowRepository({
         throw conditionalFailure();
       if (gate.status === 'pending')
         await put(db, {
-          ...withoutGateDraft(gate),
+          ...(await retireQuestionDraft(db, meta, gate, supersededAt)),
           status: 'superseded',
-          supersededAt: clock(),
+          supersededAt,
           supersededBy,
           ...executionTypeStateIndex({ executionId, type: 'HUMAN', state: 'superseded', id }),
         });
@@ -789,6 +790,7 @@ export function createIntentWorkflowRepository({
   return Object.freeze({
     drafts,
     files,
+    cleanupQuestionDrafts: blobs && (() => cleanupQuestionDrafts(pool, blobs)),
     issues: intentLaunch?.issues,
     start: intentLaunch && start,
     lifecycle:

@@ -441,6 +441,16 @@ beforeAll(async () => {
     { code: 'DOCUMENT_WRITER_ACTIVE' },
   );
   await store.release(lease);
+  const question = await store.claim(
+    {
+      ...lease,
+      documentId: 'intent-sq-' + scope.intentId + '-history-gate',
+      leaseToken: randomUUID(),
+    },
+    now,
+  );
+  await store.save(question, Buffer.from('unsubmitted note'), now);
+  await store.release(question);
   const actor = { userId, displayName: 'History author' };
   const discussion = await source.discussions.getOrCreate(scope, actor, {
     entityType: 'intent',
@@ -476,6 +486,24 @@ afterAll(async () => {
   await targetPool?.end();
   for (const name of databases) await admin.query(`DROP DATABASE "${name}"`);
   await admin?.end();
+});
+
+it('keeps question snapshots and unsubmitted notes out of transferred history', () => {
+  expect(bundle.datasets.documents.map((row) => row.document_id)).toEqual([document]);
+  expect(
+    bundle.blobs.some(
+      (blob) => Buffer.from(blob.base64, 'base64').toString() === 'unsubmitted note',
+    ),
+  ).toBe(false);
+  const snapshot = structuredClone(bundle);
+  const row = snapshot.datasets.documents[0];
+  row.document_id = row.data.documentId = 'intent-sq-' + scope.intentId + '-history-gate';
+  expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
+  const pending = structuredClone(bundle);
+  pending.datasets.processRecords.find(
+    (r) => r.record_key === 'HUMAN#history-gate',
+  ).data.draftAnswer = { agentNote: 'private' };
+  expect(() => validateHistoryBundle(reseal(pending))).toThrow(/Unsubmitted answers/);
 });
 
 it('rejects source-host issue reservations and pinned Blob references in portable bundles', () => {

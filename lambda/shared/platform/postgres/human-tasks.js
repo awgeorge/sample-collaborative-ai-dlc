@@ -1,4 +1,5 @@
-import { validGateDraft, withoutGateDraft } from '../../gate-draft.js';
+import { validGateDraft } from '../../gate-draft.js';
+import { retireQuestionDraft } from './question-documents.js';
 import { commitGateFiles } from './intent-gate-files.js';
 import { stageFor } from './intent-cursor.js';
 import {
@@ -519,14 +520,15 @@ export function createHumanTaskRepository({
         const files = review?.intentRoute
           ? await commitGateFiles(db, put, meta, gate, stage, review.attachmentIds, clock())
           : null;
+        const answeredAt = clock();
         const updated = {
-          ...withoutGateDraft(gate),
+          ...(await retireQuestionDraft(db, meta, gate, answeredAt)),
           ...(files?.length && { attachments: files }),
           status: input.status,
           answer: input.answer ?? null,
           answeredBy: input.answeredBy ?? null,
           answeredByName: input.answeredByName ?? null,
-          answeredAt: clock(),
+          answeredAt,
           ...executionTypeStateIndex({
             executionId: input.executionId,
             type: 'HUMAN',

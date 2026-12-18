@@ -842,6 +842,11 @@ it('keeps invalid drafts and retired attempts out of the question record', async
   expect((await f.post('cancel')).status).toBe(200);
   expect((await f.save(input)).status).toBe(409);
   expect(await f.read()).not.toHaveProperty('draftAnswer');
+  const docName = 'intent-sq-' + f.scope.intentId + '-' + f.humanTaskId;
+  expect(
+    (await pool.query('SELECT data FROM document_leases WHERE document_id=$1', [docName])).rows[0]
+      .data.deletedAt,
+  ).toBeTruthy();
 });
 
 it('permits a contributor to draft while reserving submission for a decision maker', async () => {
@@ -2438,10 +2443,31 @@ it('merges two hosted answer editors, recovers on a cold Yjs host and retires ac
   expect(text(restored).toString()).toBe('Latest ' + agreed);
   expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
   expect((await f.read()).draftAnswer).toEqual(draft(agreed));
+  const checkpoint = await store.get(docName);
+  expect(checkpoint.snapshotKey).toBeTruthy();
   expect((await f.call(f.path + '/answer', 'POST', { answer: 'done' })).status).toBe(200);
   expect((await access.lookup(target)).read).toBe(false);
   text(restored).insert(0, 'late');
   await expect.poll(() => restored.ws.readyState).toBe(3);
+  expect(await store.load(await store.get(docName))).toBeNull();
+  await expect(store.save(checkpoint, Buffer.from('late edit'), Date.now())).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  const { cleanupQuestionDrafts } = host.controllerActivities.intentWorkflow;
+  const remove = vi
+    .spyOn(host.blobs, 'remove')
+    .mockRejectedValueOnce(new Error('storage unavailable'));
+  await expect(cleanupQuestionDrafts()).rejects.toMatchObject({ code: 'QUESTION_CLEANUP_PENDING' });
+  expect((await store.get(docName)).snapshotKey).toBe(checkpoint.snapshotKey);
+  await cleanupQuestionDrafts();
+  await cleanupQuestionDrafts();
+  expect(remove).toHaveBeenCalledTimes(2);
+  expect(await store.get(docName)).not.toHaveProperty('snapshotKey');
+  await expect(store.load(checkpoint)).rejects.toMatchObject({ statusCode: 404 });
+  await expect(
+    store.claim({ ...checkpoint, leaseToken: randomUUID() }, Date.now()),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect((await f.read()).answer).toBe('done');
 });
 
 it('binds selected files to the submitted question and preserves them on the immutable answer', async ({

@@ -86,7 +86,7 @@ export class PostgresStore {
     });
   }
   async load(lease) {
-    if (!lease.snapshotKey) return null;
+    if (lease.deletedAt || !lease.snapshotKey) return null;
     return this.blobs.get(snapshotScope(lease.documentId), lease.snapshotKey);
   }
   async save(lease, snapshot, now) {

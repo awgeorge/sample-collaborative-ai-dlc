@@ -488,6 +488,8 @@ export function validateHistoryBundle(bundle) {
   for (const row of d.processRecords) {
     equal(row.data?.executionId, row.execution_id, 'process scope');
     equal(row.data?.sk, row.record_key, 'process record key');
+    if (row.record_key.startsWith('HUMAN#') && row.data.draftAnswer != null)
+      fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     // A hosted file carries a deployment-local Blob reference or a cleanup
     // reservation. Reject individual pins even in an incomplete bundle.
     if (
@@ -940,6 +942,8 @@ export function validateHistoryBundle(bundle) {
     }
   for (const row of d.documents) {
     equal(row.data?.documentId, row.document_id, 'document identity');
+    if (row.document_id.startsWith('intent-sq-') && row.data.snapshotKey)
+      fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     const scope = requiredScopeForYjsDoc(row.document_id);
     if (!scope) fail('Unrecognized document scope');
     equal(row.scope_id, `scope#${scope}`, 'document scope');
@@ -1156,6 +1160,11 @@ export async function exportHistory(
       for (const field of ['ownerId', 'ownerAddress', 'leaseToken', 'leaseUntil'])
         delete row.data[field];
     }
+    // A question checkpoint may contain unfinished work or an abandoned
+    // agent note. The submitted answer already lives on the gate.
+    bundle.datasets.documents = bundle.datasets.documents.filter(
+      (row) => !row.document_id.startsWith('intent-sq-'),
+    );
     for (const row of bundle.datasets.discussionFiles) {
       if (!['ready', 'removed'].includes(row.data.status))
         fail(
