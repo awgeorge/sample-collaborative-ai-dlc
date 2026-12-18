@@ -19,22 +19,38 @@ export async function beginGitPublication({ db, run }, checkpoint, put, clock) {
   return running;
 }
 
-export async function authorizeGitHub({ db, meta, run }) {
+async function hasGitHubAccess({ db, meta, run }) {
   await checkEditWindow(db, meta);
-  if (run.copilot) {
+  if (!run.copilot) return true;
+  try {
     const { member } = await requireIntentAccess(db, meta, meta.startedBy, 'write');
-    if (membershipAccessGeneration(member) !== run.copilot.accessGeneration)
-      throw conditionalFailure();
+    return membershipAccessGeneration(member) === run.copilot.accessGeneration;
+  } catch (error) {
+    if (error.code === 'SPACE_FORBIDDEN') return false;
+    throw error;
   }
+}
+
+export async function authorizeGitHub(context) {
+  if (!(await hasGitHubAccess(context))) throw conditionalFailure();
 }
 
 // Each activity advances a single durable boundary. Plan every commit before
 // moving the first ref. Reconcile only the outstanding repo after a lost
 // acknowledgement and re-read the entire set before unblocking dependents.
 export function createGitProgress({ current, read, put, saveMeta, ids, clock, advance, sections }) {
+  function failed(context, reason) {
+    const { section } = context.run;
+    const cursor = section?.lanes.find((lane) => lane.slug === section.merging?.unitSlug);
+    return sections.failed({ ...context, cursor }, reason);
+  }
+
+  const revoked = (context) =>
+    failed(context, 'The starter no longer has the original GitHub publication authority');
+
   async function inspect(context) {
     const { run } = context;
-    await authorizeGitHub(context);
+    if (!(await hasGitHubAccess(context))) return revoked(context);
     const { scope, github, plan, section } = run;
     const { pins, seed, pending, heads, initial } = github;
     const bindings = plan.github;
@@ -139,13 +155,13 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
       return current(git.scope, async (context) => {
         const { db, run, meta } = context;
         if (!isDeepStrictEqual(run.github, github)) return running;
+        if (!(await hasGitHubAccess(context))) return revoked(context);
         if (
           error instanceof UnsupportedGitHubSnapshot &&
           ['checkout', 'prepare'].includes(git.kind)
         ) {
-          const cursor = run.section?.lanes.find((l) => l.slug === run.section.merging?.unitSlug);
-          return sections.failed(
-            { ...context, cursor },
+          return failed(
+            context,
             git.kind === 'checkout'
               ? 'The pinned GitHub source cannot be safely checkpointed'
               : 'The GitHub changes include a protected workflow or unsupported file',
@@ -186,8 +202,16 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
     return current(git.scope, async (context) => {
       const { db, run } = context;
       if (!isDeepStrictEqual(run.github, github)) return running;
-      await authorizeGitHub(context);
       const state = run.github;
+      if (!(await hasGitHubAccess(context))) {
+        // A ref update can succeed just before revocation. Preserve the verified
+        // acknowledgement without starting another operation or releasing dependents.
+        if (git.kind === 'publish') {
+          state.pending.published++;
+          await put(db, run);
+        }
+        return revoked(context);
+      }
       if (context.meta.hostedGitRecovery)
         context.meta = await saveMeta(db, { ...context.meta, hostedGitRecovery: null });
       delete state.blocked;

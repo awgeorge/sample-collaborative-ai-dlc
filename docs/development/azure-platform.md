@@ -1376,6 +1376,11 @@ and confirmed count. The listener retries on its reconciliation timer.
 changes before intervening. The controller checks the complete set of heads
 again before marking a unit merged or starting dependent work.
 
+Losing the starter's project write access or original membership generation
+fails the run. Rejoining cannot restore that authority. The controller keeps
+prepared commits and confirmed updates for inspection. An authorized user
+can cancel or restart an executed stage with their own connected account.
+
 Cancellation at a closed worker boundary preserves published branches.
 Rewind forks a new run branch from the retained verified commits or the
 original source pins. It leaves earlier branches and receipts intact.

@@ -124,10 +124,10 @@ afterAll(async () => {
   }
 });
 
-async function space(workflowId = 'aidlc-v2', gitRepo) {
+async function space(workflowId = 'aidlc-v2', gitRepo, repos) {
   const projectId = randomUUID();
   const settings = projectInput(
-    { name: 'Test', workflowId, ...(gitRepo && { gitRepo }) },
+    { name: 'Test', workflowId, ...(gitRepo && { gitRepo }), ...(repos && { repos }) },
     { create: true, now: new Date().toISOString() },
   );
   await platform.membership.createOwnedProject({
@@ -139,7 +139,7 @@ async function space(workflowId = 'aidlc-v2', gitRepo) {
   return { projectId, userId: owner };
 }
 
-async function fork(twoStages = false, parallel = false, { gitRepo, reviewBuild } = {}) {
+async function fork(twoStages = false, parallel = false, { gitRepo, repos, reviewBuild } = {}) {
   const workflowId = randomUUID();
   const stageId = randomUUID();
   const firstId = randomUUID(),
@@ -207,7 +207,7 @@ async function fork(twoStages = false, parallel = false, { gitRepo, reviewBuild 
       },
     });
   await publish(1);
-  return { scope: await space(workflowId, gitRepo), stageId, block, publish };
+  return { scope: await space(workflowId, gitRepo, repos), stageId, block, publish };
 }
 
 it('creates a draft from stable and ties it to the immutable published closure and project', async () => {
@@ -808,12 +808,13 @@ it('joins API, outbox, activity and worker dispatch across cold hosts without ch
 async function hostedRun(twoStages = false, parallel = false, options) {
   const { request, signals } = await prepared(twoStages, parallel, options);
   const { userId, projectId, intentId } = request;
-  if (options?.gitRepo)
+  const repos = options?.repos ?? (options?.gitRepo ? [{ url: options.gitRepo }] : []);
+  for (const [index, { url }] of repos.entries())
     approvedRepos.push({
       projectId,
-      repo: options.gitRepo,
+      repo: url,
       baseBranch: 'stable',
-      repositoryId: 54,
+      repositoryId: 54 + index,
       installationId: 21,
     });
   await connect(userId);
@@ -1654,11 +1655,82 @@ it('admits bound GitHub lanes but rechecks the starter before accepting pinned s
     });
     return [{ repo: 'sample/allowed', sha: '1'.repeat(40), tree: '2'.repeat(40) }];
   });
-  await expect(f.step()).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
-  await expect(f.step()).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  expect(await f.step()).toEqual({ state: 'FAILED' });
   expect(f.dispatch.repository).toHaveBeenCalledOnce();
   expect(f.dispatch).not.toHaveBeenCalled();
 });
+
+it.each(['prepare', 'beforeWrite', 'ack', 'rejoin'])(
+  'stops publication on lost starter authority at %s',
+  async (point) => {
+    const repos = ['sample/app', 'sample/library'].map((url, i) => ({
+      url,
+      role: i ? 'secondary' : 'primary',
+      provider: 'github',
+    }));
+    const f = await hostedRun(true, false, { repos });
+    const { projectId, intentId, orchestratorRunId } = f.scope;
+    const membership = async (role) =>
+      platform.membership.change({
+        spaceId: projectId,
+        userId: f.userId,
+        actorId: owner,
+        role,
+        before: await platform.membership.get(projectId, f.userId),
+        action: role ? 'member-added' : 'member-removed',
+      });
+    const work = managedWork(f);
+    const pins = repos.map(({ url: repo }) => ({
+      repo,
+      sha: '1'.repeat(40),
+      tree: '2'.repeat(40),
+    }));
+    const seed = { ref: randomUUID(), dispatchId: 'a'.repeat(64) };
+    const writes = [];
+    f.dispatch.repository = async (task, beforeWrite) => {
+      if (task.kind === 'pin') return pins;
+      if (task.kind === 'checkout') return seed;
+      if (task.kind === 'prepare') return { ...task.pin, branch: task.branch, expected: null };
+      if (task.kind !== 'publish') throw Error('Unexpected operation');
+      if (point === 'beforeWrite' && writes.length === 1) await membership(null);
+      await beforeWrite();
+      writes.push(task.result.repo);
+      if (point === 'ack') await membership(null);
+      return task.result.sha;
+    };
+    for (let i = 0; i < 4; i++) await f.step();
+    await work('SUCCEEDED', { ...seed, github: pins });
+    await f.step();
+    if (point === 'prepare' || point === 'rejoin') {
+      await membership(null);
+      if (point === 'rejoin') await membership('member');
+    }
+    let state;
+    for (let i = 0; i < 5; i++) {
+      ({ state } = await f.step());
+      if (state !== 'RUNNING') break;
+    }
+    expect(state).toBe('FAILED');
+    expect(await f.step()).toEqual({ state: 'FAILED' });
+    const partial = point === 'ack' || point === 'beforeWrite';
+    expect(writes).toEqual(partial ? ['sample/app'] : []);
+    const { rows } = await pool.query(
+      'SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2',
+      [intentId, 'INTENT#' + orchestratorRunId],
+    );
+    const { pending } = rows[0].data.github;
+    expect(pending.published).toBe(writes.length);
+    expect(pending.prepared).toHaveLength(partial ? 2 : 0);
+    expect(pending.checkpoint.ref).toBeTruthy();
+    expect(f.dispatch).toHaveBeenCalledOnce();
+    if (point === 'rejoin') {
+      const fromStageId = f.dispatch.mock.calls[0][0].stage.stageId;
+      expect((await f.post('rewind', { fromStageId })).status).toBe(202);
+      expect(await f.step()).toEqual({ state: 'SUPERSEDED' });
+    } else expect((await f.post('cancel', {}, api(owner))).status).toBe(200);
+  },
+);
 
 it('exposes safe retry progress and fences a GitHub write overtaken by cancellation', async () => {
   const repo = 'sample/allowed';
