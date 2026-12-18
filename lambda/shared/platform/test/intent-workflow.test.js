@@ -221,6 +221,32 @@ it('rejects missing unit dependency evidence without dispatching a template', as
   expect(f.dispatch).toHaveBeenCalledOnce();
 });
 
+it('retires the open producer gate if the dependency artifact changes under review', async () => {
+  const f = await fixture([{ produces: ['unit-of-work-dependency'] }, { forEach: 'unit-of-work' }]);
+  await f.start();
+  const content = ['```yaml', 'units:', '  - name: base', '    depends_on: []', '```'].join('\n');
+  const dag = await platform.knowledge.createArtifact(f.scope, {
+    ...artifact('units', f.worker().stageInstanceId, content),
+    artifactType: 'unit-of-work-dependency',
+  });
+  await f.complete();
+  expect(await drive(f)).toBe('WAITING');
+  const gate = (await f.read()).pendingHumanTaskId;
+  await platform.knowledge.updateArtifact(f.scope, {
+    artifactId: dag.logicalKey,
+    expectedRevision: dag.revision,
+    expectedHash: dag.contentHash,
+    content: content.replace('base', 'changed'),
+    editedBy: 'reviewer',
+  });
+  expect(await drive(f)).toBe('FAILED');
+  expect((await f.read()).pendingHumanTaskId).toBeNull();
+  expect((await f.execution.getExecutionRecords(f.executionId)).humanTasks).toMatchObject([
+    { humanTaskId: gate, status: 'superseded' },
+  ]);
+  expect(f.dispatch).toHaveBeenCalledOnce();
+});
+
 it('does not repeat a consumed approval after a lost receipt acknowledgement', async () => {
   const f = await fixture([{ humanValidation: 'required' }]);
   await f.start();
@@ -731,6 +757,29 @@ it('schedules only ready lanes, gates integration by wave, and joins before the 
   expect((await f.execution.listUnits(f.executionId)).map((l) => l.state)).toEqual(
     Array(4).fill('MERGED'),
   );
+});
+
+it('requires a new mode choice and distinct stage identities in a later section', async () => {
+  const f = await lanes({}, {}, [{}, { forEach: 'unit-of-work', policy: { skeleton: 'off' } }]);
+  await fanout(f, 'autonomous');
+  await Promise.all(f.dispatch.mock.calls.slice(2).map(([c]) => completeLane(f, c)));
+  await drive(f);
+  expect(f.call().stage.unitSlug).toBe('tail');
+  await f.complete();
+  await drive(f);
+  expect(f.call().stage.stageId).toBe(f.placements[2].stageId);
+  await f.complete();
+  expect(await drive(f)).toBe('WAITING');
+  expect((await f.execution.getUnitPlan(f.executionId)).autonomyMode).toBeNull();
+  expect((await f.read()).constructionAutonomyMode).toBeNull();
+  await f.answer('gated');
+  await drive(f);
+  expect(f.call().stage).toMatchObject({ unitSlug: 'base', sectionIndex: 2 });
+  expect(f.call().stage.stageInstanceId).not.toBe(
+    f.dispatch.mock.calls[1][0].stage.stageInstanceId,
+  );
+  expect((await f.execution.getUnit(f.executionId, 1, 'base')).state).toBe('MERGED');
+  expect((await f.execution.getUnit(f.executionId, 2, 'base')).state).toBe('RUNNING');
 });
 
 it('keeps lane questions independent and resumes exactly the answered callback', async () => {

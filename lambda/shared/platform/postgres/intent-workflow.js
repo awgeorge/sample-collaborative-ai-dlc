@@ -392,11 +392,15 @@ export function createIntentWorkflowRepository({
     });
   }
 
-  async function finish({ db, meta, actor }, status, failureReason) {
+  async function finish(context, status, failureReason) {
+    const { db, meta, actor, run } = context;
+    if (status === 'FAILED' && (run.section || meta.pendingHumanTaskId))
+      await retireGate(context, 'execution-failed');
     const now = clock();
     const saved = await saveMeta(db, {
       ...meta,
       status,
+      pendingHumanTaskId: null,
       ...(meta.hostedLanesParked && { hostedLanesParked: false }),
       completedAt: now,
       failureReason: failureReason ?? null,
@@ -471,14 +475,15 @@ export function createIntentWorkflowRepository({
       !(status === 'CANCELLED' && meta.status === 'FAILED')
     )
       throw conditionalFailure();
-    await retireGate(context, status === 'CANCELLED' ? 'cancel' : 'worker-failure');
-    if (status === 'CANCELLED') await signal(db, scope, 'intent-cancelled');
-    else
+    if (status === 'CANCELLED') {
+      await retireGate(context, 'cancel');
+      await signal(db, scope, 'intent-cancelled');
+    } else
       await signal(db, scope, 'intent-stage-completed', context.cursor?.callback ?? run.callback);
     if (status === 'FAILED' && context.cursor?.slug)
       return sections.failed(context, 'Isolated worker failed or timed out');
     return finish(
-      { ...context, meta: { ...meta, pendingHumanTaskId: null } },
+      context,
       status,
       status === 'FAILED' ? 'Isolated worker failed or timed out' : undefined,
     );
@@ -598,7 +603,6 @@ export function createIntentWorkflowRepository({
     claim,
     finish,
     advance,
-    retireGate,
     archiveStageOutputs,
     ids,
   });

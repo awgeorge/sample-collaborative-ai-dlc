@@ -94,7 +94,6 @@ export function createIntentSections({
   inspect,
   claim,
   finish,
-  retireGate,
   advance,
   archiveStageOutputs,
   ids,
@@ -245,7 +244,6 @@ export function createIntentSections({
       }
       await put(db, run);
     }
-    if (run.section) await retireGate(context, 'lane-failed');
     return finish(context, 'FAILED', reason);
   }
 
