@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { bootstrapAzure } from '../azure-bootstrap.mjs';
@@ -107,4 +109,23 @@ test('role bootstrap reconciles existing mappings and refuses a different tenant
   }
   mappings[0].admin = 0;
   await assert.rejects(bindPrincipals(pool, binding), /mapping/);
+});
+
+test('the CLI keeps a failed approval offline and omits binding details from errors', (t) => {
+  const { args, binding } = bootstrapFixture(t.after.bind(t));
+  const script = fileURLToPath(new URL('../azure-bootstrap.mjs', import.meta.url));
+  const invoke = (...extra) =>
+    spawnSync(process.execPath, [script, ...args, ...extra], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH },
+    });
+  const preview = invoke();
+  assert.equal(preview.status, 0);
+  assert.equal(JSON.parse(preview.stdout).applied, false);
+  const rejected = invoke('--apply');
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, '');
+  assert.match(rejected.stderr, /not confirmed/);
+  assert.ok(!rejected.stderr.includes(binding.prefix));
+  assert.ok(!rejected.stderr.includes(binding.admin.object_id));
 });

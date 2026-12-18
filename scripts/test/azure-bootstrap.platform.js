@@ -134,7 +134,11 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
     await writeFile(bundleFile, bytes);
     const seed = await approve(['seed', '--binding', args[2], '--file', bundleFile]);
     await writeFile(bundleFile, bytes + '\n');
-    await expect(seed()).rejects.toThrow();
+    await expect(seed()).rejects.toThrow(/Unapproved Azure bootstrap plan/);
+    const corrupt = structuredClone(bundle);
+    corrupt.objects[0].body += 'changed after review';
+    await writeFile(bundleFile, JSON.stringify(corrupt));
+    await expect(seed()).rejects.toThrow(/does not match its recorded bytes/);
     expect(clients).toEqual([binding.admin.client_id, binding.admin.client_id]);
     await writeFile(bundleFile, bytes);
     await owner.query(`GRANT UPDATE(digest) ON catalog_objects TO "${publisher}"`);
