@@ -1,3 +1,4 @@
+import { ensureIntentAnchor } from './knowledge-scope.js';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { transaction } from './database.js';
@@ -88,37 +89,7 @@ export function createPostgresKnowledgeRepository(
           : { removed: url };
       });
     },
-    async ensureIntent({ projectId, intentId, title = '', revision = 0 }) {
-      if (!Number.isSafeInteger(revision) || revision < 0)
-        throw new PlatformError(
-          'INVALID_REVISION',
-          'Intent projection revision must be non-negative',
-        );
-      const data = {
-        id: intentId,
-        projectId,
-        title,
-        projectionRevision: revision,
-        createdAt: clock(),
-      };
-      await pool.query(
-        `INSERT INTO knowledge_intents(project_id,intent_id,data) VALUES($1,$2,$3)
-         ON CONFLICT(intent_id) DO UPDATE SET data=knowledge_intents.data ||
-           jsonb_build_object('title',EXCLUDED.data->'title','projectionRevision',EXCLUDED.data->'projectionRevision')
-         WHERE knowledge_intents.project_id=EXCLUDED.project_id
-           AND COALESCE((knowledge_intents.data->>'projectionRevision')::integer,-1)<
-             (EXCLUDED.data->>'projectionRevision')::integer`,
-        [...scoped({ projectId, intentId }), data],
-      );
-      const current = item(
-        await pool.query(
-          'SELECT data FROM knowledge_intents WHERE project_id=$1 AND intent_id=$2',
-          [projectId, intentId],
-        ),
-      );
-      if (!current) throw conditionalFailure('The intent identity belongs to another space');
-      return current;
-    },
+    ensureIntent: (input) => ensureIntentAnchor(pool, input, clock),
     async getIntent(scope) {
       return item(
         await pool.query(

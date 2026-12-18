@@ -1,3 +1,4 @@
+import { createIntentDrafts } from './intent-drafts.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import {
@@ -34,6 +35,9 @@ async function signal(db, scope, name, callback) {
 // Only a trusted controller can schedule a run, acknowledge a dispatch or
 // report its completion. The worker's stage row alone never advances the plan.
 export function createIntentWorkflowRepository({
+  binding,
+  insertExecution,
+  intentLaunch,
   pool,
   library,
   clock,
@@ -440,6 +444,19 @@ export function createIntentWorkflowRepository({
     complete: completeStage,
   });
   return Object.freeze({
+    drafts:
+      intentLaunch &&
+      createIntentDrafts({
+        intentLaunch,
+        pool,
+        binding,
+        library,
+        ids,
+        clock,
+        lock,
+        insertExecution,
+        saveMeta,
+      }),
     workers,
     schedule,
     cancel,
