@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
-import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
+import {
+  PlatformError,
+  conditionalFailure,
+  requireFields,
+  requireIdentifier,
+} from '../contracts.js';
 import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../intent-workflow.js';
 import { captureIntentCopilot } from './intent-copilot.js';
 import { createIntentJobs, dispatchFor } from './intent-jobs.js';
@@ -80,11 +85,21 @@ export function createIntentWorkflowRepository({
         meta.agentCli === 'copilot'
           ? await captureIntentCopilot(db, meta, Date.parse(clock()))
           : undefined;
-      await put(
-        db,
-        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
-        true,
-      );
+      try {
+        await put(
+          db,
+          { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
+          true,
+        );
+      } catch (error) {
+        if (error.code === 'AI503')
+          throw new PlatformError(
+            'INTENT_DRAINING',
+            'Intent admission is closed for maintenance',
+            503,
+          );
+        throw error;
+      }
       await signal(db, scope, 'intent-start');
       return scope;
     });
