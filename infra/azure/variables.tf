@@ -92,3 +92,31 @@ variable "deletion_protection" {
   default     = true
   description = "Protect foundation resources with an Azure CanNotDelete lock."
 }
+
+variable "telemetry" {
+  description = "Optional private OTLP/HTTP collector for trusted hosts. Supply a DNS name without a scheme, path or credentials. Requires private DNS and TLS on port 443."
+  type = object({
+    collector_host = string
+    environment    = string
+    sample_ratio   = optional(number, 1)
+  })
+  default = null
+  validation {
+    condition = var.telemetry == null ? true : try(
+      length(var.telemetry.collector_host) <= 253 &&
+      can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z][a-z0-9-]{0,61}[a-z0-9]$", var.telemetry.collector_host)) &&
+      can(regex("^[a-z][a-z0-9-]{0,31}$", var.telemetry.environment)) &&
+      var.telemetry.sample_ratio >= 0 && var.telemetry.sample_ratio <= 1, false
+    )
+    error_message = "Use a lowercase collector FQDN, a short lowercase environment slug and a sample ratio from zero through one."
+  }
+}
+
+locals {
+  telemetry_settings = var.telemetry == null ? {} : {
+    AIDLC_OTEL_ENABLED          = "true"
+    AIDLC_OTEL_ENVIRONMENT      = var.telemetry.environment
+    OTEL_EXPORTER_OTLP_ENDPOINT = "https://${var.telemetry.collector_host}"
+    OTEL_TRACES_SAMPLER_ARG     = tostring(var.telemetry.sample_ratio)
+  }
+}

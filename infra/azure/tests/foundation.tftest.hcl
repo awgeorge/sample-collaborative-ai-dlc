@@ -233,6 +233,7 @@ run "quorum_applications_require_host" {
 run "quorum_private_host" {
   command = plan
   variables {
+    telemetry = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
     quorum_drain_verifier = {
       client_id = "99999999-7777-0000-0000-000000000001"
       object_id = "99999999-7777-0000-0000-000000000002"
@@ -393,6 +394,18 @@ run "quorum_private_host" {
     target          = azurerm_function_app_flex_consumption.quorum["private"]
     override_during = plan
     values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-quorum", default_hostname = "aidlctest-quorum.region.azurewebsites.net" }
+  }
+  assert {
+    condition = (
+      alltrue([for app in merge(azurerm_function_app_flex_consumption.applications, azurerm_function_app_flex_consumption.quorum) : (
+        app.app_settings["AIDLC_OTEL_ENABLED"] == "true" &&
+        app.app_settings["AIDLC_OTEL_ENVIRONMENT"] == "test" &&
+        app.app_settings["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://otel.internal.example" &&
+        app.app_settings["OTEL_TRACES_SAMPLER_ARG"] == "0.25"
+      )]) &&
+      alltrue([for pool in azurerm_resource_group_template_deployment.quorum : !strcontains(pool.template_content, "OTEL")])
+    )
+    error_message = "Only the trusted Functions sites should receive the collector configuration."
   }
   assert {
     condition = (
@@ -948,4 +961,20 @@ run "reject_publishing_endpoint_as_worker_route" {
     }
   }
   expect_failures = [var.intent_private_endpoints]
+}
+
+run "reject_collector_with_credentials" {
+  command = plan
+  variables {
+    telemetry = { collector_host = "user@otel.internal.example", environment = "test" }
+  }
+  expect_failures = [var.telemetry]
+}
+
+run "reject_invalid_trace_sample_ratio" {
+  command = plan
+  variables {
+    telemetry = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 1.5 }
+  }
+  expect_failures = [var.telemetry]
 }

@@ -77,7 +77,7 @@ resource "azurerm_function_app_flex_consumption" "applications" {
     scm_minimum_tls_version  = "1.2"
     remote_debugging_enabled = false
   }
-  app_settings = merge(local.quorum_app_settings[each.key], {
+  app_settings = merge(local.telemetry_settings, local.quorum_app_settings[each.key], {
     APPLICATION_ORIGIN               = var.quorum_applications.application_origin
     AZURE_POSTGRES_URL               = "postgres://${each.value.identity.name}@${azurerm_postgresql_flexible_server.platform.fqdn}/${azurerm_postgresql_flexible_server_database.platform.name}"
     AzureWebJobsStorage__accountName = azurerm_storage_account.quorum[each.key].name

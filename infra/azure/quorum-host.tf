@@ -246,7 +246,7 @@ resource "azurerm_function_app_flex_consumption" "quorum" {
     scm_minimum_tls_version  = "1.2"
     remote_debugging_enabled = false
   }
-  app_settings = merge(local.quorum_route[each.key], {
+  app_settings = merge(local.telemetry_settings, local.quorum_route[each.key], {
     AZURE_BROKER_CLIENT_ID           = azurerm_user_assigned_identity.broker.client_id
     AZURE_QUORUM_CLIENT_ID           = azurerm_user_assigned_identity.quorum[each.key].client_id
     AZURE_COPILOT_TOKEN_VAULT_URL    = azurerm_key_vault.quorum_tokens[each.key].vault_uri

@@ -531,6 +531,7 @@ run "reject_intent_host_partitions" {
 run "managed_intent_release" {
   command = plan
   variables {
+    telemetry               = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
     intent_drain_verifier   = { client_id = "99999999-8888-0000-0000-000000000001", object_id = "99999999-8888-0000-0000-000000000002" }
     intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
     intent_publication      = true
@@ -550,6 +551,18 @@ run "managed_intent_release" {
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
   }
 
+  assert {
+    condition = (
+      alltrue([for app in azurerm_function_app_flex_consumption.intent : (
+        app.app_settings["AIDLC_OTEL_ENABLED"] == "true" &&
+        app.app_settings["AIDLC_OTEL_ENVIRONMENT"] == "test" &&
+        app.app_settings["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://otel.internal.example" &&
+        app.app_settings["OTEL_TRACES_SAMPLER_ARG"] == "0.25"
+      )]) &&
+      alltrue([for pool in azurerm_resource_group_template_deployment.intent : !strcontains(pool.template_content, "OTEL")])
+    )
+    error_message = "Only the trusted Functions sites should receive the collector configuration."
+  }
   assert {
     condition = (
       output.intent_drain.client_id == output.intent_deployment.drain_client_id &&
