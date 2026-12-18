@@ -2,6 +2,8 @@ import { isLoopBackAnswer } from './gate-answer.js';
 
 // Attachment limits and committed-object keys shared by the intents Lambda,
 // which writes them, and the runtime and engine-data, which read them back.
+export const MAX_ATTACHMENTS = 50;
+export const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5MB
 
 // Creation inputs stay pinned. Human answers explicitly add versioned inputs.

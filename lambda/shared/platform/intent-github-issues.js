@@ -1,6 +1,8 @@
 import { mapIssue, mapIssueDiscussionComment } from '../git-providers/github-issues.js';
 import { PlatformError, requireFields } from './contracts.js';
 import { githubRepository, verifyGitHub } from './intent-github-http.js';
+import { requireGitHubBinding } from './intent-github.js';
+import { readIssueAttachments } from './intent-github-attachments.js';
 import { projectRepositories } from './project-input.js';
 
 const unavailable = () =>
@@ -67,11 +69,9 @@ export function createGitHubIssues({ bindings, access, origin }) {
     const binding = approved(project).find((b) => trackerId(b) === id);
     if (!binding) throw unavailable();
     try {
-      const { request } = githubRepository(
-        binding,
-        await access(project.id, binding, 'issues:read'),
-      );
-      return await operation(binding, request);
+      const credentials = await access(project.id, binding, 'issues:read');
+      const { request } = githubRepository(binding, credentials);
+      return await operation(binding, request, credentials);
     } catch {
       throw unavailable();
     }
@@ -140,5 +140,20 @@ export function createGitHubIssues({ bindings, access, origin }) {
       };
     });
   }
-  return { trackers, browse, pin };
+  function attachments(project, { binding, number, nodeId }, id) {
+    requireGitHubBinding(approved(project), project.id, binding, true);
+    numberFor(String(number));
+    if (!nodeId) throw unavailable();
+    return read(project, trackerId(binding), async (repo, request, credentials) => {
+      const issue = verifyIssue(
+        repo,
+        await request('/issues/' + number, { rendered: Boolean(id) }),
+        number,
+        nodeId,
+      );
+      if (issue.state !== 'open') throw unavailable();
+      return readIssueAttachments({ repo: repo.repo, issue, request, credentials, id });
+    });
+  }
+  return { trackers, browse, pin, attachments };
 }

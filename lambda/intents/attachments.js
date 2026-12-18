@@ -2,18 +2,20 @@ import { DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { Logger } from '@aws-lambda-powertools/logger';
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   attachmentCommittedKey,
   executionAttachments,
 } from '../shared/intent-attachment-keys.js';
-import { attachmentTypes, validateAttachmentDescriptor } from '../shared/attachment-validation.js';
+import { validateAttachmentDescriptor } from '../shared/attachment-validation.js';
 import { purgeAttachmentObjects } from '../shared/attachment-storage.js';
 
+export { normalizeImportedAttachment } from '../shared/attachment-validation.js';
+export { MAX_ATTACHMENTS, MAX_ATTACHMENT_TOTAL_BYTES } from '../shared/intent-attachment-keys.js';
 export { MAX_ATTACHMENT_BYTES, attachmentCommittedKey, validateAttachmentDescriptor };
 
 const logger = new Logger({ persistentKeys: { component: 'intent-attachments' } });
 
-export const MAX_ATTACHMENTS = 50;
-export const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024; // 25MB across all files
 export const ATTACHMENT_UPLOAD_TTL_SECONDS = 300;
 export const GATE_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
 export const GATE_ATTACHMENTS_UNSUPPORTED = Object.freeze({
@@ -96,25 +98,6 @@ export const resolveGateAttachments = (meta, humanTaskId, ids) => {
     }
     return file;
   });
-};
-
-export const normalizeImportedAttachment = (raw) => {
-  let filename = raw.filename || '';
-  const extension = filename.includes('.') ? `.${filename.split('.').pop().toLowerCase()}` : '';
-  let mimeType = raw.mimeType;
-  if (
-    attachmentTypes.has(extension) &&
-    ['application/octet-stream', 'binary/octet-stream', 'application/zip'].includes(mimeType)
-  ) {
-    mimeType = attachmentTypes.get(extension);
-  }
-  if (!extension) {
-    const inferred = [...attachmentTypes].find(([, type]) => type === mimeType)?.[0];
-    // An HTML login/error page must not become an attachment when a provider
-    // protects an extensionless image URL with a browser session.
-    if (inferred && inferred !== '.html') filename += inferred;
-  }
-  return validateAttachmentDescriptor({ filename, mimeType, size: raw.size });
 };
 
 // Returns durable cleanup tombstones that need an object purge retry.

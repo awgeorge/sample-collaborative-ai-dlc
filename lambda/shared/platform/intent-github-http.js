@@ -17,7 +17,7 @@ export function githubRepository(binding, { token, fetchImpl }) {
   const root = githubApiBase() + '/repos/' + binding.repo;
   async function request(
     path,
-    { body, method = body ? 'POST' : 'GET', missing, list, limit = 1024 * 1024 } = {},
+    { body, method = body ? 'POST' : 'GET', missing, list, rendered, limit = 1024 * 1024 } = {},
   ) {
     try {
       const graphql = path === '/graphql';
@@ -27,7 +27,7 @@ export function githubRepository(binding, { token, fetchImpl }) {
         signal: AbortSignal.timeout(20000),
         headers: {
           Authorization: 'Bearer ' + token,
-          Accept: 'application/vnd.github+json',
+          Accept: rendered ? 'application/vnd.github.full+json' : 'application/vnd.github+json',
           'Content-Type': 'application/json',
         },
         body: body && JSON.stringify(body),

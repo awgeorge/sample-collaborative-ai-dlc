@@ -19,6 +19,8 @@ import {
 import {
   discoverLinkedAttachments,
   githubAttachmentPath,
+  githubAttachmentHosts,
+  renderedImageUrl,
   transferTrackerAttachment,
 } from '../tracker-attachments.js';
 
@@ -445,39 +447,6 @@ const listIssueComments = async (ctx, repoId, issueNumber) => {
   return comments.map(mapIssueDiscussionComment);
 };
 
-// App installation tokens can read a private issue but receive 404 for its raw
-// github.com/user-attachments image URL. The full issue/comment representation
-// contains a short-lived signed image URL; match its asset UUID, never its order.
-const renderedImageUrl = (attachment, documents) => {
-  const source = new URL(attachment.url);
-  if (source.hostname !== 'github.com' || !source.pathname.includes('/assets/')) return null;
-  const assetId = source.pathname.split('/').pop();
-  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(assetId)) return null;
-  for (const document of documents) {
-    for (const match of (document.bodyHtml || '').matchAll(/<img\b[^>]*?\bsrc="([^"]+)"/gi)) {
-      try {
-        const url = new URL(match[1].replaceAll('&amp;', '&'));
-        const renderedId = url.pathname.match(
-          /-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.[a-z0-9]+$/i,
-        )?.[1];
-        if (
-          url.protocol === 'https:' &&
-          url.hostname === 'private-user-images.githubusercontent.com' &&
-          !url.username &&
-          !url.password &&
-          !url.port &&
-          renderedId?.toLowerCase() === assetId.toLowerCase()
-        ) {
-          return url.href;
-        }
-      } catch {
-        // Ignore malformed references without preventing other file imports.
-      }
-    }
-  }
-  return null;
-};
-
 // Only substitute the very same GHES upload from the authenticated rendered
 // issue/comment. A signed URL stays inside the download, never in stored
 // provenance or the browser's attachment listing.
@@ -571,13 +540,7 @@ const issueAttachments = async (ctx, repoId, args) => {
     ...(ctx.instance
       ? { allowRedirect: (target) => githubAttachmentPath(target, repository, origin) !== null }
       : {}),
-    allowedRedirectHosts: [
-      'github.com',
-      'user-images.githubusercontent.com',
-      'private-user-images.githubusercontent.com',
-      // Observed redirect target for an authenticated github.com/user-attachments asset.
-      'github-production-user-asset-6210df.s3.amazonaws.com',
-    ],
+    allowedRedirectHosts: githubAttachmentHosts,
   });
 };
 

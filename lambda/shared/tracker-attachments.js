@@ -123,13 +123,52 @@ const filenameFromResponse = (response, fallback) => {
   }
 };
 
-// Bytes stay in the credential-owning Lambda and go straight to an
-// intent-scoped, short-lived S3 upload URL. They never cross a Lambda JSON
-// response (a 5 MB file would exceed that response limit after base64 encoding).
-export const transferTrackerAttachment = async ({
+// App installation tokens can read a private issue but receive 404 for its raw
+// github.com/user-attachments image URL. The full issue/comment representation
+// contains a short-lived signed image URL; match its asset UUID, never its order.
+export const renderedImageUrl = (attachment, documents) => {
+  const source = new URL(attachment.url);
+  if (source.hostname !== 'github.com' || !source.pathname.includes('/assets/')) return null;
+  const assetId = source.pathname.split('/').pop();
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(assetId)) return null;
+  for (const document of documents) {
+    for (const match of (document.bodyHtml || '').matchAll(/<img\b[^>]*?\bsrc="([^"]+)"/gi)) {
+      try {
+        const url = new URL(match[1].replaceAll('&amp;', '&'));
+        const renderedId = url.pathname.match(
+          /-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.[a-z0-9]+$/i,
+        )?.[1];
+        if (
+          url.protocol === 'https:' &&
+          url.hostname === 'private-user-images.githubusercontent.com' &&
+          !url.username &&
+          !url.password &&
+          !url.port &&
+          renderedId?.toLowerCase() === assetId.toLowerCase()
+        ) {
+          return url.href;
+        }
+      } catch {
+        // Ignore malformed references without preventing other file imports.
+      }
+    }
+  }
+  return null;
+};
+
+export const githubAttachmentHosts = Object.freeze([
+  'github.com',
+  'user-images.githubusercontent.com',
+  'private-user-images.githubusercontent.com',
+  // Observed redirect target for an authenticated github.com/user-attachments asset.
+  'github-production-user-asset-6210df.s3.amazonaws.com',
+]);
+
+// Resolve redirects and enforce streaming limits inside the credential owner.
+// Bytes and signed locations must never cross a public API boundary.
+export const downloadTrackerAttachment = async ({
   attachment,
   request,
-  uploadUrl,
   maxBytes,
   fetchImpl = fetch,
   allowedRedirectHosts = [],
@@ -189,21 +228,13 @@ export const transferTrackerAttachment = async ({
       .split(';')[0]
       .trim()
       .toLowerCase();
-    const upload = await fetchImpl(uploadUrl, {
-      method: 'PUT',
-      body: Buffer.concat(chunks),
-      headers: { 'Content-Type': mimeType },
-      signal,
-    });
-    if (!upload.ok) throw new Error('The attachment could not be stored.');
-    const versionId = upload.headers.get('x-amz-version-id');
-    if (!versionId) throw new Error('The attachment upload did not return an object version.');
     return {
       status: 'downloaded',
       filename: filenameFromResponse(response, attachment.filename),
       mimeType,
       size,
-      versionId,
+      bytes: Buffer.concat(chunks),
+      signal,
       source: attachment,
     };
   } catch (error) {
@@ -216,3 +247,29 @@ export const transferTrackerAttachment = async ({
     };
   }
 };
+
+// The Lambda path streams through a short-lived, versioned staging URL.
+export async function transferTrackerAttachment({ uploadUrl, fetchImpl = fetch, ...options }) {
+  const result = await downloadTrackerAttachment({ ...options, fetchImpl });
+  if (result.status !== 'downloaded') return result;
+  const { bytes, signal, ...metadata } = result;
+  try {
+    const upload = await fetchImpl(uploadUrl, {
+      method: 'PUT',
+      body: bytes,
+      headers: { 'Content-Type': metadata.mimeType },
+      signal,
+    });
+    if (!upload.ok) throw new Error('The attachment could not be stored.');
+    const versionId = upload.headers.get('x-amz-version-id');
+    if (!versionId) throw new Error('The attachment upload did not return an object version.');
+    return { ...metadata, versionId };
+  } catch {
+    return {
+      status: 'failed',
+      reason: signal.aborted
+        ? 'The attachment download timed out.'
+        : 'The attachment could not be downloaded or stored.',
+    };
+  }
+}
