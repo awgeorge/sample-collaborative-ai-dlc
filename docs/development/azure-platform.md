@@ -626,7 +626,7 @@ registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
 other hosted tracker providers and hosted Codex credential integration,
-other canonical graph domains, intent/gate attachments, gate/answer collaboration
+other canonical graph domains, manual intent uploads and gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
 delivery and recovery parity; AWS extraction and full data/identity migration; backup,
@@ -1223,11 +1223,44 @@ for all changed repositories, including other repositories in the space.
 **Import.** A space member with write access can use **Start from an issue**
 on a new intent to select an open issue. The existing picker imports the title,
 description and available discussion into an editable draft. Review the text
-before starting. Tracker attachment import is unavailable on this host.
+before starting.
 The API verifies the issue, rejects PRs and saves its GitHub node identity
 separately from the public source link. Changing or clearing a draft source
 requires the current draft revision. A changed binding prevents startup
 until the source is configured again. Existing runs keep their saved plans.
+
+**Issue attachments.** Selecting an issue starts file import from its body
+and comments. The API verifies the source again for each download. It skips
+external links and limits legacy upload paths to the bound repository.
+Discovery stops with an error above 500 comments, 8 MiB of comment responses
+or 200 candidate files. Retry failed imports from the draft. Repeated imports
+skip files already attached from that issue. Changing the source keeps
+existing files. Review and remove unwanted files before starting.
+
+Space readers can download imported files through the authenticated API.
+The dashboard previews PNG, JPEG and WebP. The [attachment formats](../using-the-platform/creating-intents.md#attachments)
+and limits apply here too, with 50 files per intent, 5 MiB per file and 25 MiB
+in total. Text must be UTF-8. File signature and encoding checks cannot
+detect malware. Treat files as untrusted and check what may be shared with
+space members and Copilot before enabling import.
+
+Allow the dashboard API outbound HTTPS to `github.com`,
+`user-images.githubusercontent.com`, `private-user-images.githubusercontent.com`
+and `github-production-user-asset-6210df.s3.amazonaws.com` in addition to
+`api.github.com`. The API never forwards credentials on redirects. No new
+worker permissions, worker egress or database migration are needed. Drain
+active work and roll out the dashboard, API, gateway, controller and worker
+together before using the new file operations.
+
+The existing API cleanup timer retires removed files and abandoned
+`ISSUE-FILE#` reservations. Reservations expire after five minutes.
+Startup pins each committed Blob reference and SHA-256 digest to the run.
+The private gateway checks membership, grant and job lease before and after
+reading the file. On each dispatch, including resume, the worker verifies
+the digest and rebuilds read-only `.aidlc/references/`. Git and workspace
+checkpoints exclude that directory. Conversation history can retain tool
+results. History transfer rejects bundles containing private file records
+or pinned references because the bytes remain on the source host.
 
 **Synchronization.** The controller posts a delivery comment once every
 changed repository has a confirmed PR. No-change runs leave the issue alone.
@@ -1753,9 +1786,13 @@ policy with `ask_question`, `send_output` and `create_artifact`. Each call
 requires a live redeemed job and matching session, model and grant. A
 question parks immediately. Artifact writes use canonical Markdown with
 stage ownership and provenance. Extra properties, explicit links, direct
-MCP servers, shell, file and URL tools are outside this profile. Use stages
-that can finish with those three tools. Required gates and sensors still
-apply.
+MCP servers and built-in shell, file and URL tools stay disabled.
+For runs with pinned issue files, authors also get `read_attachment`
+through the private gateway. It takes a manifest ID and optional offset.
+It returns untrusted UTF-8 text in pages of up to 8,000 characters, including
+HTML and SVG as text, or PNG, JPEG and WebP images up to 1 MiB. Larger
+images, PDFs and Office files are available only in the workspace.
+Required gates and sensors still apply.
 
 A resume restores only the matching session's event stream and usage
 baseline in a fresh CLI home. The portable conversation is limited to
@@ -2778,7 +2815,7 @@ session-scoped query cache.
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind, GitHub branch integration, PR delivery, merge tracking, cleanup and GitHub Issues synchronization, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
 | Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, GitHub App permissions, issue import and delivery, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, issue attachments, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, manual uploads, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.

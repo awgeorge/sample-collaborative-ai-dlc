@@ -96,8 +96,10 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   resumes from its saved progress. New GitHub plans schedule draft pull
   requests on success, track merges and conditionally clean up generated
   branches after all repositories have delivered. Optional GitHub Issues
-  integration imports an open issue and its discussion, posts delivery
-  links and closes the issue after verifying all merges.
+  integration imports an open issue, its discussion and supported files,
+  posts delivery links and closes the issue after verifying all merges.
+  Each dispatch restores pinned files as read-only workspace references.
+  Copilot authors can inspect text and small raster images by ID.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
@@ -170,10 +172,10 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, issue attachments, other hosted trackers,
+- Remaining gate kinds and drafts, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
-- Intent/gate attachments and remaining lifecycle/API parity.
+- Manual intent uploads, gate attachments and remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
   delivery/recovery and associated operational controls.
 - AWS extraction, complete data/identity migration, operational backup/restore,
@@ -222,7 +224,10 @@ active delivery leases.
 [Hosted GitHub Issues](docs/development/azure-platform.md#hosted-github-issues)
 needs a separate reader App for the API, repository-level opt-in and
 Issues write permission for the private controller. Qualify both Apps
-and the visibility of cross-repository links before activation.
+and the visibility of cross-repository links before activation. Check the
+API download host allowlist and whether imported files may be shared with
+space readers and Copilot. History transfer rejects bundles containing
+private issue file records or pinned references.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -342,6 +347,12 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted issue attachments through `0c76e800` passed 363 focused backend
+tests on fresh loopback PostgreSQL and Azurite, 226 dashboard tests,
+32 packaging tests and two offline Copilot CLI checks on 2026-12-18.
+The dashboard build passed. Tests used simulated GitHub responses and
+a local model endpoint. Live downloads and deployed recovery remain untested.
 
 Hosted GitHub Issues through `376bf968` passed 365 focused backend tests
 on loopback PostgreSQL and Azurite, 653 dashboard tests and 25 packaging
