@@ -9,7 +9,10 @@ export const group = '/subscriptions/' + subscription + '/resourceGroups/aidlcte
 export const operation = '44444444-4444-4444-4444-444444444444';
 export const targets = ['azure-quorum', 'azure-broker', 'azure-api'];
 
-export async function fixture(t, { changeSite, upload, status, packageSuffix = '' } = {}) {
+export async function fixture(
+  t,
+  { changeSite, upload, status, packageSuffix = '', targets: siteTargets = targets } = {},
+) {
   const directory = await mkdtemp(path.join(tmpdir(), 'quorum-release-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const binding = {
@@ -21,7 +24,7 @@ export async function fixture(t, { changeSite, upload, status, packageSuffix = '
   };
   const digests = {};
   const apps = new Map();
-  for (const target of targets) {
+  for (const target of siteTargets) {
     const name = target.replace('azure-', 'aidlctest-');
     const id = group + '/providers/Microsoft.Web/sites/' + name;
     binding.sites[target] = id;
@@ -83,9 +86,9 @@ export async function fixture(t, { changeSite, upload, status, packageSuffix = '
       assert.equal(request.headers.Authorization, 'Bearer fixture');
       assert.ok(request.signal instanceof AbortSignal);
       if (request.method === 'POST') {
-        assert.equal(checked.size, 3);
+        assert.equal(checked.size, siteTargets.length);
         assert.equal(request.headers['Content-Type'], 'application/zip');
-        const target = targets.find((name) => request.body.toString() === name + packageSuffix);
+        const target = siteTargets.find((name) => request.body.toString() === name + packageSuffix);
         assert.ok(target, 'expected the approved package contents for this revision');
         assert.equal(
           hostname,
@@ -100,7 +103,7 @@ export async function fixture(t, { changeSite, upload, status, packageSuffix = '
       assert.equal(request.method, 'GET');
       assert.equal(hostname, 'management.azure.com');
       if (pathname.includes('/deploymentStatus/')) {
-        const target = targets.find(
+        const target = siteTargets.find(
           (name) => pathname === binding.sites[name] + '/deploymentStatus/' + operation,
         );
         assert.ok(target, 'expected an exact site and operation');

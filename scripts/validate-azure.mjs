@@ -19,6 +19,7 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 import { drainTarget } from './azure-release-identity.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
+import { verifyIntentBinding } from './publish-intent-release.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
 
@@ -58,6 +59,10 @@ function verifyIntentPlan(plan) {
   }
   const controller = binding.settings['azure-intent-controller'];
   assert.equal(controller.INTENT_SESSION_POOL_ORIGIN, binding.pool_origin);
+  verifyIntentBinding(binding, {
+    worker_digest: binding.worker_digest,
+    runtime_version: controller.INTENT_RUNTIME_VERSION,
+  });
   assert.deepEqual(intentTaskHub(controller), { name: 'IntentRunV1', account: 'aidlctestijobs' });
 }
 

@@ -4,17 +4,21 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { quorumTaskHub } from '../lambda/azure-api/config.js';
-import { functionTargets, releaseDirectory } from './package-azure-functions.mjs';
+import {
+  functionTargets,
+  intentFunctionTargets,
+  releaseDirectory,
+} from './package-azure-functions.mjs';
 import { federatedCredential, management, releaseGroup, uuid } from './azure-release-identity.mjs';
 
 const readJson = async (file) => JSON.parse(await readFile(file, 'utf8'));
 
-export function deploymentSites(binding) {
+export function deploymentSites(binding, targets = functionTargets) {
   const group = releaseGroup(binding);
   const { prefix, sites } = binding;
-  if (Object.keys(sites).length !== functionTargets.length)
+  if (Object.keys(sites).length !== targets.length)
     throw new Error('Invalid Quorum deployment binding');
-  return functionTargets.map((target) => {
+  return targets.map((target) => {
     const suffix = target.slice('azure-'.length);
     const id = group + '/providers/Microsoft.Web/sites/' + prefix + '-' + suffix;
     if (sites[target]?.toLowerCase() !== id.toLowerCase())
@@ -60,14 +64,14 @@ function scmHost({ id, identity, target }, site) {
 
 // A null ID records the interval between authorizing the POST and durably
 // capturing its response. Never guess which operation belongs to that ZIP.
-export function validateOperations(operations, complete = false) {
+export function validateOperations(operations, complete = false, targets = functionTargets) {
   if (
     !Array.isArray(operations) ||
-    operations.length > functionTargets.length ||
-    (complete && operations.length !== functionTargets.length) ||
+    operations.length > targets.length ||
+    (complete && operations.length !== targets.length) ||
     !operations.every(
       (entry, i) =>
-        entry?.target === functionTargets[i] &&
+        entry?.target === targets[i] &&
         Object.keys(entry).length === 2 &&
         ((typeof entry.operation === 'string' && uuid.test(entry.operation)) ||
           (!complete && i === operations.length - 1 && entry.operation === null)),
@@ -110,6 +114,7 @@ export async function deployAzureFunctions({
   supersede = [],
   checkpoint = async () => {},
   verifyInventory,
+  verifyIntentSite,
   restorePool,
   verifyDrain,
   verifier,
@@ -117,8 +122,9 @@ export async function deployAzureFunctions({
   reconcile = false,
   replacedAttempts = [],
 }) {
-  const sites = deploymentSites(binding);
-  validateOperations(resume, completed);
+  const targets = verifyIntentSite ? intentFunctionTargets : functionTargets;
+  const sites = deploymentSites(binding, targets);
+  validateOperations(resume, completed, targets);
   validateOperations(supersede);
   if (
     (restorePool || verifyDrain || verifier || preview || reconcile) &&
@@ -156,10 +162,22 @@ export async function deployAzureFunctions({
   }
   const arm = (site, suffix = '') =>
     request(management + site.id + suffix + '?api-version=2025-05-01');
+  async function readSettings(site) {
+    // The list operation is a read-only POST. Never log or retain settings.
+    const result = await request(
+      management + site.id + '/config/appsettings/list?api-version=2025-05-01',
+      { method: 'POST' },
+    );
+    if (!result.ok) throw new Error('Site settings unavailable for ' + site.target);
+    return (await result.json()).properties;
+  }
   async function check(site) {
     const response = await arm(site);
     if (!response.ok) throw new Error('Site check failed for ' + site.target);
-    return scmHost(site, await response.json());
+    const resource = await response.json();
+    const host = scmHost(site, resource);
+    if (verifyIntentSite) verifyIntentSite(site.target, resource, await readSettings(site));
+    return host;
   }
   async function successful(site, operation) {
     for (;;) {
@@ -194,12 +212,7 @@ export async function deployAzureFunctions({
     const routes = {};
     for (const site of sites) {
       if (site.target === 'azure-broker') continue;
-      // The list operation is a read-only POST. Never log or retain settings.
-      const result = await request(
-        management + site.id + '/config/appsettings/list?api-version=2025-05-01',
-        { method: 'POST' },
-      );
-      const settings = result.ok && (await result.json()).properties;
+      const settings = await readSettings(site);
       verifyDrainRoute(
         site.target,
         settings,
@@ -271,6 +284,7 @@ export async function deployAzureFunctions({
         // Check before the submission marker. Never delay recording an
         // accepted ID or leave a null marker for a failed drain check.
         if (verifyDrain) await verifyDrainedSites();
+        if (verifyIntentSite) await stopped();
         await checkpoint([...operations, { target, operation: null }]);
       },
     });

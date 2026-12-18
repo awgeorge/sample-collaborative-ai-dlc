@@ -9,6 +9,7 @@ import {
   verifyChain,
   verifyCheckpoints,
 } from './quorum-release-history.mjs';
+import { intentFunctionTargets } from './package-azure-functions.mjs';
 import { validateOperations } from './deploy-azure-functions.mjs';
 
 const isHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -49,10 +50,17 @@ function approvedAnchor(value) {
   return anchor;
 }
 
-export function journalTarget(binding) {
+export const journalTarget = (binding) => releaseJournalTarget(binding, 'quorum');
+export const intentJournalTarget = (binding) => releaseJournalTarget(binding, 'intent');
+function releaseJournalTarget(binding, kind) {
   releaseGroup(binding);
   const url =
-    'https://' + binding.prefix + 'objects.blob.core.windows.net/quorum-releases/' + journalName;
+    'https://' +
+    binding.prefix +
+    'objects.blob.core.windows.net/' +
+    kind +
+    '-releases/' +
+    journalName;
   if (binding.journal_url !== url) throw new Error('Unexpected Quorum journal binding');
   return url;
 }
@@ -87,10 +95,12 @@ function workerSnapshot({ sha256, worker_digest, pool_origin, pool_settings }) {
   return { sha256, worker_digest, pool_origin, ...(pool_settings && { pool_settings }) };
 }
 
-function validateRecord(record, complete) {
+function validateRecord(record, complete, intent) {
   validateWorker(record);
   const restore = record.restore_source !== undefined;
   const zip = record.zip_source !== undefined;
+  if (intent && (zip || restore || record.rollback || !record.pool_settings))
+    throw new Error('Invalid intent release record');
   if (zip) {
     validateWorker(record.zip_source);
     if (
@@ -113,7 +123,7 @@ function validateRecord(record, complete) {
     (!restore && !record.operations?.length)
   )
     throw new Error('Invalid Quorum release record');
-  validateOperations(record.operations, complete);
+  validateOperations(record.operations, complete, intent ? intentFunctionTargets : undefined);
 }
 
 function validateState(state, scope) {
@@ -125,14 +135,15 @@ function validateState(state, scope) {
   )
     throw new Error('Invalid Quorum release journal');
   const { current, previous, pending } = state;
-  if (current !== null) validateRecord(current, true);
+  const intent = scope.endsWith('/intent');
+  if (current !== null) validateRecord(current, true, intent);
   if (previous !== null) {
-    validateRecord(previous, true);
+    validateRecord(previous, true, intent);
     if (!current || previous.sha256 === current.sha256)
       throw new Error('Invalid Quorum release history');
   }
   if (pending !== null) {
-    validateRecord(pending, false);
+    validateRecord(pending, false, intent);
     if (
       pending.rollback
         ? !current ||
@@ -265,9 +276,10 @@ async function listJournalVersions(container, head) {
 
 // This blob is the serialization point even across runners. A write that
 // loses its response or races another runner must halt before another POST.
-async function openJournal(binding, credential, httpClient, anchor) {
-  const scope = (binding.tenant_id + releaseGroup(binding)).toLowerCase();
-  const url = journalTarget(binding);
+async function openJournal(binding, credential, httpClient, anchor, intent) {
+  const scope =
+    (binding.tenant_id + releaseGroup(binding)).toLowerCase() + (intent ? '/intent' : '');
+  const url = intent ? intentJournalTarget(binding) : journalTarget(binding);
   const container = new ContainerClient(url.slice(0, url.lastIndexOf('/')), credential, {
     httpClient,
     retryOptions: { maxTries: 1, tryTimeoutInMs: 15000 },
@@ -288,6 +300,8 @@ async function openJournal(binding, credential, httpClient, anchor) {
   let head = live.version;
   const listVersions = () => listJournalVersions(container, head);
   const versions = await listVersions();
+  if (intent && versions.some((item) => !item.sha256))
+    throw new Error('Unlinked intent release checkpoint');
   let root = verifyChain(scope, versions, anchor);
   if (response) verifySnapshot(live, versions[0]);
   async function readVersion(version) {
@@ -509,18 +523,23 @@ async function reconcileRollback(journal, target, from, pins) {
   };
 }
 
-export async function planApplicationRelease({
-  binding,
-  credential,
-  journalTransport,
-  stage,
-  target,
-  from,
-  reconciliation,
-  anchor,
-}) {
+export const planApplicationRelease = (options) => planRelease(options, false);
+// A forward-only intent release can resume its exact checkpoint. Quorum
+// rollback, restoration and legacy reconciliation are never selected here.
+export const planIntentRelease = (options) =>
+  planRelease({ ...options, stage: 'applications' }, true);
+async function planRelease(
+  { binding, credential, journalTransport, stage, target, from, reconciliation, anchor },
+  intent,
+) {
   const pins = stage === 'reconcile' ? reconciliationApproval(reconciliation) : undefined;
-  const journal = await openJournal(binding, credential, journalTransport, approvedAnchor(anchor));
+  const journal = await openJournal(
+    binding,
+    credential,
+    journalTransport,
+    approvedAnchor(anchor),
+    intent,
+  );
   if (stage === 'history' || pins) return reconcileRollback(journal, target, from, pins);
   const { state, save, verifyVersion } = journal;
   const { current, previous, pending } = state;
@@ -560,7 +579,7 @@ export async function planApplicationRelease({
 
   let resume, supersede;
   let rollback = stage === 'rollback';
-  if (stage === 'recover') {
+  if (stage === 'recover' || (intent && pending)) {
     if (!matches(pending, target) || pending.from !== from)
       throw new Error('Recovery requires the exact pending release and source');
     resume = pending.operations;
