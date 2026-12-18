@@ -477,6 +477,7 @@ describe('IntentComposePage', () => {
     renderPage(undefined, { wizardStep: 1, importTrackerAttachments: true });
     expect(await screen.findByText('Start from an issue')).toBeInTheDocument();
     expect(await screen.findByText(/Temporary failure/)).toBeInTheDocument();
+    expect(screen.getByText(/extract text and tables from PDF, DOCX and XLSX/)).toBeVisible();
     expect(screen.queryByTestId('attachment-picker')).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Retry import' }));
     expect(await screen.findByText('From source issue')).toBeInTheDocument();

@@ -805,8 +805,9 @@ function IntentComposePageContent() {
             >
               {hosted && (intent?.source || attachments.length > 0) && (
                 <p className="text-xs text-muted-foreground">
-                  Review attachments before starting. Copilot can read UTF-8 text and PNG, JPEG or
-                  WebP images up to 1 MB. Other files are stored in the workspace only.
+                  Review attachments before starting. Copilot can read UTF-8 text, extract text and
+                  tables from PDF, DOCX and XLSX files, and view PNG, JPEG or WebP images up to 1
+                  MB. Scanned pages need a text layer.
                 </p>
               )}
               {intent?.source && intent.id === intentId && projectId && intentId && (
