@@ -1,4 +1,4 @@
-import { cleanupQuestionDrafts, retireQuestionDraft } from './question-documents.js';
+import { cleanupGateDrafts, retireGateDraft } from './gate-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
@@ -490,7 +490,7 @@ export function createIntentWorkflowRepository({
       );
       for (const { data: gate } of pending.rows)
         await put(db, {
-          ...(await retireQuestionDraft(db, meta, gate, supersededAt)),
+          ...(await retireGateDraft(db, meta, gate, supersededAt)),
           status: 'superseded',
           supersededAt,
           supersededBy,
@@ -513,7 +513,7 @@ export function createIntentWorkflowRepository({
         throw conditionalFailure();
       if (gate.status === 'pending')
         await put(db, {
-          ...(await retireQuestionDraft(db, meta, gate, supersededAt)),
+          ...(await retireGateDraft(db, meta, gate, supersededAt)),
           status: 'superseded',
           supersededAt,
           supersededBy,
@@ -790,7 +790,7 @@ export function createIntentWorkflowRepository({
   return Object.freeze({
     drafts,
     files,
-    cleanupQuestionDrafts: blobs && (() => cleanupQuestionDrafts(pool, blobs)),
+    cleanupGateDrafts: blobs && (() => cleanupGateDrafts(pool, blobs)),
     issues: intentLaunch?.issues,
     start: intentLaunch && start,
     lifecycle:

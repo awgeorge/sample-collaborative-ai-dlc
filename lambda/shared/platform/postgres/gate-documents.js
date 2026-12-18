@@ -1,12 +1,31 @@
 import { withoutGateDraft } from '../../gate-draft.js';
 import { PlatformError } from '../contracts.js';
 
+// Only authenticated worker questions or evaluated controller reviews
+// have collaborative editor state. A section mode choice never does.
+export function gateDocumentKind(gate) {
+  if (gate.kind === 'question' && gate.stageCallbackId) return 'sq';
+  if (
+    Array.isArray(gate.options) &&
+    gate.options.includes('request-changes') &&
+    ((gate.kind === 'validation' &&
+      gate.validationEvidenceHash &&
+      gate.validationOwnerHash &&
+      gate.stageAttempt != null) ||
+      (gate.kind === 'approval' && gate.batchEvidenceHash))
+  )
+    return 'review';
+  return null;
+}
+
 // Retire exactly one document in the answer / cancellation / rewind
 // transaction. The scope row serializes even a first claim with no lease
 // yet, using the same lock order as the Yjs PostgreSQL store.
-export async function retireQuestionDraft(db, meta, gate, now) {
-  if (meta.intentRoute && gate.kind === 'question' && gate.stageCallbackId) {
-    const documentId = 'intent-sq-' + meta.intentId + '-' + encodeURIComponent(gate.humanTaskId);
+export async function retireGateDraft(db, meta, gate, now) {
+  const kind = gateDocumentKind(gate);
+  if (meta.intentRoute && kind) {
+    const documentId =
+      'intent-' + kind + '-' + meta.intentId + '-' + encodeURIComponent(gate.humanTaskId);
     const scope = 'scope#intent:' + meta.intentId;
     await db.query('INSERT INTO document_scopes(scope_id) VALUES($1) ON CONFLICT DO NOTHING', [
       scope,
@@ -24,10 +43,11 @@ export async function retireQuestionDraft(db, meta, gate, now) {
 
 // Blob deletion is retryable and never blocks a decision. A deleted document
 // cannot renew or checkpoint. Keep its tombstone to fence late claims.
-export async function cleanupQuestionDrafts(pool, blobs) {
+export async function cleanupGateDrafts(pool, blobs) {
   const { rows } = await pool.query(
     `SELECT document_id,scope_id,data->>'snapshotKey' AS ref FROM document_leases
-     WHERE document_id LIKE 'intent-sq-%' AND data->>'deletedAt' IS NOT NULL
+     WHERE (document_id LIKE 'intent-sq-%' OR document_id LIKE 'intent-review-%')
+       AND data->>'deletedAt' IS NOT NULL
        AND data->>'snapshotKey' IS NOT NULL
      ORDER BY data->>'deletedAt' LIMIT 50`,
   );
@@ -46,8 +66,8 @@ export async function cleanupQuestionDrafts(pool, blobs) {
   }
   if (failed)
     throw new PlatformError(
-      'QUESTION_CLEANUP_PENDING',
-      'Question checkpoint cleanup remains pending',
+      'GATE_DRAFT_CLEANUP_PENDING',
+      'Gate draft checkpoint cleanup remains pending',
       503,
     );
 }

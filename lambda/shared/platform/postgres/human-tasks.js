@@ -1,5 +1,5 @@
 import { validGateDraft } from '../../gate-draft.js';
-import { retireQuestionDraft } from './question-documents.js';
+import { gateDocumentKind, retireGateDraft } from './gate-documents.js';
 import { commitGateFiles } from './intent-gate-files.js';
 import { stageFor } from './intent-cursor.js';
 import {
@@ -139,9 +139,9 @@ export async function requireFileGate(
   return { gate, stage };
 }
 
-// A hosted question is tied to one worker callback. Older rows have no
-// attempt field, but still require the current cursor and parked stage.
-async function draftTarget(db, read, meta, humanTaskId) {
+// Reuse the upload and decision ownership checks. A review references
+// evaluated stage or batch evidence, never a live worker question.
+async function draftTarget(db, read, meta, humanTaskId, kind) {
   requireIdentifier(humanTaskId, 'humanTaskId');
   if (
     !meta.intentRoute ||
@@ -159,6 +159,9 @@ async function draftTarget(db, read, meta, humanTaskId) {
     humanTaskId,
     meta.intentRoute,
   );
+  if (!kind || gateDocumentKind(gate) !== kind)
+    throw conditionalFailure('This gate does not offer that editor');
+  if (kind === 'review') return { gate };
   if (
     !question ||
     stage?.state !== 'WAITING_FOR_HUMAN' ||
@@ -176,7 +179,7 @@ async function draftTarget(db, read, meta, humanTaskId) {
   }
   if (!Array.isArray(questions) || !questions.length)
     throw new PlatformError('gate_not_question', 'Only structured questions have draft answers');
-  return { gate, stage, questions };
+  return { gate, questions };
 }
 
 function checkedDraft(input, questions) {
@@ -368,7 +371,7 @@ export function createHumanTaskRepository({
     },
     // The independent Yjs host has no launch credentials. Validate the
     // captured route and client against the live run in one read snapshot.
-    async questionDraftStage(meta, humanTaskId) {
+    async activeGateDraft(meta, humanTaskId, kind) {
       return transaction(pool, async (db) => {
         await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
         const current = await getExecution(meta.intentId, undefined, db);
@@ -380,8 +383,8 @@ export function createHumanTaskRepository({
           current.intentOAuthClientId !== meta.intentOAuthClientId
         )
           throw conditionalFailure();
-        const { stage } = await draftTarget(db, read, current, humanTaskId);
-        return stage.stageId;
+        const { gate } = await draftTarget(db, read, current, humanTaskId, kind);
+        return gate;
       });
     },
     async saveHumanTaskDraft({ projectId, intentId, humanTaskId, userId, input }) {
@@ -396,7 +399,7 @@ export function createHumanTaskRepository({
           meta.intentOAuthClientId !== intentLaunch.oauthClientId
         )
           throw conditionalFailure('The question belongs to another host');
-        const { gate, questions } = await draftTarget(db, read, meta, humanTaskId);
+        const { gate, questions } = await draftTarget(db, read, meta, humanTaskId, 'sq');
         await requireStageAccess(
           db,
           { library, roles },
@@ -522,7 +525,7 @@ export function createHumanTaskRepository({
           : null;
         const answeredAt = clock();
         const updated = {
-          ...(await retireQuestionDraft(db, meta, gate, answeredAt)),
+          ...(await retireGateDraft(db, meta, gate, answeredAt)),
           ...(files?.length && { attachments: files }),
           status: input.status,
           answer: input.answer ?? null,

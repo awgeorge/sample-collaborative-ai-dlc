@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../../workflow-checkpoint.js';
 import { LEARNING_LAYERS } from '../../knowledge-contract.js';
 import { normalizeRequestMessage } from '../../access-request-contract.js';
-import { requiredScopeForYjsDoc } from '../../realtime-token.js';
+import { parseStageDocument, requiredScopeForYjsDoc } from '../../realtime-token.js';
 import { validateReleaseManifest } from '../../aidlc-release-contract.js';
 import { SUPPORT_STATES, RELEASE_CHANNELS } from '../../release-registry-contract.js';
 import { artifactSnapshotHash, artifactLogicalKeyFromRow } from '../../artifact-identity.js';
@@ -305,6 +305,8 @@ const digestOf = (bundle) =>
       blobs: bundle.blobs.map(({ sha256, bytes }) => ({ sha256, bytes })),
     }),
   );
+
+const isGateDocument = (id) => ['sq', 'review'].includes(parseStageDocument(id)?.kind);
 
 /** Validate without opening a database or redeeming any source credential. */
 export function validateHistoryBundle(bundle) {
@@ -944,7 +946,7 @@ export function validateHistoryBundle(bundle) {
     equal(row.data?.documentId, row.document_id, 'document identity');
     const scope = requiredScopeForYjsDoc(row.document_id);
     if (!scope) fail('Unrecognized document scope');
-    if (row.document_id.startsWith('intent-sq-') && row.data.snapshotKey)
+    if (isGateDocument(row.document_id) && row.data.snapshotKey)
       fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     equal(row.scope_id, `scope#${scope}`, 'document scope');
     for (const field of ['ownerId', 'ownerAddress', 'leaseToken', 'leaseUntil'])
@@ -1160,10 +1162,10 @@ export async function exportHistory(
       for (const field of ['ownerId', 'ownerAddress', 'leaseToken', 'leaseUntil'])
         delete row.data[field];
     }
-    // A question checkpoint may contain unfinished work or an abandoned
-    // agent note. The submitted answer already lives on the gate.
+    // A gate checkpoint may contain abandoned notes or review feedback.
+    // The submitted answer already lives on the gate.
     bundle.datasets.documents = bundle.datasets.documents.filter(
-      (row) => !row.document_id.startsWith('intent-sq-'),
+      (row) => !isGateDocument(row.document_id),
     );
     for (const row of bundle.datasets.discussionFiles) {
       if (!['ready', 'removed'].includes(row.data.status))

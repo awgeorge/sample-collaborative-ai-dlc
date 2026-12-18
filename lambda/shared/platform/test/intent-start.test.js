@@ -769,6 +769,22 @@ const questionDraft = (freeText) => ({
   answers: [{ selectedOptions: [1] }, { selectedOptions: [], freeText }],
   agentNote: 'Shared note',
 });
+function editorFor(f, humanTaskId) {
+  const path = f.resource + '/gates/' + humanTaskId;
+  const save = (input, as = f.call) => as(path + '/draft', 'PUT', input);
+  const read = () => platform.execution.getHumanTask(f.scope.intentId, humanTaskId);
+  return { ...f, save, read, path, humanTaskId };
+}
+
+async function openReview() {
+  const f = await hostedRun();
+  await f.step();
+  await f.step();
+  expect(await f.complete()).toEqual({ state: 'WAITING' });
+  const { pendingHumanTaskId } = await platform.execution.getExecution(f.scope.intentId);
+  return editorFor(f, pendingHumanTaskId);
+}
+
 async function openQuestion() {
   const f = await hostedRun();
   await f.step();
@@ -778,10 +794,7 @@ async function openQuestion() {
     kind: 'question',
     questions: structuredQuestions,
   });
-  const path = f.resource + '/gates/' + humanTaskId;
-  const save = (input, as = f.call) => as(path + '/draft', 'PUT', input);
-  const read = () => platform.execution.getHumanTask(f.scope.intentId, humanTaskId);
-  return { ...f, save, read, path, humanTaskId };
+  return editorFor(f, humanTaskId);
 }
 
 it('restores a shared question draft without answering, steering or waking the worker', async () => {
@@ -1642,10 +1655,24 @@ async function hostedLanes(options) {
 
 it('authorizes the hosted section and lane gates against their own pinned identities', async () => {
   const f = await hostedLanes();
-  expect((await f.pending('a')).laneGate).toBe(true);
+  const access = createCollaborationAccess(platform, { secret: randomUUID() });
+  const room = (gate) =>
+    access.lookup({
+      docName: 'intent-review-' + f.scope.intentId + '-' + gate.humanTaskId,
+      scope: 'intent:' + f.scope.intentId,
+      sub: f.userId,
+    });
+  const lane = await f.pending('a');
+  expect(lane.laneGate).toBe(true);
+  expect((await room(lane)).write).toBe(true);
   await f.answer('approve', 'a');
-  expect((await f.pending()).detail.walkingSkeleton).toBe(true);
+  expect((await room(lane)).read).toBe(false);
+  const solo = await f.pending();
+  expect(solo.detail.walkingSkeleton).toBe(true);
+  expect((await room(solo)).write).toBe(true);
   await f.answer('approve');
+  expect((await room(solo)).read).toBe(false);
+  expect((await room(await f.pending())).read).toBe(false);
   await f.answer('gated');
   const branches = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
   expect(branches.map((c) => c.stage.unitSlug)).toEqual(['b', 'c']);
@@ -1656,8 +1683,11 @@ it('authorizes the hosted section and lane gates against their own pinned identi
   await f.answer('approve', 'c');
   expect((await f.pending()).unitSlug).toBe('b');
   await f.answer('approve', 'b');
-  expect((await f.pending()).detail.unitSlugs).toEqual(['b', 'c']);
+  const batch = await f.pending();
+  expect(batch.detail.unitSlugs).toEqual(['b', 'c']);
+  expect((await room(batch)).write).toBe(true);
   expect(await f.answer('approve')).toBe('SUCCEEDED');
+  expect((await room(batch)).read).toBe(false);
 });
 
 it('normalizes a partial section rewind, preserves the producer and invalidates the solo gate', async () => {
@@ -2374,136 +2404,154 @@ async function questionFiles(onTestFinished) {
   return { ...f, ...storage, call, humanTaskId, base, path, reserve, upload, answer };
 }
 
-it('merges two hosted answer editors, recovers on a cold Yjs host and retires access after submission', async ({
-  onTestFinished,
-}) => {
-  const f = await openQuestion();
-  const { host, blobs } = await fileHost(onTestFinished);
-  const { projectId, intentId } = f.scope;
-  const docName = 'intent-sq-' + intentId + '-' + f.humanTaskId;
-  const secret = randomUUID();
-  const identity = {
-    validateAccessToken: async (userId) => ({
-      userId,
-      expiresAt: Math.floor(Date.now() / 1000) + 300,
-    }),
-  };
-  // Match the independent document service. It has no intent launch configuration.
-  const service = {
-    ...(await createPostgresPlatform({
-      pool,
-      provider: 'local',
-      binding: host.binding,
-      blobs: host.blobs,
-    })),
-    identity,
-  };
-  const access = createCollaborationAccess(service, { secret });
-  const target = { docName, sub: f.userId, scope: 'intent:' + intentId };
-  const viewer = await user();
-  await platform.membership.change({
-    spaceId: projectId,
-    userId: viewer,
-    actorId: owner,
-    role: 'viewer',
-    action: 'member-added',
-  });
-  expect(await access.lookup(target)).toMatchObject({ read: true, write: true });
-  expect(await access.lookup({ ...target, sub: viewer })).toMatchObject({
-    read: true,
-    write: false,
-  });
-  for (const change of [
-    { sub: other },
-    { scope: 'intent:' + randomUUID() },
-    { docName: docName + '-bad' },
-  ])
-    expect(await access.lookup({ ...target, ...change })).toMatchObject({
-      read: false,
+it.for(['sq', 'review'])(
+  'restores shared %s edits on a cold host and closes the room after submission',
+  async (kind, { onTestFinished }) => {
+    const review = kind === 'review';
+    const f = await (review ? openReview() : openQuestion());
+    const { host, blobs } = await fileHost(onTestFinished);
+    const { projectId, intentId } = f.scope;
+    const docName = 'intent-' + kind + '-' + intentId + '-' + f.humanTaskId;
+    const secret = randomUUID();
+    const identity = {
+      validateAccessToken: async (userId) => ({
+        userId,
+        expiresAt: Math.floor(Date.now() / 1000) + 300,
+      }),
+    };
+    // Match the independent document service. It has no intent launch configuration.
+    const service = {
+      ...(await createPostgresPlatform({
+        pool,
+        provider: 'local',
+        binding: host.binding,
+        blobs: host.blobs,
+      })),
+      identity,
+    };
+    const access = createCollaborationAccess(service, { secret });
+    const target = { docName, sub: f.userId, scope: 'intent:' + intentId };
+    const viewer = await user();
+    await platform.membership.change({
+      spaceId: projectId,
+      userId: viewer,
+      actorId: owner,
+      role: 'viewer',
+      action: 'member-added',
+    });
+    expect(await access.lookup(target)).toMatchObject({ read: true, write: true });
+    expect(await access.lookup({ ...target, sub: viewer })).toMatchObject({
+      read: true,
       write: false,
     });
-  expect(
-    (await access.lookup({ ...target, docName: docName.replace('intent-sq-', 'intent-review-') }))
-      .write,
-  ).toBe(false);
-  const store = new PostgresStore({ pool, blobs });
-  const start = async () => {
-    const server = createPlatformCollaborationServer({
-      platform: service,
-      store,
-      secret,
-      id: randomUUID(),
-      allowLoopback: true,
-      config: {
-        ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
-        port: 0,
-        saveMs: 25,
-        shutdownMs: 2000,
-      },
-      logger: { log() {}, warn() {}, error() {} },
+    for (const change of [
+      { sub: other },
+      { scope: 'intent:' + randomUUID() },
+      { docName: docName + '-bad' },
+    ])
+      expect(await access.lookup({ ...target, ...change })).toMatchObject({
+        read: false,
+        write: false,
+      });
+    expect(
+      (await access.lookup({ ...target, docName: docName.replace(kind, review ? 'sq' : 'review') }))
+        .write,
+    ).toBe(false);
+    const store = new PostgresStore({ pool, blobs });
+    const start = async () => {
+      const server = createPlatformCollaborationServer({
+        platform: service,
+        store,
+        secret,
+        id: randomUUID(),
+        allowLoopback: true,
+        config: {
+          ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
+          port: 0,
+          saveMs: 25,
+          shutdownMs: 2000,
+        },
+        logger: { log() {}, warn() {}, error() {} },
+      });
+      await server.listen();
+      onTestFinished(() => server.close());
+      return server;
+    };
+    const join = async (server, userId) => {
+      const signed = await access.issueToken(await identity.validateAccessToken(userId), {
+        projectId,
+        intentId,
+      });
+      const client = await connectClient(server, docName, { user: userId, token: signed.token });
+      onTestFinished(() => client.close());
+      return client;
+    };
+    const server = await start();
+    const a = await join(server, owner);
+    const b = await join(server, f.userId);
+    const text = (client) => client.doc.getText(review ? 'feedback' : 'freeText:1');
+    if (!review) a.doc.getText('agentNote').insert(0, 'Shared note');
+    text(a).insert(0, 'Owner');
+    text(b).insert(0, 'Member');
+    await expect.poll(() => text(a).toString()).toContain('Member');
+    await expect.poll(() => text(b).toString()).toContain('Owner');
+    await a.flush();
+    const agreed = text(a).toString();
+    expect(text(b).toString()).toBe(agreed);
+    if (!review) expect((await f.save(questionDraft(agreed))).status).toBe(200);
+    // A checkpoint after the last REST save wins on a cold reconnect.
+    text(a).insert(0, 'Latest ');
+    await a.flush();
+    a.close();
+    b.close();
+    await server.close();
+    const restored = await join(await start(), f.userId);
+    expect(text(restored).toString()).toBe('Latest ' + agreed);
+    if (!review) {
+      expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
+      expect((await f.read()).draftAnswer).toEqual(questionDraft(agreed));
+    }
+    const checkpoint = await store.get(docName);
+    expect(checkpoint.snapshotKey).toBeTruthy();
+    const answer = review
+      ? { decision: 'request-changes', feedback: text(restored).toString() }
+      : 'done';
+    const input = review ? { answer, status: 'rejected' } : { answer };
+    expect((await f.call(f.path + '/answer', 'POST', input)).status).toBe(200);
+    expect((await access.lookup(target)).read).toBe(false);
+    text(restored).insert(0, 'late');
+    await expect.poll(() => restored.ws.readyState).toBe(3);
+    expect(await store.load(await store.get(docName))).toBeNull();
+    await expect(
+      store.save(checkpoint, Buffer.from('late edit'), Date.now()),
+    ).rejects.toMatchObject({
+      code: 'CONDITION_FAILED',
     });
-    await server.listen();
-    onTestFinished(() => server.close());
-    return server;
-  };
-  const join = async (server, userId) => {
-    const signed = await access.issueToken(await identity.validateAccessToken(userId), {
-      projectId,
-      intentId,
-    });
-    const client = await connectClient(server, docName, { user: userId, token: signed.token });
-    onTestFinished(() => client.close());
-    return client;
-  };
-  const server = await start();
-  const a = await join(server, owner);
-  const b = await join(server, f.userId);
-  const text = (client) => client.doc.getText('freeText:1');
-  a.doc.getText('agentNote').insert(0, 'Shared note');
-  text(a).insert(0, 'Owner');
-  text(b).insert(0, 'Member');
-  await expect.poll(() => text(a).toString()).toContain('Member');
-  await expect.poll(() => text(b).toString()).toContain('Owner');
-  await a.flush();
-  const agreed = text(a).toString();
-  expect(text(b).toString()).toBe(agreed);
-  expect((await f.save(questionDraft(agreed))).status).toBe(200);
-  // A checkpoint after the last REST save wins on a cold reconnect.
-  text(a).insert(0, 'Latest ');
-  await a.flush();
-  a.close();
-  b.close();
-  await server.close();
-  const restored = await join(await start(), f.userId);
-  expect(text(restored).toString()).toBe('Latest ' + agreed);
-  expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
-  expect((await f.read()).draftAnswer).toEqual(questionDraft(agreed));
-  const checkpoint = await store.get(docName);
-  expect(checkpoint.snapshotKey).toBeTruthy();
-  expect((await f.call(f.path + '/answer', 'POST', { answer: 'done' })).status).toBe(200);
-  expect((await access.lookup(target)).read).toBe(false);
-  text(restored).insert(0, 'late');
-  await expect.poll(() => restored.ws.readyState).toBe(3);
-  expect(await store.load(await store.get(docName))).toBeNull();
-  await expect(store.save(checkpoint, Buffer.from('late edit'), Date.now())).rejects.toMatchObject({
-    code: 'CONDITION_FAILED',
-  });
-  const { cleanupQuestionDrafts } = host.controllerActivities.intentWorkflow;
-  const remove = vi
-    .spyOn(host.blobs, 'remove')
-    .mockRejectedValueOnce(new Error('storage unavailable'));
-  await expect(cleanupQuestionDrafts()).rejects.toMatchObject({ code: 'QUESTION_CLEANUP_PENDING' });
-  expect((await store.get(docName)).snapshotKey).toBe(checkpoint.snapshotKey);
-  await cleanupQuestionDrafts();
-  await cleanupQuestionDrafts();
-  expect(remove).toHaveBeenCalledTimes(2);
-  expect(await store.get(docName)).not.toHaveProperty('snapshotKey');
-  await expect(store.load(checkpoint)).rejects.toMatchObject({ statusCode: 404 });
-  await expect(
-    store.claim({ ...checkpoint, leaseToken: randomUUID() }, Date.now()),
-  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
-  expect((await f.read()).answer).toBe('done');
-});
+    const { cleanupGateDrafts } = host.controllerActivities.intentWorkflow;
+    const remove = vi
+      .spyOn(host.blobs, 'remove')
+      .mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(cleanupGateDrafts()).rejects.toMatchObject({ code: 'GATE_DRAFT_CLEANUP_PENDING' });
+    expect((await store.get(docName)).snapshotKey).toBe(checkpoint.snapshotKey);
+    await cleanupGateDrafts();
+    await cleanupGateDrafts();
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(await store.get(docName)).not.toHaveProperty('snapshotKey');
+    await expect(store.load(checkpoint)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      store.claim({ ...checkpoint, leaseToken: randomUUID() }, Date.now()),
+    ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+    expect((await f.read()).answer).toEqual(answer);
+    if (review) {
+      await f.step();
+      await f.step();
+      expect(f.dispatch.mock.calls.at(-1)[0]).toMatchObject({
+        validationRound: 1,
+        resumeHumanTaskId: f.humanTaskId,
+      });
+    }
+  },
+);
 
 it('binds selected files to the submitted question and preserves them on the immutable answer', async ({
   onTestFinished,

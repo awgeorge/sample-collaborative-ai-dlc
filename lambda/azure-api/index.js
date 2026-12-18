@@ -44,7 +44,7 @@ if (platform.files)
       await Promise.all([
         platform.files.cleanup(),
         platform.controllerActivities.intentWorkflow.files?.cleanup(),
-        platform.controllerActivities.intentWorkflow.cleanupQuestionDrafts(),
+        platform.controllerActivities.intentWorkflow.cleanupGateDrafts(),
       ]);
     },
   });

@@ -132,30 +132,20 @@ export function createCollaborationAccess(platform, { secret, clock = Date.now }
           }),
         };
       }
-      if (stage.kind === 'sq') {
-        if (!owned) return denied;
-        try {
-          const stageId = await platform.execution.questionDraftStage(meta, target);
-          return {
-            ...access,
-            write:
-              access.write &&
-              (await platform.authorization.stage({
-                meta,
-                userId: sub,
-                stageIds: [stageId],
-                action: 'edit',
-              })),
-          };
-        } catch (error) {
-          if (error instanceof PlatformError && [400, 403, 404, 409].includes(error.statusCode))
-            return denied;
-          throw error;
-        }
+      if (!owned || !['sq', 'review'].includes(stage.kind)) return denied;
+      try {
+        const gate = await platform.execution.activeGateDraft(meta, target, stage.kind);
+        return {
+          ...access,
+          write:
+            access.write &&
+            (await platform.authorization.gate({ meta, gate, userId: sub, action: 'edit' })),
+        };
+      } catch (error) {
+        if (error instanceof PlatformError && [400, 403, 404, 409].includes(error.statusCode))
+          return denied;
+        throw error;
       }
-      // Review feedback is a separate document with no draft write path.
-      if (!(await platform.execution.getHumanTask(intentId, target))) return denied;
-      return readOnly;
     },
   });
 }

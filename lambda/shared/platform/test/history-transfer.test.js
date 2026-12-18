@@ -441,16 +441,18 @@ beforeAll(async () => {
     { code: 'DOCUMENT_WRITER_ACTIVE' },
   );
   await store.release(lease);
-  const question = await store.claim(
-    {
-      ...lease,
-      documentId: 'intent-sq-' + scope.intentId + '-history-gate',
-      leaseToken: randomUUID(),
-    },
-    now,
-  );
-  await store.save(question, Buffer.from('unsubmitted note'), now);
-  await store.release(question);
+  for (const kind of ['sq', 'review']) {
+    const draft = await store.claim(
+      {
+        ...lease,
+        documentId: 'intent-' + kind + '-' + scope.intentId + '-history-gate',
+        leaseToken: randomUUID(),
+      },
+      now,
+    );
+    await store.save(draft, Buffer.from('unsubmitted ' + kind), now);
+    await store.release(draft);
+  }
   const actor = { userId, displayName: 'History author' };
   const discussion = await source.discussions.getOrCreate(scope, actor, {
     entityType: 'intent',
@@ -488,16 +490,18 @@ afterAll(async () => {
   await admin?.end();
 });
 
-it('keeps question snapshots and unsubmitted notes out of transferred history', () => {
+it('keeps question and review drafts out of transferred history', () => {
   expect(bundle.datasets.documents.map((row) => row.document_id)).toEqual([document]);
   expect(
-    bundle.blobs.some(
-      (blob) => Buffer.from(blob.base64, 'base64').toString() === 'unsubmitted note',
+    bundle.blobs.some((blob) =>
+      Buffer.from(blob.base64, 'base64').toString().startsWith('unsubmitted '),
     ),
   ).toBe(false);
   const snapshot = structuredClone(bundle);
   const row = snapshot.datasets.documents[0];
   row.document_id = row.data.documentId = 'intent-sq-' + scope.intentId + '-history-gate';
+  expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
+  row.document_id = row.data.documentId = 'intent-review-' + scope.intentId + '-history-gate';
   expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
   const pending = structuredClone(bundle);
   pending.datasets.processRecords.find(
