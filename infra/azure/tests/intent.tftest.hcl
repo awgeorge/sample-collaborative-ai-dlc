@@ -531,6 +531,7 @@ run "reject_intent_host_partitions" {
 run "managed_intent_release" {
   command = plan
   variables {
+    intent_drain_verifier   = { client_id = "99999999-8888-0000-0000-000000000001", object_id = "99999999-8888-0000-0000-000000000002" }
     intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
     intent_publication      = true
     quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
@@ -549,6 +550,21 @@ run "managed_intent_release" {
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
   }
 
+  assert {
+    condition = (
+      output.intent_drain.client_id == output.intent_deployment.drain_client_id &&
+      output.intent_drain.hub_name == "IntentRunV1" && output.intent_drain.partition_count == 6 &&
+      azurerm_storage_table.intent_instances[0].name == "IntentRunV1Instances" &&
+      length(azurerm_storage_queue.intent) == 7 &&
+      azurerm_storage_queue.intent["control-05"].name == "intentrunv1-control-05" &&
+      azurerm_storage_queue.intent["workitems"].name == "intentrunv1-workitems" &&
+      azurerm_role_assignment.intent_drain_queues[0].role_definition_name == "Reader" &&
+      endswith(azurerm_role_assignment.intent_drain_queues[0].scope, "/aidlctestijobs/queueServices/default") &&
+      azurerm_role_assignment.intent_drain_instances[0].role_definition_name == "Storage Table Data Reader" &&
+      azurerm_role_assignment.intent_drain_sessions["private"].scope == azurerm_role_assignment.intent_executor["private"].scope
+    )
+    error_message = "A distinct verifier requires the complete hub inventory and only the approved pools."
+  }
   assert {
     condition = (
       length(azurerm_service_plan.intent) == 3 &&
@@ -739,5 +755,53 @@ run "managed_hosts_alongside_quorum" {
       length(azurerm_subnet_route_table_association.intent_host) == 0
     )
     error_message = "Both hosted runtimes share DNS and the token vault while retaining separate subnet, history and release ownership."
+  }
+}
+
+run "reject_intent_runtime_as_verifier" {
+  command = plan
+  variables {
+    intent_drain_verifier   = { client_id = "00000000-0000-0000-0000-000000000005", object_id = "99999999-8888-0000-0000-000000000002" }
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+
+  expect_failures = [azurerm_role_assignment.intent_drain_instances[0]]
+}
+
+run "retain_intent_worker" {
+  command = plan
+  variables {
+    intent_pool = {
+      worker_digest        = "sha256:${sha256("intent")}"
+      runtime_version      = sha256("runtime")
+      max_sessions         = 4
+      additional_workers   = { "sha256:${sha256("candidate")}" = { runtime_version = sha256("next"), max_sessions = 2 } }
+      active_worker_digest = "sha256:${sha256("candidate")}"
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_resource_group_template_deployment.intent) == 2 &&
+      length(azurerm_role_assignment.intent_executor) == 2 &&
+      length(azurerm_container_app_environment.intent) == 1 &&
+      output.intent_controller_settings.INTENT_RUNTIME_VERSION == sha256("next") &&
+      azurerm_resource_group_template_deployment.intent["private"].name != azurerm_resource_group_template_deployment.intent[var.intent_pool.active_worker_digest].name
+    )
+    error_message = "Keep the previous private pool when selecting a new image and runtime."
   }
 }

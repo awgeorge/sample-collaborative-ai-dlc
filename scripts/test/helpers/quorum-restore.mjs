@@ -91,10 +91,10 @@ export function queueInventory(verifier) {
     verifier.storage_account +
     '/queueServices/default/queues';
   const names = [
-    'quorumeditv1-workitems',
+    verifier.hub_name.toLowerCase() + '-workitems',
     ...Array.from(
       { length: verifier.partition_count },
-      (_, i) => 'quorumeditv1-control-' + String(i).padStart(2, '0'),
+      (_, i) => verifier.hub_name.toLowerCase() + '-control-' + String(i).padStart(2, '0'),
     ),
   ];
   return { value: names.map((name) => ({ id: id + '/' + name, name })).toReversed() };

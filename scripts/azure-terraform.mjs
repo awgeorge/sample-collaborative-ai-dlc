@@ -10,6 +10,7 @@ export async function copyAzureFoundation(directory) {
     'main.tf',
     'intent-endpoints.tf',
     'intent-host.tf',
+    'intent-drain.tf',
     'intent-pool.tf',
     'intent-release.tf',
     'quorum.tf',

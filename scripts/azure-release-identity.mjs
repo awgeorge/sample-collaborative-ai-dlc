@@ -37,7 +37,10 @@ export function federatedCredential(binding, env, getAssertion) {
   });
 }
 
-export function drainTarget(binding, verifier) {
+export const drainTarget = (binding, verifier) => validateDrainTarget(binding, verifier, 'quorum');
+export const intentDrainTarget = (binding, verifier) =>
+  validateDrainTarget(binding, verifier, 'intent');
+function validateDrainTarget(binding, verifier, kind) {
   const { prefix } = binding;
   if (
     releaseGroup(verifier) !== releaseGroup(binding) ||
@@ -45,13 +48,15 @@ export function drainTarget(binding, verifier) {
     binding.client_id.toLowerCase() === verifier.client_id.toLowerCase() ||
     verifier.database_host !== prefix + '-postgres.postgres.database.azure.com' ||
     verifier.database_name !== 'aidlc' ||
-    verifier.database_user !== prefix + '-quorum-drain' ||
-    verifier.storage_account !== prefix + 'qjobs' ||
+    verifier.database_user !== prefix + '-' + kind + '-drain' ||
+    verifier.storage_account !== prefix + (kind === 'intent' ? 'ijobs' : 'qjobs') ||
     !Number.isInteger(verifier.partition_count) ||
     verifier.partition_count < 1 ||
     verifier.partition_count > 16 ||
     !/^[A-Za-z][A-Za-z0-9]{2,44}$/.test(verifier.hub_name ?? '')
   )
-    throw new Error('Unexpected Quorum drain binding');
+    throw new Error(
+      kind === 'intent' ? 'Unexpected intent drain binding' : 'Unexpected Quorum drain binding',
+    );
   return verifier;
 }

@@ -1,8 +1,10 @@
 import { readHttpJson } from '../lambda/shared/platform/http.js';
 import { createDatabase } from '../lambda/shared/platform/postgres/database.js';
+import { withIntentDrain } from '../lambda/shared/platform/postgres/intent-drain.js';
 import { withQuorumDrain } from '../lambda/shared/platform/postgres/quorum-drain.js';
 import {
   drainTarget,
+  intentDrainTarget,
   federatedCredential,
   management,
   releaseGroup,
@@ -139,7 +141,7 @@ async function occupied(origin, credential, fetcher, signal) {
   return count !== 0;
 }
 
-async function databaseChecks(verifier, credential, work) {
+async function databaseChecks(verifier, credential, work, lock = withQuorumDrain) {
   const pool = createDatabase({
     provider: 'azure',
     max: 1,
@@ -159,7 +161,7 @@ async function databaseChecks(verifier, credential, work) {
       ),
   });
   try {
-    return await withQuorumDrain(pool, work);
+    return await lock(pool, work);
   } finally {
     await pool.end();
   }
@@ -184,21 +186,13 @@ export async function withVerifiedDrain(
     );
   return database(verifier, identity, async (counts) => {
     async function check() {
-      const signal = AbortSignal.timeout(60000);
-      const access = {
-        arm: await token(identity, management + '/.default', signal),
-        storage: await token(identity, 'https://storage.azure.com/.default', signal),
-      };
-      // Bracket the potentially paged instance scan and session reads. Work
-      // observed at either boundary must block even if it then disappears.
-      const initial = await queuedMessages(verifier, access, fetcher, signal);
-      const active = await instances(verifier, access.storage, fetcher, signal);
-      const sourceOccupied = await occupied(source.pool_origin, identity, fetcher, signal);
-      const targetOccupied =
-        source.pool_origin === target.pool_origin
-          ? sourceOccupied
-          : await occupied(target.pool_origin, identity, fetcher, signal);
-      const queued = initial || (await queuedMessages(verifier, access, fetcher, signal));
+      const { active, queued, sourceOccupied, targetOccupied } = await scanHub(
+        verifier,
+        identity,
+        fetcher,
+        source,
+        target,
+      );
       const { edits, signals, dispatches } = await counts();
       const evidence = {
         edits,
@@ -226,4 +220,87 @@ export async function withVerifiedDrain(
     }
     return work({ check, verifier });
   });
+}
+
+async function scanHub(verifier, identity, fetcher, source, target) {
+  const signal = AbortSignal.timeout(60000);
+  const access = {
+    arm: await token(identity, management + '/.default', signal),
+    storage: await token(identity, 'https://storage.azure.com/.default', signal),
+  };
+  // Bracket the potentially paged instance scan and session reads. Work
+  // observed at either boundary must block even if it then disappears.
+  const initial = await queuedMessages(verifier, access, fetcher, signal);
+  const active = await instances(verifier, access.storage, fetcher, signal);
+  const sourceOccupied = await occupied(source.pool_origin, identity, fetcher, signal);
+  const targetOccupied =
+    source.pool_origin === target.pool_origin
+      ? sourceOccupied
+      : await occupied(target.pool_origin, identity, fetcher, signal);
+  const queued = initial || (await queuedMessages(verifier, access, fetcher, signal));
+  return { active, queued, sourceOccupied, targetOccupied };
+}
+
+// Match the verifier to the bound controller before acquiring any tokens.
+// Both pool origins must have already been authenticated through ARM.
+export function verifyIntentDrainTarget(binding, value) {
+  const verifier = intentDrainTarget(binding, value);
+  const controller = binding.settings['azure-intent-controller'];
+  if (
+    verifier.client_id.toLowerCase() !== binding.drain_client_id?.toLowerCase() ||
+    [
+      binding.publisher_id,
+      controller.AZURE_INTENT_CONTROLLER_CLIENT_ID,
+      controller.AZURE_INTENT_GATEWAY_CLIENT_ID,
+      controller.AZURE_INTENT_BROKER_CLIENT_ID,
+    ].some((id) => id.toLowerCase() === verifier.client_id.toLowerCase()) ||
+    verifier.hub_name !== controller.AzureFunctionsJobHost__extensions__durableTask__hubName ||
+    String(verifier.partition_count) !==
+      controller.AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount ||
+    controller.IntentStorage__blobServiceUri !==
+      'https://' + verifier.storage_account + '.blob.core.windows.net/'
+  )
+    throw new Error('Unexpected intent drain route');
+  return verifier;
+}
+
+export async function withVerifiedIntentDrain(
+  { source, target, env, getAssertion, fetcher, credential, database = databaseChecks },
+  work,
+) {
+  const verifier = verifyIntentDrainTarget(target, JSON.parse(env.INTENT_DRAIN_BINDING));
+  verifyIntentDrainTarget(source, verifier);
+  const identity =
+    credential ??
+    federatedCredential(verifier, { ...env, AZURE_CLIENT_ID: verifier.client_id }, getAssertion);
+  return database(
+    verifier,
+    identity,
+    async (inspect, setActive) => {
+      async function check(expected) {
+        const before = await inspect();
+        if (before.active !== expected) throw new Error('Unexpected active intent release');
+        const cloud = await scanHub(verifier, identity, fetcher, source, target);
+        const after = await inspect();
+        if (
+          after.active !== expected ||
+          [before, after].some((row) => row.runs !== 0 || row.jobs !== 0 || row.signals !== 0) ||
+          cloud.active !== 0 ||
+          cloud.queued !== 0 ||
+          cloud.sourceOccupied ||
+          cloud.targetOccupied
+        )
+          throw new Error('Hosted intent work remains');
+        return {
+          runs: 0,
+          jobs: 0,
+          signals: 0,
+          queuesChecked: verifier.partition_count + 1,
+          ...cloud,
+        };
+      }
+      return work({ inspect, setActive, check });
+    },
+    withIntentDrain,
+  );
 }

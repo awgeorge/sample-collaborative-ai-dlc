@@ -20,6 +20,7 @@ import { drainTarget } from './azure-release-identity.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
 import { intentFunctionTargets } from './package-azure-functions.mjs';
+import { verifyIntentDrainTarget } from './quorum-drain.mjs';
 import { verifyIntentBinding } from './publish-intent-release.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
@@ -51,6 +52,7 @@ function verifyIntentPlan(plan, managed) {
   );
   assert.equal(resources.length, managed ? sites.length : 0);
   if (managed) {
+    verifyIntentDrainTarget(binding, plan.output_changes.intent_drain.after);
     for (const { target, id, identity } of sites) {
       const site = resources.find((resource) => resource.change.after.id === id).change.after;
       const settings = binding.settings[target];

@@ -92,7 +92,7 @@ locals {
       AZURE_BLOB_ENDPOINT = azurerm_storage_account.artifacts.primary_blob_endpoint
       }, role == "controller" ? {
       INTENT_SESSION_POOL_ORIGIN                                                      = local.intent_controller_settings.INTENT_SESSION_POOL_ORIGIN
-      INTENT_RUNTIME_VERSION                                                          = var.intent_pool.runtime_version
+      INTENT_RUNTIME_VERSION                                                          = local.intent_workers[local.intent_active_key].runtime_version
       AzureFunctionsJobHost__extensions__durableTask__hubName                         = app.hub_name
       AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName = "IntentStorage"
       IntentStorage__credential                                                       = "managedidentity"
@@ -112,7 +112,7 @@ locals {
 }
 
 output "intent_deployment" {
-  value = one([for key, app in local.intent_apps : merge(local.quorum_registry, {
+  value = one([for key, app in local.intent_apps : merge(local.quorum_registry, local.intent_drain ? { drain_client_id = var.intent_drain_verifier.client_id } : {}, {
     kind          = "intent-applications"
     client_id     = var.deployer_client_id
     publisher_id  = var.quorum_worker_publisher.client_id
@@ -120,10 +120,10 @@ output "intent_deployment" {
     sites         = { for role, host in local.intent_sites : "azure-intent-${role}" => "${azurerm_resource_group.platform.id}/providers/Microsoft.Web/sites/${var.name}-intent-${role}" }
     hostnames     = local.intent_sites
     settings      = local.intent_settings
-    worker_digest = var.intent_pool.worker_digest
+    worker_digest = local.intent_workers[local.intent_active_key].worker_digest
     pool_origin   = local.intent_controller_settings.INTENT_SESSION_POOL_ORIGIN
     pool_settings = {
-      max_sessions      = var.intent_pool.max_sessions
+      max_sessions      = local.intent_workers[local.intent_active_key].max_sessions
       copilot_egress    = var.intent_pool.copilot_egress
       public_key_sha256 = sha256(local.intent_public_key)
       route_sha256      = sha256(jsonencode(local.intent_settings))

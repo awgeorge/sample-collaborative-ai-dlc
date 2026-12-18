@@ -1,15 +1,21 @@
 variable "intent_pool" {
   description = "Opt-in isolated Copilot intent worker. Pin the OCI image and runtime from the same release."
   type = object({
-    worker_digest   = string
-    runtime_version = string
-    max_sessions    = number
-    copilot_egress  = optional(string, "disabled")
+    worker_digest        = string
+    runtime_version      = string
+    max_sessions         = number
+    copilot_egress       = optional(string, "disabled")
+    additional_workers   = optional(map(object({ runtime_version = string, max_sessions = number })), {})
+    active_worker_digest = optional(string)
   })
   default = null
   validation {
     condition = var.intent_pool == null ? true : (
       var.intent_private_endpoints != null &&
+      (var.intent_pool.active_worker_digest == null || var.intent_pool.active_worker_digest == var.intent_pool.worker_digest || contains(keys(var.intent_pool.additional_workers), var.intent_pool.active_worker_digest)) &&
+      alltrue([for digest, worker in var.intent_pool.additional_workers : try(
+        digest != var.intent_pool.worker_digest && can(regex("^sha256:[a-f0-9]{64}$", digest)) &&
+      can(regex("^[a-f0-9]{64}$", worker.runtime_version)) && worker.max_sessions >= 1 && floor(worker.max_sessions) == worker.max_sessions, false)]) &&
       can(regex("^sha256:[a-f0-9]{64}$", var.intent_pool.worker_digest)) &&
       can(regex("^[a-f0-9]{64}$", var.intent_pool.runtime_version)) &&
       try(var.intent_pool.max_sessions >= 1 && floor(var.intent_pool.max_sessions) == var.intent_pool.max_sessions, false) &&
@@ -25,7 +31,12 @@ locals {
     "INTENT_${upper(role)}_ORIGIN" => "https://${hostname}"
   }
   intent_public_key = one([for key in azurerm_key_vault_key.intent : replace(key.public_key_pem, "/-----[A-Z ]+-----|\\s/", "")])
-  intent_pool_names = { for key, pool in local.intent : key => "${var.name}intent${substr(sha256(jsonencode([
+  # The original pool retains its resource key when a release adds workers.
+  intent_workers = merge(local.intent, length(local.intent) == 0 ? {} : {
+    for digest, worker in var.intent_pool.additional_workers : digest => merge(worker, { worker_digest = digest, copilot_egress = var.intent_pool.copilot_egress })
+  })
+  intent_active_key = try(contains(keys(var.intent_pool.additional_workers), var.intent_pool.active_worker_digest) ? var.intent_pool.active_worker_digest : "private", "private")
+  intent_pool_names = { for key, pool in local.intent_workers : key => "${var.name}intent${substr(sha256(jsonencode([
     pool.worker_digest, pool.runtime_version, local.intent_origins, local.intent_public_key,
     pool.copilot_egress, local.intent_copilot_hosts, local.quorum_platform_hosts
   ])), 0, 40)}" }
@@ -129,15 +140,15 @@ resource "azurerm_private_dns_a_record" "intent_pool" {
 }
 
 resource "azurerm_resource_group_template_deployment" "intent" {
-  for_each            = local.intent
+  for_each            = local.intent_workers
   name                = local.intent_pool_names[each.key]
   resource_group_name = azurerm_resource_group.platform.name
   deployment_mode     = "Incremental"
   tags                = var.tags
   parameters_content = jsonencode({
-    environment  = { value = azurerm_container_app_environment.intent[each.key].id }
+    environment  = { value = azurerm_container_app_environment.intent["private"].id }
     registry     = { value = azurerm_container_registry.runtime.login_server }
-    pullIdentity = { value = azurerm_user_assigned_identity.intent_pull[each.key].id }
+    pullIdentity = { value = azurerm_user_assigned_identity.intent_pull["private"].id }
     publicKey    = { value = local.intent_public_key }
   })
   template_content = jsonencode({
@@ -193,7 +204,7 @@ resource "azurerm_resource_group_template_deployment" "intent" {
   })
   lifecycle {
     postcondition {
-      condition     = trimsuffix(jsondecode(self.output_content).endpoint.value, "/") == "https://${local.intent_pool_names[each.key]}.${azurerm_container_app_environment.intent[each.key].default_domain}"
+      condition     = trimsuffix(jsondecode(self.output_content).endpoint.value, "/") == "https://${local.intent_pool_names[each.key]}.${azurerm_container_app_environment.intent["private"].default_domain}"
       error_message = "Intent dispatch requires the expected private session pool endpoint."
     }
   }
@@ -205,7 +216,7 @@ resource "azurerm_resource_group_template_deployment" "intent" {
 }
 
 resource "azurerm_role_assignment" "intent_executor" {
-  for_each             = local.intent
+  for_each             = local.intent_workers
   scope                = "${azurerm_resource_group.platform.id}/providers/Microsoft.App/sessionPools/${local.intent_pool_names[each.key]}"
   role_definition_name = "Azure ContainerApps Session Executor"
   principal_id         = local.intent_identities["controller"].principal_id
@@ -219,8 +230,8 @@ locals {
     AZURE_INTENT_CONTROLLER_ENABLED = "false"
     AZURE_CONTROL_CLIENT_ID         = azurerm_user_assigned_identity.control.client_id
     AZURE_BROKER_CLIENT_ID          = azurerm_user_assigned_identity.broker.client_id
-    INTENT_SESSION_POOL_ORIGIN      = trimsuffix(jsondecode(azurerm_resource_group_template_deployment.intent[key].output_content).endpoint.value, "/")
-    INTENT_RUNTIME_VERSION          = pool.runtime_version
+    INTENT_SESSION_POOL_ORIGIN      = trimsuffix(jsondecode(azurerm_resource_group_template_deployment.intent[local.intent_active_key].output_content).endpoint.value, "/")
+    INTENT_RUNTIME_VERSION          = local.intent_workers[local.intent_active_key].runtime_version
     INTENT_SESSION_SIGNING_KEY_ID   = azurerm_key_vault_key.intent[key].id
   })])
 }
