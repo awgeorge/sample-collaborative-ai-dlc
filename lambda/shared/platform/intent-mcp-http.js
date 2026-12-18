@@ -45,8 +45,7 @@ export function createIntentMcpHttp({
       const grant = await verifyGatewayGrant(token, { publicKeyFor, now });
       if (
         grant.mode !== 'stage' ||
-        grant.unitSlug ||
-        grant.sectionIndex !== null ||
+        Boolean(grant.unitSlug) !== (grant.sectionIndex !== null) ||
         !grant.orchestratorRunId ||
         !grant.stageCallbackId
       )

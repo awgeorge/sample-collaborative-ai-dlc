@@ -1,3 +1,4 @@
+import { mergeIntentWorkspace } from '../intent-checkpoint.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -158,4 +159,36 @@ it('rejects traversal, credential sources, Git control files, malformed data and
   expect(() => validate([entry, entry])).toThrow();
   expect(() => validate([['workspace/data', 'file', '!?']])).toThrow();
   expect(() => validate([['conversation/history', 'file', 'YWJj']])).toThrow();
+});
+
+it('joins concurrent workspace deltas without carrying conversation, reverting siblings or losing deletions', () => {
+  const file = (name, value) => [
+    'workspace/' + name,
+    'file',
+    Buffer.from(value).toString('base64'),
+  ];
+  const snapshot = (...entries) => ({
+    version: 1,
+    dispatchId: 'a'.repeat(64),
+    stageInstanceId: 'stage',
+    cli: 'copilot',
+    cliSessionId: 'thread',
+    entries: [...entries, ['conversation/chat', 'file', 'YQ==']],
+  });
+  const base = snapshot(file('spec', 'one'), file('old', 'remove'));
+  const head = snapshot(file('spec', 'two'), file('old', 'remove'), file('left', 'a'));
+  const lane = snapshot(file('spec', 'one'), file('right', 'b'));
+
+  expect(mergeIntentWorkspace({ base, head, lane, dispatchId })).toMatchObject({
+    dispatchId,
+    cli: null,
+    cliSessionId: null,
+    entries: [file('left', 'a'), file('right', 'b'), file('spec', 'two')],
+  });
+  for (const conflict of [
+    snapshot(file('spec', 'three')),
+    snapshot(),
+    snapshot(file('spec', 'one'), file('left', 'c')),
+  ])
+    expect(() => mergeIntentWorkspace({ base, head, lane: conflict, dispatchId })).toThrow();
 });

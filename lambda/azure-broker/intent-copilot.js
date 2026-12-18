@@ -41,8 +41,7 @@ export function createIntentCopilotApi({
         !scope.stageCallbackId ||
         !scope.orchestratorRunId ||
         !scope.stageId ||
-        scope.unitSlug ||
-        scope.sectionIndex !== null ||
+        Boolean(scope.unitSlug) !== (scope.sectionIndex !== null) ||
         request.signal?.aborted
       )
         return deny();

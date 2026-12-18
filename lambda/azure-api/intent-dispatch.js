@@ -11,7 +11,11 @@ import {
   intentSessionProof,
   intentSessionLimit,
 } from '../shared/platform/intent-session.js';
-import { checkContent, validateCheckpoint } from '../shared/platform/intent-checkpoint.js';
+import {
+  checkContent,
+  mergeIntentWorkspace,
+  validateCheckpoint,
+} from '../shared/platform/intent-checkpoint.js';
 import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
 import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
@@ -21,6 +25,9 @@ class InvalidEvidence extends Error {}
 function ensure(condition) {
   if (!condition) throw new InvalidEvidence('Invalid intent worker evidence');
 }
+
+const laneScope = (stage) =>
+  stage.unitSlug ? { unitSlug: stage.unitSlug, sectionIndex: stage.sectionIndex } : {};
 
 // Only the stage command's pinned inputs cross the pool boundary. The
 // worker reads answers and current process state through the signed store.
@@ -35,6 +42,7 @@ function command({ meta, dispatch, validationGateId, approvalGuidance }, copilot
     ...planProjectionOptions(meta, {}),
     ...dispatch.ownership,
     stageId: dispatch.stage.stageId,
+    ...laneScope(dispatch.stage),
     requestedCli: meta.agentCli,
     resumeFrom: dispatch.resumeHumanTaskId,
     validationRound: dispatch.validationRound,
@@ -230,6 +238,7 @@ export function createAzureIntentDispatcher({
         intentId: job.executionId,
         executionId: job.executionId,
         stageId: job.stageId,
+        ...laneScope(dispatch.stage),
         stageCallbackId: job.callback,
         orchestratorRunId: job.scope.orchestratorRunId,
         policyDigest: gatewayPolicyDigest(dispatch.stage.policy),
@@ -348,9 +357,58 @@ export function createAzureIntentDispatcher({
     }
   }
 
+  // Run outside the SQL lock. Retries address the same immutable object.
+  // Workspace integration alone cannot attest to a repository merge.
+  async function integrate({ scope, base, head, lane, dispatchId, repos }) {
+    if (scope.route !== route || repos.length) return { ok: false };
+    const load = async (ref) => (await readSaved(blobs, scope, ref, ref.dispatchId)).checkpoint;
+    let checkpoint;
+    try {
+      const original = await load(base);
+      const current = head.dispatchId === base.dispatchId ? original : await load(head);
+      const branch = await load(lane);
+      try {
+        checkpoint = mergeIntentWorkspace({
+          base: original,
+          head: current,
+          lane: branch,
+          dispatchId,
+        });
+      } catch {
+        return { ok: false };
+      }
+    } catch (error) {
+      if (error instanceof InvalidEvidence || error.code === 'BLOB_INTEGRITY_FAILED')
+        return { ok: false };
+      throw error;
+    }
+    const { stageInstanceId } = checkpoint;
+    const bytes = Buffer.from(
+      JSON.stringify({
+        dispatchId,
+        state: 'COMPLETE',
+        checkpoint,
+        result: { stageInstanceId, state: 'SUCCEEDED' },
+      }),
+    );
+    const objectId = [
+      dispatchId.slice(0, 8),
+      dispatchId.slice(8, 12),
+      dispatchId.slice(12, 16),
+      dispatchId.slice(16, 20),
+      dispatchId.slice(20, 32),
+    ].join('-');
+    const ref = await blobs.put(scope, bytes, { objectId });
+    return {
+      ok: true,
+      checkpoint: { ...ref, dispatchId, stageInstanceId, cli: null, cliSessionId: null },
+      integrationResults: [],
+    };
+  }
+
   const dispatch = (input) => {
     if (input.scope.route !== route) throw new TypeError('Intent route changed');
     return workers.accept(input, profile);
   };
-  return Object.assign(dispatch, { reconcile, route });
+  return Object.assign(dispatch, { reconcile, route, integrate });
 }

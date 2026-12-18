@@ -114,3 +114,40 @@ export function validateCheckpoint(value, expectedKey, secrets = []) {
   checkContent(Buffer.from(JSON.stringify(value)), secrets);
   return value;
 }
+
+const equal = (a, b) => a?.[1] === b?.[1] && a?.[2] === b?.[2];
+
+// The controller applies each lane's changes relative to the exact snapshot
+// it started from. Never import another lane's CLI session or overwrite a
+// conflicting edit. Validate the resulting tree too (including parent paths).
+export function mergeIntentWorkspace({ base, head, lane, dispatchId }) {
+  const files = (checkpoint) =>
+    new Map(
+      validateCheckpoint(checkpoint, checkpoint.dispatchId)
+        .entries.filter(([path]) => path.startsWith('workspace/'))
+        .map((entry) => [entry[0], entry]),
+    );
+  const prior = files(base);
+  const incoming = files(lane);
+  const merged = files(head);
+  for (const name of new Set([...prior.keys(), ...incoming.keys()])) {
+    const from = prior.get(name),
+      to = incoming.get(name);
+    if (equal(from, to)) continue;
+    const current = merged.get(name);
+    if (!equal(current, from) && !equal(current, to)) throw invalid();
+    if (to) merged.set(name, to);
+    else merged.delete(name);
+  }
+  return validateCheckpoint(
+    {
+      version: 1,
+      dispatchId,
+      stageInstanceId: lane.stageInstanceId,
+      cli: null,
+      cliSessionId: null,
+      entries: [...merged.keys()].toSorted().map((name) => merged.get(name)),
+    },
+    dispatchId,
+  );
+}

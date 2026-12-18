@@ -158,6 +158,8 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
       !row ||
       row.stageInstanceId !== stageInstanceId ||
       row.stageId !== payload.stageId ||
+      (row.unitSlug ?? null) !== (payload.unitSlug ?? null) ||
+      (row.sectionIndex ?? null) !== (payload.sectionIndex ?? null) ||
       row.callbackClosed ||
       row.orchestratorRunId !== orchestratorRunId ||
       row.stageCallbackId !== stageCallbackId
@@ -375,8 +377,9 @@ export function createIntentWorker({
       });
       if (
         scope.mode !== 'stage' ||
-        scope.unitSlug ||
-        scope.sectionIndex !== null ||
+        Boolean(scope.unitSlug) !== (scope.sectionIndex !== null) ||
+        scope.unitSlug !== (payload.unitSlug ?? null) ||
+        scope.sectionIndex !== (payload.sectionIndex ?? null) ||
         [
           'projectId',
           'intentId',

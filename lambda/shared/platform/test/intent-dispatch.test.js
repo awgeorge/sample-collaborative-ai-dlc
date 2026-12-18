@@ -625,3 +625,43 @@ it('executes a signed stage from the standalone image context with the packaged 
     await rm(root, { recursive: true, force: true });
   }
 }, 30000);
+
+it('publishes a replay-safe workspace join after verified scoped blob reads', async () => {
+  const { scope, make } = await setup();
+  const { integrate } = make();
+  const save = async (key, files) => {
+    const dispatchId = key.repeat(64),
+      stageInstanceId = randomUUID();
+    const checkpoint = {
+      version: 1,
+      dispatchId,
+      stageInstanceId,
+      cli: null,
+      cliSessionId: null,
+      entries: files.map((name) => ['workspace/' + name, 'file', 'YQ==']),
+    };
+    const bytes = Buffer.from(
+      JSON.stringify({
+        dispatchId,
+        state: 'COMPLETE',
+        checkpoint,
+        result: { stageInstanceId, state: 'SUCCEEDED' },
+      }),
+    );
+    return { ...(await platform.blobs.put(scope, bytes)), dispatchId };
+  };
+  const base = await save('a', []),
+    head = await save('b', ['left']),
+    lane = await save('c', ['right']);
+  const input = { scope, base, head, lane, dispatchId: 'f'.repeat(64), repos: [] };
+  const original = await integrate(input);
+  expect(original.ok).toBe(true);
+  expect(await integrate(input)).toEqual(original);
+  const joined = JSON.parse(await platform.blobs.get(scope, original.checkpoint.ref));
+  expect(joined.checkpoint.entries.map(([name]) => name)).toEqual([
+    'workspace/left',
+    'workspace/right',
+  ]);
+  expect((await integrate({ ...input, lane: { ...lane, sha256: base.sha256 } })).ok).toBe(false);
+  expect((await integrate({ ...input, repos: ['repo'] })).ok).toBe(false);
+});
