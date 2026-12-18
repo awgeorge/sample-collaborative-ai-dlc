@@ -102,6 +102,11 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   support concurrent editing and recovery of unfinished answers. Stage
   contributors can edit without gaining submission rights. A completed or
   superseded gate closes its room and discards the draft.
+- [Shared review feedback](docs/development/azure-platform.md#hosted-review-feedback)
+  supports hosted stage, lane, walking skeleton and batch reviews offering
+  **Request changes**. The dashboard recovers the latest checkpoint or
+  seeds a new document from a saved backup. Only submitted feedback can
+  reach the worker.
 - [Hosted intent and gate attachments](docs/development/azure-platform.md#hosted-intent-and-gate-attachments)
   support manual uploads to drafts, individual questions and reviews.
   Each dispatch restores pinned files as read-only workspace references.
@@ -179,7 +184,7 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds, collaborative review feedback, other hosted trackers,
+- Remaining gate kinds, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Remaining lifecycle/API parity.
@@ -237,8 +242,8 @@ space readers and Copilot. History transfer rejects bundles containing
 private intent file records or pinned references. Earlier hosted runs retain
 text-only gates. Their pending structured questions still support drafts
 while the original callback is current. Upgrade the Yjs host with the API,
-controller and gateway before enabling shared answers. Qualify upload
-limits and interruption recovery before activation.
+controller, dashboard and gateway before enabling shared answers and review
+feedback. Qualify upload limits and interruption recovery before activation.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -358,6 +363,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted review feedback through `afa4ef38` passed 460 focused backend tests
+using local PostgreSQL and Azurite, 220 dashboard tests and three packaging
+checks on 2026-12-18. The dashboard build passed. Coverage includes concurrent
+edits, cold Yjs restart, listener recovery, permission changes, isolated lanes,
+rewind, late saves and retrying checkpoint deletion. Deployed collaboration
+and live identity checks remain unverified.
 
 Hosted question drafts through `ae2c02aa` passed 453 focused backend
 tests with local PostgreSQL and Azurite, 79 dashboard tests and three

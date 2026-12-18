@@ -47,7 +47,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
 | Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                           |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
-| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft, discussion, artifact and hosted question editing with local recovery tests                | Review feedback rooms remain read-only                                                                                |
+| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, shared editing of drafts, discussions, artifacts, answers and review feedback                    | Review feedback requires an evaluated gate offering request-changes                                                   |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
 | Infrastructure          | Separate private PostgreSQL/Blob/Key Vault/ACR foundation, service identities, telemetry resources and Terraform lockfile                                                                   | No Functions, Yjs, dynamic-session, gateway or full web-delivery rollout is enabled                                   |
 
@@ -169,8 +169,8 @@ updates merely by staying connected without sending a frame. Permission
 lookups and output queues preserve wire order and close explicitly on lookup
 failure or backpressure. The AWS host's existing behavior is unchanged.
 [Structured question rooms](#hosted-question-drafts-and-answer-recovery)
-allow stage contributors to edit while the question is open. Review feedback
-rooms remain read-only.
+and [review rooms](#hosted-review-feedback) allow stage contributors to
+edit while the corresponding gate is open.
 
 These saves return `derived: false`: they never dispatch runtime derivation
 or inference. An explicit offline operator command can rebuild deterministic
@@ -628,8 +628,7 @@ registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
 other hosted tracker providers and hosted Codex credential integration,
-other canonical graph domains, collaborative review feedback
-and deployed Yjs/Web PubSub qualification; native
+other canonical graph domains and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
 delivery and recovery parity; AWS extraction and full data/identity migration; backup,
 resilience and capacity rehearsals; and controlled release operations.
@@ -1027,6 +1026,37 @@ omits question rooms and preserves the submitted answer on the gate.
 Update the API, private controller, worker gateway and Yjs host together
 before enabling edits. No SQL migration or new worker permission is needed.
 Keep the matching startup profile available for in-flight saves and answers.
+
+### Hosted review feedback
+
+When a pending hosted validation, walking skeleton or batch review offers
+**Request changes**, contributors can edit its feedback together. Each
+`intent-review-{intentId}-{humanTaskId}` room has its own `feedback` text.
+Stage reviews use the pinned stage edit policy. Section reviews use the
+same affected stages as their decision, with `edit` permission on each.
+Viewers can follow edits. Submitting a decision still requires decision
+rights. Section mode choices have no feedback editor.
+
+The dashboard waits for sync and restores the PostgreSQL backup only into
+an untouched room. A newer Yjs checkpoint wins, including an intentional
+clear. After a local edit the dashboard flushes Yjs, reads the merged text
+and sends `{ "feedback": "..." }` to the [gate draft PUT](#hosted-question-drafts-and-answer-recovery).
+An empty string clears the backup. The text must fit a 64 KiB JSON
+request-changes answer. An eligible pending gate returns `draftFeedback`,
+initially `null`. Omission keeps older hosts on their existing Yjs path.
+
+A listener restart preserves the pending gate. Saving feedback never wakes
+the worker. Only the submitted answer supplies revision guidance. A stage
+approval can also include guidance. Approving a skeleton or batch discards
+its unsubmitted feedback. A revision receives a new gate and room.
+Submission, cancellation and rewind retire affected drafts and fence late
+writes. The same cleanup timer retries retired review checkpoints, and
+portable history excludes unsubmitted feedback.
+
+Upgrade the dashboard, API, Yjs service, private controller and worker
+gateway together before enabling feedback backups. Existing open reviews
+with matching evidence can resume without a schema migration or additional
+worker permissions.
 
 ### Hosted intent and gate attachments
 
@@ -1985,8 +2015,9 @@ under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
   choice. Only space owners can override, with a nonempty reason of at most
   300 characters. Optional steering commits with the answer and its signal.
   [Files on answers](#hosted-intent-and-gate-attachments) require the hosted
-  startup profile and a compatible run. Only structured worker questions
-  support the separate [draft PUT](#hosted-question-drafts-and-answer-recovery).
+  startup profile and a compatible run. The separate draft PUT accepts
+  [structured answers](#hosted-question-drafts-and-answer-recovery) and
+  [review feedback](#hosted-review-feedback).
 - `artifacts/{artifactId}/quorum-edit` accepts a change description for a
   current document while the execution is parked or inactive. The request
   captures the logical key, document versions and downstream closure.
