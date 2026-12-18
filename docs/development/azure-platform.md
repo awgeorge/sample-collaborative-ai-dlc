@@ -42,7 +42,7 @@ The existing AWS durable host and its step names/order remain in place.
 | Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Hosted Quorum planning and rewriting, remaining graph mutations and runtime enrichment remain unported                |
 | Stored history          | Existing detail, transcript, audit and composer-history contracts; shared DTO allowlists, captured completion/delivery evidence and session-scoped UI caches                                | Native workspace export and live Git/tracker status refresh remain unported; execution controls stay disabled         |
 | Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Hosted startup requires a registered, selectable release                                                              |
-| Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration and hosted publication remain unimplemented                                             |
+| Release registry        | Local and hosted bundle publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                              | Upstream import orchestration and live qualification remain open                                                      |
 | Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion and hosted intent transfers, message claims and abandoned-file cleanup                                  | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
 | Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                           |
@@ -641,11 +641,11 @@ authorization and mutation, artifact versions, Blob integrity, consent
 replay/refusal and collaboration ownership/checkpoint recovery.
 
 SQL migrations are ordered and checksum-verified. Startup only verifies the
-expected history; it never applies a migration automatically. The original
-schema is retained as migration 1, followed by separate catalog, discussion,
-history-receipt, role-claim, artifact-identity, discussion-file, identity-profile
-and space-stage-policy migrations through version 9. Packaging includes each
-reviewed migration alongside the service.
+expected history and never applies a migration automatically. Packaging
+includes each reviewed migration alongside the service. Use the
+[hosted bootstrap](#hosted-database-bootstrap-and-methodology-seeding)
+for an approved Azure installation. Local migration commands retain their
+loopback restrictions.
 
 `test:azure-infra` copies a fixed set of files into a disposable directory,
 substitutes a local Terraform backend there and runs a mocked foundation
@@ -772,6 +772,81 @@ particular, the custom-container session proof must establish that:
 No live-cloud, paid-inference, deployment, migration or full-platform
 acceptance is implied by the local suite.
 
+### Hosted database bootstrap and methodology seeding
+
+Use `npm run azure:bootstrap` from a trusted checkout on the private runner.
+The two stages have independent approvals and identities. Both commands
+below produce **offline previews**. They need the named Terraform output
+and, for seeding, the reviewed importer bundle. Neither preview obtains
+a token or contacts the deployment.
+
+```bash
+npm run azure:bootstrap -- schema --binding bootstrap.json
+npm run azure:bootstrap -- seed --binding bootstrap.json --file reviewed-bundle.json
+```
+
+**Configure the foundation.** Leave `platform_bootstrap` unset to keep
+automated bootstrap disabled. For an approved deployment, set
+`postgres_admin_type = "ServicePrincipal"` and provide the corresponding
+`postgres_admin_name` and `postgres_admin_object_id`. Set
+`platform_bootstrap.admin_client_id` to that administrator's application ID.
+Set `platform_bootstrap.publisher.client_id` and `.object_id` to the application
+and service principal IDs of a separate federated methodology publisher.
+Keep both identities separate from runtime, deployment, image publication
+and drain identities.
+
+Save only `terraform -chdir=infra/azure output -json platform_bootstrap` as
+`bootstrap.json`. Refresh it after adding managed hosts or drain verifiers.
+Terraform provisions a custom Blob role on the existing `artifacts` container.
+Its [path condition](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples)
+limits reads, writes and deletes to the catalog prefix. Delete access supports
+cleanup of losing concurrent uploads. Verify the effective boundary in Azure,
+including denial outside that prefix, before allowing publication.
+
+**Review and apply.** Use these protected operator settings separately for
+each stage. Keep admission closed and run schema work in a drained window.
+Review the target, migrations, guards and grants for `schema`, or the target,
+bundle digest, source, closure and compatibility report for `seed`.
+Append `--apply` to the same command only after approval. Changes to the
+binding or reviewed inputs require a new preview and approval.
+
+| Setting                                       | Source                                                                                                                       |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` | Exact `tenant_id` and `subscription_id` from the named binding.                                                              |
+| `AZURE_CLIENT_ID`                             | `admin.client_id` for `schema` or `publisher.client_id` for `seed`.                                                          |
+| `AZURE_FEDERATED_TOKEN_FILE`                  | Runner-provided assertion file for that identity. Keep assertion contents out of configuration, logs and receipts.           |
+| `AZURE_BOOTSTRAP_APPROVED_SHA256`             | Independently approved top-level `sha256` of this stage's preview. Keep this separate from worker release and npm approvals. |
+
+1. **Schema.** The administrator connects to `postgres` to verify its own
+   [Entra mapping](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/how-to-manage-azure-ad-users)
+   and bind service logins by object ID. A conflicting name, tenant, object ID
+   or administrator role blocks the operation. It then applies the ordered,
+   checksum-pinned migrations to `aidlc`. The grant transaction installs the
+   guards for configured drain identities. First installation closes intent
+   admission. Repeating setup preserves its stored state.
+2. **Permissions.** Bootstrap grants database connect, schema usage and
+   schema-history reads to the listed logins. It grants the verifier and
+   dashboard admission permissions described in the
+   [maintenance guide](#hosted-intent-drain-activation-and-rollback).
+   The seed login receives read and insert access to `catalog_objects` and
+   `catalog_releases`. Unexpected application table access blocks seeding.
+   Grant application-specific data access separately to the individual host
+   roles before starting services. Bootstrap does not infer application grants
+   or revoke existing privileges.
+3. **Seed.** The publisher checks the schema, writes immutable objects,
+   publishes the database marker last and reads the manifest back. Save
+   the receipt. Register and approve the release through the
+   [administrator workflow](#release-registry-and-read-only-selection)
+   before selecting it for a hosted intent. Seeding never changes channels,
+   certifies a methodology or starts execution.
+
+**Interrupted operations.** Principal creation, migration and grants have
+separate commit boundaries. Inspect the database after an uncertain result.
+For a failed publication, check the marker and object references. An upload
+can leave unreferenced bytes. Retry with the same approved inputs to reuse
+matching records. Never replace a conflicting digest or remove a referenced
+object to force a retry.
+
 ## Remaining implementation
 
 M0's complete semantic query/workload catalog and managed runtime/replay
@@ -785,7 +860,7 @@ catalog authoring/semantic-preview routes.
 It returns `501` for unported routes. The separate consent broker supplies only its explicitly
 registered personal authorization routes.
 
-Remaining work includes remaining REST/graph migration, hosted release import/publication,
+Remaining work includes remaining REST/graph migration, automated upstream methodology import,
 other hosted tracker providers and hosted Codex credential integration,
 other canonical graph domains and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -1945,8 +2020,10 @@ isolate the controller, gateway and broker. The instance limit
 applies to each site. The hub supports 1–16 partitions and defaults to
 four. Retain `intent_host_bootstrap` for the next pass. Its values contain
 only hostnames and the hub account name. Use the names and object IDs in
-`intent_database_principals` for separate PostgreSQL Entra provisioning
-and scoped grants. Terraform does not run migrations or grant SQL access.
+`intent_database_principals` for PostgreSQL Entra provisioning and
+scoped grants. The [bootstrap command](#hosted-database-bootstrap-and-methodology-seeding)
+can map these identities from its own named output. Terraform does not run
+migrations or grant SQL access.
 
 **Second pass.** Retain `intent_host`. Set `intent_private_endpoints` from
 the matching bootstrap field. Use the returned `controller_hostname` and
@@ -2093,8 +2170,8 @@ in protected environments. The workflow never applies Terraform.
    and import owned resources first. Never replace missing history or queues
    with empty resources to pass verification.
 2. In a drained maintenance window, after the ordinary schema migrations,
-   have the schema owner run `infra/azure/intent-drain.sql` on the dedicated
-   database. This optional install is separate from ZIP migrations. It starts
+   install `infra/azure/intent-drain.sql` on the dedicated database through
+   the hosted bootstrap or directly as schema owner. This optional install is separate from ZIP migrations. It starts
    closed and preserves admission on repeat installation. Map the verifier
    principal to the exact `intent_drain.database_user` with database connect,
    schema usage, SELECT on `aidlc_schema`, `intent_admission` and
@@ -3294,7 +3371,7 @@ session-scoped query cache.
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind, GitHub branch integration, PR delivery, merge tracking, cleanup and GitHub Issues synchronization, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
 | Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, GitHub App permissions, issue import and delivery, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, automated upstream methodology import, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
@@ -3408,13 +3485,14 @@ The channels response reports `publicationMode: operator-bundle`. Its
 profile. Changing a channel alone never enables execution. The release list
 keeps hosted test actions disabled.
 
-Upstream fetching, bundle construction and hosted seeding are not automated by
-this provider. The storage boundary
+Use [hosted seeding](#hosted-database-bootstrap-and-methodology-seeding) to
+publish a reviewed bundle to Azure. Upstream fetching and bundle construction
+remain separate from this provider. The storage boundary
 `createPostgresLibrary(...).repository.publishReleaseBundle({ bundle, publishedBy })`
 accepts a reviewed importer bundle, publishes immutable objects first and its
 database marker last. It does not fetch source repositories, register a release
-or call a model. Its local exercise uses repository fixtures, PostgreSQL and
-Azurite; no user database was migrated or seeded.
+or call a model. Local coverage uses repository fixtures, PostgreSQL and
+Azurite with simulated Entra mapping functions.
 
 ### Offline operator publication
 
