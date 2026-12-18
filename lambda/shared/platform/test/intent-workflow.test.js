@@ -255,8 +255,8 @@ it('does not repeat a consumed approval after a lost receipt acknowledgement', a
   await f.answer('approve');
   const activities = {
     ...f.activities,
-    recordStageApproval: async (input) => {
-      await f.activities.recordStageApproval(input);
+    resumeHumanTask: async (input) => {
+      await f.activities.resumeHumanTask(input);
       throw new Error('lost reply');
     },
   };

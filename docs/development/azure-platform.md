@@ -156,7 +156,9 @@ are refused. Current space membership, stage policy and the role claims that
 determine fallback permissions stay fenced through the database transaction.
 Content history, downstream stale markers, event hints and parked-run steering
 commit together; a failed outbox write rolls them all back. Verification is
-metadata-only and remains possible during an active run.
+metadata-only and remains possible during an active run. While an answered
+gate awaits consumption, evidence-changing edits and verification return
+HTTP 409 (`gate_resume_pending`). Retry after refreshing the execution.
 
 Artifact Yjs rooms use the same current stage decision rules. The PostgreSQL
 host checks permissions on incoming and outgoing document/presence frames,
@@ -1014,10 +1016,15 @@ The first consumption marks the task and clears its linear wait atomically.
 Retries return the same gate without rewriting the execution. Changed owners
 and replaced waits fail the condition. Lane gates preserve the execution's
 other waits. A parked question keeps its stage and conversation intact until
-the worker resumes. Consuming an answer grants no stage approval.
+the worker resumes.
 
-After consuming an evaluated validation, the host calls
-`controllerActivities.recordStageApproval` with the captured `projectId`,
+For evaluated validation gates, the intent controller supplies the captured
+`attempt` to `resumeHumanTask`. It checks evidence and records the decision in
+the same transaction as consumption. A stale approval fails the run without
+issuing a receipt. Restart the stage for fresh review. Replay also handles
+previously consumed answers without a receipt. Without an attempt, consumption
+alone grants no approval. Older callers can still follow it with
+`controllerActivities.recordStageApproval` using the captured `projectId`,
 `intentId`, `executionId`, `orchestratorRunId`, `stageInstanceId`, `attempt`
 and `humanTaskId`. It reads the saved decision and reviewer, checks the
 successful dispatch and verifies that the evidence still matches the offer.
@@ -2054,7 +2061,7 @@ PDF, DOCX and XLSX inputs and refusal cases. The lock refresh command is in
 
 For a stage review inside a lane, pass `laneGate: true`, `unitSlug` and the
 planner’s `parallelSection` value as `sectionIndex` to `openEngineGate` alongside `validation`. Repeat
-the unit and section on `resumeHumanTask` and `recordStageApproval`. The
+the unit and section on `resumeHumanTask` alongside the captured attempt. The
 controller verifies the stage attempt, callback and exact lane at each step.
 A sibling's output cannot fill a missing deliverable or invalidate the
 reviewed snapshots. Receipts and events identify the lane even when it

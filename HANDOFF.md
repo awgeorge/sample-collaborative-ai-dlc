@@ -282,8 +282,8 @@ Quorum release. Do not reset a sent job or retry an ambiguous redemption.
 The [activity contract](docs/development/azure-platform.md#trusted-controller-activities)
 describes the gate lifecycle and recovery checks. For sequential human validation,
 the trusted host supplies the captured dispatch and the pinned release inputs to
-`openEngineGate`. It consumes the saved answer with `resumeHumanTask`, then calls
-`recordStageApproval`. The controller rechecks the evidence and commits the
+`openEngineGate`. It passes the captured attempt to `resumeHumanTask`. The
+controller rechecks the evidence and commits consumption, the
 approval, any sensor override and their audit events together. A revision writes
 no receipt. Only an approved lesson can proceed to `recordGateLearning`.
 

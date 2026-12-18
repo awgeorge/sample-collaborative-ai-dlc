@@ -246,6 +246,31 @@ export function createHumanTaskRepository({
     await checkEditWindow(db, meta);
     return meta;
   };
+  const approve = async (db, input, gate, stage) => {
+    const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
+    if (
+      gate?.kind !== 'validation' ||
+      !gate.validationEvidenceHash ||
+      !gate.validationOwnerHash ||
+      !isHumanTaskAnswerStatus(gate.status) ||
+      gate.humanTaskId !== humanTaskId ||
+      gate.executionId !== executionId ||
+      gate.orchestratorRunId !== orchestratorRunId ||
+      gate.stageInstanceId !== stageInstanceId ||
+      gate.stageCallbackId != null ||
+      (gate.laneGate
+        ? !sameLane(gate, input)
+        : input.unitSlug != null ||
+          (input.sectionIndex != null && input.sectionIndex !== gate.sectionIndex)) ||
+      !Number.isSafeInteger(attempt) ||
+      attempt < 0 ||
+      gate.stageAttempt !== attempt
+    )
+      throw conditionalFailure('Expected a validation gate for this stage');
+    stage ??= await read(executionId, `STAGE#${stageInstanceId}`, db);
+    if (!matchesAttempt(stage, gate)) throw conditionalFailure('Gate stage attempt changed');
+    return recordStageApproval(db, input, gate, stage, { read, put, clock, ids });
+  };
   const insertGate = async (db, meta, item, park) => {
     if (park && meta.pendingHumanTaskId)
       throw conditionalFailure('Execution is already waiting on another gate');
@@ -610,39 +635,22 @@ export function createHumanTaskRepository({
     },
     async recordStageApproval(input) {
       requireFields(input, [...scopeFields, 'attempt']);
-      const { executionId, humanTaskId, orchestratorRunId, stageInstanceId, attempt } = input;
-      requireIdentifier(stageInstanceId, 'stageInstanceId');
+      requireIdentifier(input.stageInstanceId, 'stageInstanceId');
       return transaction(pool, async (db) => {
         const meta = await lockController(db, input);
-        const gate = await read(executionId, `HUMAN#${humanTaskId}`, db);
+        const gate = await read(input.executionId, 'HUMAN#' + input.humanTaskId, db);
         if (
-          gate?.kind !== 'validation' ||
-          (!gate.laneGate && (meta.status !== 'RUNNING' || meta.pendingHumanTaskId)) ||
-          !gate.validationEvidenceHash ||
-          !gate.validationOwnerHash ||
-          !gate.callbackConsumedAt ||
-          !isHumanTaskAnswerStatus(gate.status) ||
-          gate.humanTaskId !== humanTaskId ||
-          gate.executionId !== executionId ||
-          gate.orchestratorRunId !== orchestratorRunId ||
-          gate.stageInstanceId !== stageInstanceId ||
-          gate.stageCallbackId != null ||
-          (gate.laneGate
-            ? !sameLane(gate, input)
-            : input.unitSlug != null ||
-              (input.sectionIndex != null && input.sectionIndex !== gate.sectionIndex)) ||
-          !Number.isSafeInteger(attempt) ||
-          attempt < 0 ||
-          gate.stageAttempt !== attempt
+          !gate?.callbackConsumedAt ||
+          (!gate.laneGate && (meta.status !== 'RUNNING' || meta.pendingHumanTaskId))
         )
           throw conditionalFailure('Expected a consumed validation gate for this stage');
-        const stage = await read(executionId, `STAGE#${stageInstanceId}`, db);
-        if (!matchesAttempt(stage, gate)) throw conditionalFailure('Gate stage attempt changed');
-        return recordStageApproval(db, input, gate, stage, { read, put, clock, ids });
+        const decision = await approve(db, input, gate);
+        if (!decision) throw conditionalFailure('Reviewed evidence changed');
+        return decision;
       });
     },
     async resumeHumanTask(input) {
-      requireFields(input, [...scopeFields, 'stageCallbackId']);
+      requireFields(input, [...scopeFields, 'stageCallbackId', 'attempt']);
       const { executionId, humanTaskId, orchestratorRunId } = input;
       return transaction(pool, async (db) => {
         const meta = await lockController(db, input);
@@ -659,8 +667,9 @@ export function createHumanTaskRepository({
           !humanTaskMatchesOwner({ ...input, task: gate })
         )
           throw conditionalFailure();
+        let stage;
         if (gate.stageCallbackId || gate.stageAttempt != null) {
-          const stage = await read(executionId, `STAGE#${gate.stageInstanceId}`, db);
+          stage = await read(executionId, `STAGE#${gate.stageInstanceId}`, db);
           if (
             gate.stageCallbackId &&
             (!ownsQuestion(stage, gate) || stage.state !== 'WAITING_FOR_HUMAN')
@@ -678,7 +687,14 @@ export function createHumanTaskRepository({
         }
         if (gate.status === 'pending') return { pending: true };
         if (!isHumanTaskAnswerStatus(gate.status) || !gate.answeredAt) throw conditionalFailure();
-        if (gate.callbackConsumedAt) return { gate };
+        // The intent controller supplies the pinned attempt. Commit its receipt and
+        // consumption together, including on replay of an older consumed answer.
+        const result = { gate };
+        if (input.attempt !== undefined) {
+          result.decision = await approve(db, input, gate, stage);
+          if (!result.decision) return { staleApproval: true };
+        }
+        if (gate.callbackConsumedAt) return result;
         if (gate.batchEvidenceHash) {
           const decision = await batchDecision(db, meta, gate);
           if (!decision) throw conditionalFailure('Reviewed batch evidence changed');
@@ -698,7 +714,7 @@ export function createHumanTaskRepository({
             pendingHumanTaskId: null,
             resumeRequired: null,
           });
-        return { gate: await put(db, { ...gate, callbackConsumedAt: clock() }) };
+        return { ...result, gate: await put(db, { ...gate, callbackConsumedAt: clock() }) };
       });
     },
   };

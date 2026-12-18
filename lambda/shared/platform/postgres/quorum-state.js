@@ -1,3 +1,4 @@
+import { HUMAN_TASK_ANSWER_STATUSES } from '../../v2-process-keys.js';
 import { activeQuorumEdit, editBlockReason } from '../../artifact-impact.js';
 import { QUORUM_PHASE_HOURS } from '../../quorum-edit-timing.js';
 import {
@@ -20,12 +21,35 @@ export async function checkEditWindow(db, meta, { editing = false } = {}) {
       'Wait for the stage to park or finish before editing',
       409,
     );
+  if (editing) await checkPendingResume(db, meta);
   if (activeQuorumEdit(rows))
     throw new PlatformError(
       'quorum_edit_active',
       'A Quorum edit is in progress for this intent',
       409,
     );
+}
+
+export async function checkPendingResume(db, meta) {
+  // An answered wait can still be parked while its signal is in flight.
+  // Starting an edit here would block consumption of that saved answer.
+  if (['WAITING', 'RUNNING'].includes(meta.status)) {
+    const pending = await db.query(
+      `SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'HUMAN#%'
+               AND data->>'status'=ANY($2::text[]) AND data->>'callbackConsumedAt' IS NULL
+               AND (data->>'humanTaskId'=$3 OR
+                    (data->>'orchestratorRunId'=$4 AND data->>'laneGate'='true'))
+             LIMIT 1`,
+      [
+        meta.executionId,
+        HUMAN_TASK_ANSWER_STATUSES,
+        meta.pendingHumanTaskId,
+        meta.orchestratorRunId,
+      ],
+    );
+    if (pending.rowCount)
+      throw new PlatformError('gate_resume_pending', 'A gate answer is waiting to resume', 409);
+  }
 }
 
 // Recovery after a missed wake-up. This is only a shortlist. The activity

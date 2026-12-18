@@ -8,7 +8,6 @@ import { sanitizePlan } from '../../quorum-edit.js';
 import {
   buildQuorumEditRow,
   executionTypeStateIndex,
-  HUMAN_TASK_ANSWER_STATUSES,
   quorumEditKey,
 } from '../../v2-process-keys.js';
 import { canonicalJson } from '../../workflow-checkpoint.js';
@@ -290,29 +289,6 @@ export function createQuorumEdits({
         const { meta } = editor;
         await checkEditWindow(db, meta, { editing: true });
         if (meta.intentId !== scope.intentId) throw conditionalFailure();
-        // An answered wait can still be parked while its signal is in flight.
-        // Starting an edit here would block consumption of that saved answer.
-        if (meta.status === 'WAITING') {
-          const pending = await db.query(
-            `SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'HUMAN#%'
-               AND data->>'status'=ANY($2::text[]) AND data->>'callbackConsumedAt' IS NULL
-               AND (data->>'humanTaskId'=$3 OR
-                    (data->>'orchestratorRunId'=$4 AND data->>'laneGate'='true'))
-             LIMIT 1`,
-            [
-              scope.intentId,
-              HUMAN_TASK_ANSWER_STATUSES,
-              meta.pendingHumanTaskId,
-              meta.orchestratorRunId,
-            ],
-          );
-          if (pending.rowCount)
-            throw new PlatformError(
-              'gate_resume_pending',
-              'A gate answer is waiting to resume',
-              409,
-            );
-        }
         const { head, reference, hash } = await snapshot(db, scope, artifactId);
         await authorizeHeads(db, editor, [head]);
         const now = clock();

@@ -900,6 +900,63 @@ async function openQuestion() {
   return editorFor(f, humanTaskId);
 }
 
+it('fences edits and verification between approval and atomic receipt consumption', async () => {
+  const f = await hostedRun();
+  await f.step();
+  await f.step();
+  const doc = await platform.knowledge.createArtifact(
+    f.scope,
+    artifact('draft', f.worker().stageInstanceId),
+  );
+  expect(await f.complete()).toEqual({ state: 'WAITING' });
+  const { pendingHumanTaskId } = await platform.execution.getExecution(f.scope.intentId);
+  const review = editorFor(f, pendingHumanTaskId);
+  expect(
+    (await f.call(review.path + '/answer', 'POST', { answer: { decision: 'approve' } })).status,
+  ).toBe(200);
+  const path = f.resource + '/artifacts/' + encodeURIComponent(doc.logicalKey);
+  const edit = {
+    content: '# Updated',
+    ifEditRevision: null,
+    collaborationEpoch: doc.collaborationEpoch,
+  };
+  const conflict = { status: 409, body: { code: 'gate_resume_pending' } };
+  expect(await api(owner)(path + '/content', 'PUT', edit)).toMatchObject(conflict);
+  expect(await api(owner)(path + '/verify', 'POST', { note: 'Reviewed' })).toMatchObject(conflict);
+  expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+  expect(await f.step()).toEqual({ state: 'SUCCEEDED' });
+  expect(await platform.execution.listReceipts(f.scope.intentId)).toMatchObject([
+    { kind: 'stage-approval', humanTaskId: pendingHumanTaskId },
+  ]);
+});
+
+it.each([false, true])(
+  'fails recoverably on stale approved evidence (previously consumed %s)',
+  async (consumed) => {
+    const f = await openReview();
+    const { intentId, projectId, orchestratorRunId } = f.scope;
+    expect(
+      (await f.call(f.path + '/answer', 'POST', { answer: { decision: 'approve' } })).status,
+    ).toBe(200);
+    const { stageInstanceId } = f.worker();
+    if (consumed)
+      await platform.controllerActivities.resumeHumanTask({
+        projectId,
+        intentId,
+        executionId: intentId,
+        orchestratorRunId,
+        stageInstanceId,
+        humanTaskId: f.humanTaskId,
+      });
+    await platform.knowledge.createArtifact(f.scope, artifact('late', stageInstanceId));
+    expect(await f.step()).toEqual({ state: 'FAILED' });
+    expect(await f.step()).toEqual({ state: 'FAILED' });
+    expect(Boolean((await f.read()).callbackConsumedAt)).toBe(consumed);
+    expect(await platform.execution.listReceipts(intentId)).toHaveLength(0);
+    expect((await f.post('cancel')).status).toBe(200);
+  },
+);
+
 it('backs up only pending review text without deciding, sending guidance or waking a worker', async () => {
   const f = await openReview();
   const detail = async () =>

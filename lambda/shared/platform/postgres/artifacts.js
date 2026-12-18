@@ -19,7 +19,7 @@ import { htmlArtifactRefusal } from '../../html-artifact.js';
 import { VERSIONED_RELATIONSHIP_EDGES } from '../../artifact-relations.js';
 import { applyQuorumDocuments } from './quorum-documents.js';
 import { createQuorumEdits } from './quorum-edits.js';
-import { checkEditWindow } from './quorum-state.js';
+import { checkEditWindow, checkPendingResume } from './quorum-state.js';
 import { lockReviewer, requireStageAccess } from './stage-decisions.js';
 import { buildEventRow, buildSteeringRow } from '../../v2-process-keys.js';
 import { mapSteering } from '../../intent-dto.js';
@@ -368,6 +368,7 @@ export function createPostgresArtifactRepository(
     const editor = await lockEditor(db, scope, actor);
     const { meta } = editor;
     if (editing) await checkEditWindow(db, meta, { editing: true });
+    else await checkPendingResume(db, meta);
     const all = await entries(db, scope);
     const head = currentHead(all, scope, artifactId);
     await authorizeHeads(db, editor, [head]);

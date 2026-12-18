@@ -10,7 +10,8 @@ import { buildGateOptions } from '../../workflow-decisions.js';
 import { conditionalFailure } from '../contracts.js';
 import { readValidationEvidence } from './validation-evidence.js';
 
-// Called under the execution lock. The consumed task is the only source of
+// Called under the execution lock. A stale digest returns null before any write.
+// The answered task is the only source of
 // reviewer identity, approval choice, override reason and learning disposition.
 export async function recordStageApproval(db, input, gate, stage, { read, put, clock, ids }) {
   const { executionId, stageInstanceId, attempt, humanTaskId } = input;
@@ -44,8 +45,7 @@ export async function recordStageApproval(db, input, gate, stage, { read, put, c
     return result;
   }
   const evidence = await readValidationEvidence(db, input, stage);
-  if (evidence.hash !== gate.validationEvidenceHash)
-    throw conditionalFailure('Reviewed evidence changed');
+  if (evidence.hash !== gate.validationEvidenceHash) return null;
 
   const now = clock();
   const receipt = (fields) =>

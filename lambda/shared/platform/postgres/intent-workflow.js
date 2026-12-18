@@ -755,12 +755,24 @@ export function createIntentWorkflowRepository({
         );
       }
     }
-    const { attempt: _attempt, ...task } = gate ?? question;
+    const task = gate ?? question;
     const answer = await activities.resumeHumanTask(task);
     if (answer.pending) return task.unitSlug ? running : waiting;
+    if (answer.staleApproval)
+      return current(
+        scope,
+        (context) =>
+          context.cursor.callback === validation.stageCallbackId
+            ? sections.failed(
+                context,
+                'Reviewed evidence changed. Restart the stage for a new review.',
+              )
+            : running,
+        validation.stageCallbackId,
+      );
     let revise = false;
     if (gate) {
-      const decision = await activities.recordStageApproval(gate);
+      const { decision } = answer;
       if (!decision.ok) {
         if (decision.reason !== 'request-changes') throw conditionalFailure();
         revise = true;
