@@ -12,6 +12,7 @@ import {
 import {
   checkDocumentation,
   supportedCheckProfile,
+  npmProfile,
   packageMetadata,
   checkSources,
   UnsupportedCheck,
@@ -96,7 +97,12 @@ export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
   const original = files(seed, prefix);
   const sources = [];
   const diff = { added: 0, modified: 0, deleted: 0 };
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  // Preserve a BOM when hashing the exact npm lockfile bytes. The workspace
+  // reader also keeps the BOM, so both preview and verification see the same input.
+  const decoder = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: binding.checks === npmProfile,
+  });
   for (const [name, file] of current) {
     const before = original.get(name);
     if (!before) diff.added++;

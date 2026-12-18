@@ -54,8 +54,8 @@ const metadata = ['name', 'version', 'license', 'engines', 'dependencies', 'devD
 // Accept the flat npm v3 graph only. Never resolve a range from a registry.
 // The root declarations must identify the same pinned release as the lock.
 export function npmDependencies(manifestText, lockText) {
-  const manifest = JSON.parse(manifestText);
-  const lock = JSON.parse(lockText);
+  const manifest = JSON.parse(manifestText.replace(/^\uFEFF/, ''));
+  const lock = JSON.parse(lockText.replace(/^\uFEFF/, ''));
   requireFields(manifest, [
     ...metadata,
     'description',

@@ -1,3 +1,4 @@
+import { checkProject } from '../intent-github-objects.js';
 import { expect, it } from 'vitest';
 import { checkSources, digest, npmProfile, UnsupportedCheck } from '../intent-checks.js';
 import { runIntentChecks } from '../../../agentcore/intent-check.js';
@@ -87,10 +88,21 @@ it.each([
   const files = { ...npmProject(['strip-ansi']).files(), ...Object.fromEntries(project) };
   files['src/service.ts'] = `import "${name}";`;
   expect(await check(files)).toEqual({ status: 'build_failed', tests: 0 });
-  // Suppressing a diagnostic does not expand the guest module loader.
-  files['test/service.test.ts'] = `// @ts-ignore
-      import "${name}";
-      export function testAccess(){return true;}`;
-  files['src/service.ts'] = 'export const n=1;';
-  expect(await check(files)).toMatchObject({ status: 'test_failed', tests: 0 });
+  // This module is not loaded by the test. The build must still fail.
+  files['src/service.ts'] = `// @ts-ignore\nimport "${name}";`;
+  expect(await check(files)).toEqual({ status: 'build_failed', tests: 0 });
+});
+
+it('binds receipts to the original lock bytes including a UTF-8 BOM', () => {
+  const files = libraryProject();
+  const lock = '\uFEFF' + files['package-lock.json'];
+  files['package-lock.json'] = lock;
+  const entries = Object.entries(files).map(([name, content]) => [
+    'workspace/' + name,
+    'file',
+    Buffer.from(content).toString('base64'),
+  ]);
+  const report = checkProject({ checks: npmProfile, repo: 'sample/service' }, false, { entries });
+  expect(report.lockSha256).toEqual(digest(Buffer.from(lock)));
+  expect(report.lockSha256).not.toEqual(digest(lock.slice(1)));
 });

@@ -46,6 +46,9 @@ function build(sources, profile) {
       }
     }
   }
+  // A diagnostic suppression in an untested file must never authorize an
+  // undeclared import. Keep this policy independent of TypeScript errors.
+  let unsupportedImport = false;
   const program = ts.createProgram(
     roots,
     {
@@ -65,7 +68,10 @@ function build(sources, profile) {
         resolveModuleNames: (names, base) =>
           names.map((name) => {
             const id = resolve(base, name);
-            if (!id) return;
+            if (!id) {
+              unsupportedImport = true;
+              return;
+            }
             const library = id.startsWith('npm/');
             const resolvedFileName = id.slice(0, -3) + (library ? '.d.ts' : '.ts');
             if (files.has(resolvedFileName))
@@ -74,6 +80,7 @@ function build(sources, profile) {
                 extension: library ? ts.Extension.Dts : ts.Extension.Ts,
                 isExternalLibraryImport: library,
               };
+            unsupportedImport = true;
           }),
       }),
       getSourceFile: (name, version) =>
@@ -88,7 +95,7 @@ function build(sources, profile) {
       writeFile: (name, code) => modules.set(name, code),
     },
   );
-  if (program.emit().emitSkipped || modules.size !== roots.length) return;
+  if (program.emit().emitSkipped || unsupportedImport || modules.size !== roots.length) return;
   const checker = program.getTypeChecker();
   for (const name of roots.filter((n) => n.startsWith('test/'))) {
     const source = program.getSourceFile(name);
