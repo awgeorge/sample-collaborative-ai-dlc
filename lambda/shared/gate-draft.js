@@ -40,10 +40,33 @@ export const validGateDraft = (data, questionCount) => {
   return { draft };
 };
 
-// An unsubmitted answer is editor state. It must not become part of a
-// completed gate or be visible to the worker that asked the question.
+// Only authenticated worker questions or evaluated controller reviews
+// have collaborative editor state. A section mode choice never does.
+export function gateDocumentKind(gate) {
+  if (gate.kind === 'question' && gate.stageCallbackId) return 'sq';
+  if (
+    Array.isArray(gate.options) &&
+    gate.options.includes('request-changes') &&
+    ((gate.kind === 'validation' &&
+      gate.validationEvidenceHash &&
+      gate.validationOwnerHash &&
+      gate.stageAttempt != null) ||
+      (gate.kind === 'approval' && gate.batchEvidenceHash))
+  )
+    return 'review';
+  return null;
+}
+
+// Only a submitted decision belongs on a completed gate or in worker reads.
 export function withoutGateDraft(task) {
-  if (!task || !Object.hasOwn(task, 'draftAnswer')) return task;
-  const { draftAnswer: _draft, draftSavedBy: _author, draftSavedAt: _time, ...gate } = task;
+  if (!task || (!Object.hasOwn(task, 'draftAnswer') && !Object.hasOwn(task, 'draftFeedback')))
+    return task;
+  const {
+    draftAnswer: _draft,
+    draftFeedback: _feedback,
+    draftSavedBy: _author,
+    draftSavedAt: _time,
+    ...gate
+  } = task;
   return gate;
 }

@@ -1,22 +1,5 @@
-import { withoutGateDraft } from '../../gate-draft.js';
+import { gateDocumentKind, withoutGateDraft } from '../../gate-draft.js';
 import { PlatformError } from '../contracts.js';
-
-// Only authenticated worker questions or evaluated controller reviews
-// have collaborative editor state. A section mode choice never does.
-export function gateDocumentKind(gate) {
-  if (gate.kind === 'question' && gate.stageCallbackId) return 'sq';
-  if (
-    Array.isArray(gate.options) &&
-    gate.options.includes('request-changes') &&
-    ((gate.kind === 'validation' &&
-      gate.validationEvidenceHash &&
-      gate.validationOwnerHash &&
-      gate.stageAttempt != null) ||
-      (gate.kind === 'approval' && gate.batchEvidenceHash))
-  )
-    return 'review';
-  return null;
-}
 
 // Retire exactly one document in the answer / cancellation / rewind
 // transaction. The scope row serializes even a first claim with no lease

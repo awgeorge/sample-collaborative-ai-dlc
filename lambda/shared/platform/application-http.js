@@ -1,4 +1,3 @@
-import { mapHumanTask } from '../intent-detail-dto.js';
 import { MAX_ATTACHMENT_BYTES } from '../intent-attachment-keys.js';
 import { randomUUID } from 'node:crypto';
 import { mapIntent, mapSteering } from '../intent-dto.js';
@@ -19,7 +18,11 @@ import { createReleaseHttp, releaseHttpError } from './release-http.js';
 import { createAdminUsersHttp } from './admin-users-http.js';
 import { createWorkflowHttp } from './workflow-http.js';
 import { createArtifactHttp } from './artifact-http.js';
-import { createIntentReadHttp, storedIntentCapabilities } from './intent-read-http.js';
+import {
+  createIntentReadHttp,
+  mapStoredGate,
+  storedIntentCapabilities,
+} from './intent-read-http.js';
 
 const segment = (value) => {
   try {
@@ -410,7 +413,7 @@ export function createApplicationHttp({
         userId: user.userId,
         input: await readHttpJson(request, 400 * 1024),
       });
-      return result(mapHumanTask(gate));
+      return result(mapStoredGate(gate, true));
     }
     const workflowAction =
       method === 'POST' &&

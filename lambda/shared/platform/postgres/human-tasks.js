@@ -1,5 +1,6 @@
-import { validGateDraft } from '../../gate-draft.js';
-import { gateDocumentKind, retireGateDraft } from './gate-documents.js';
+import { GATE_ANSWER_MAX_BYTES, gateAnswerBytes } from '../../gate-answer.js';
+import { gateDocumentKind, validGateDraft } from '../../gate-draft.js';
+import { retireGateDraft } from './gate-documents.js';
 import { commitGateFiles } from './intent-gate-files.js';
 import { stageFor } from './intent-cursor.js';
 import {
@@ -180,6 +181,19 @@ async function draftTarget(db, read, meta, humanTaskId, kind) {
   if (!Array.isArray(questions) || !questions.length)
     throw new PlatformError('gate_not_question', 'Only structured questions have draft answers');
   return { gate, questions };
+}
+
+function checkedFeedback(input) {
+  requireFields(input, ['feedback']);
+  const { feedback } = input;
+  if (
+    typeof feedback !== 'string' ||
+    !feedback.isWellFormed() ||
+    feedback.includes('\0') ||
+    gateAnswerBytes({ decision: 'request-changes', feedback }) > GATE_ANSWER_MAX_BYTES
+  )
+    throw new PlatformError('invalid_gate_draft', 'Expected feedback within the gate answer limit');
+  return feedback;
 }
 
 function checkedDraft(input, questions) {
@@ -398,18 +412,22 @@ export function createHumanTaskRepository({
           meta.intentRoute !== intentLaunch.route ||
           meta.intentOAuthClientId !== intentLaunch.oauthClientId
         )
-          throw conditionalFailure('The question belongs to another host');
-        const { gate, questions } = await draftTarget(db, read, meta, humanTaskId, 'sq');
+          throw conditionalFailure('The gate belongs to another host');
+        const kind = input?.feedback !== undefined ? 'review' : 'sq';
+        const { gate, questions } = await draftTarget(db, read, meta, humanTaskId, kind);
         await requireStageAccess(
           db,
           { library, roles },
           { ...reviewer, meta },
           [gate.stageInstanceId],
-          null,
+          gate.batchEvidenceHash ? gate : null,
           'edit',
         );
-        const draftAnswer = checkedDraft(input, questions);
-        return put(db, { ...gate, draftAnswer, draftSavedBy: userId, draftSavedAt: clock() });
+        const draft =
+          kind === 'review'
+            ? { draftFeedback: checkedFeedback(input) }
+            : { draftAnswer: checkedDraft(input, questions) };
+        return put(db, { ...gate, ...draft, draftSavedBy: userId, draftSavedAt: clock() });
       });
     },
     async answerHumanTask(input, review) {

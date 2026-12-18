@@ -490,7 +490,10 @@ export function validateHistoryBundle(bundle) {
   for (const row of d.processRecords) {
     equal(row.data?.executionId, row.execution_id, 'process scope');
     equal(row.data?.sk, row.record_key, 'process record key');
-    if (row.record_key.startsWith('HUMAN#') && row.data.draftAnswer != null)
+    if (
+      row.record_key.startsWith('HUMAN#') &&
+      (row.data.draftAnswer != null || row.data.draftFeedback != null)
+    )
       fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     // A hosted file carries a deployment-local Blob reference or a cleanup
     // reservation. Reject individual pins even in an incomplete bundle.

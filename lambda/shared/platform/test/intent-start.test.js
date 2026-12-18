@@ -797,6 +797,64 @@ async function openQuestion() {
   return editorFor(f, humanTaskId);
 }
 
+it('backs up only pending review text without deciding, sending guidance or waking a worker', async () => {
+  const f = await openReview();
+  const detail = async () =>
+    (await f.call(f.resource)).body.gates.find((g) => g.humanTaskId === f.humanTaskId);
+  const signals = await f.signals();
+  expect(await detail()).toMatchObject({ draftFeedback: null, status: 'pending' });
+  const input = { feedback: 'First draft' };
+  expect((await f.save(input, api(other))).status).toBe(403);
+  expect((await f.save(input, api(f.userId, false))).status).toBe(501);
+  expect((await f.save(input)).body).toMatchObject({ draftFeedback: input.feedback, answer: null });
+  for (const invalid of [
+    { feedback: null },
+    { feedback: ['text'] },
+    { feedback: 'x\0y' },
+    { feedback: '\ud800' },
+    { feedback: '€'.repeat(22000) },
+    { ...input, decision: 'approve' },
+    { ...input, attachmentIds: [] },
+  ])
+    expect((await f.save(invalid)).status).toBe(400);
+  expect((await f.save(questionDraft('wrong editor'))).status).toBe(409);
+  expect((await detail()).draftFeedback).toBe(input.feedback);
+  expect((await f.save({ feedback: '' }, api(owner))).status).toBe(200);
+  expect(await f.read()).toMatchObject({
+    draftFeedback: '',
+    draftSavedBy: owner,
+    status: 'pending',
+  });
+  expect((await detail()).draftFeedback).toBe('');
+  expect(await f.signals()).toEqual(signals);
+  const answer = { decision: 'request-changes', feedback: 'Submitted revision' };
+  const [submitted, late] = await Promise.all([
+    f.call(f.path + '/answer', 'POST', { status: 'rejected', answer }),
+    f.save({ feedback: 'Racing edit' }),
+  ]);
+  expect(submitted.status).toBe(200);
+  expect([200, 409]).toContain(late.status);
+  expect((await f.save(input)).status).toBe(409);
+  const final = await f.read();
+  expect(final.answer).toEqual(answer);
+  expect(final).not.toHaveProperty('draftFeedback');
+  expect(final).not.toHaveProperty('draftSavedBy');
+  expect(await detail()).not.toHaveProperty('draftFeedback');
+  expect((await f.signals()).filter((s) => s.signal_name === 'human-task-answered')).toHaveLength(
+    1,
+  );
+});
+
+it('discards a cancelled review and rejects late feedback even from its author', async () => {
+  const f = await openReview();
+  const input = { feedback: 'Still deciding' };
+  expect((await f.save(input)).status).toBe(200);
+  expect((await f.post('cancel')).status).toBe(200);
+  expect((await f.save(input)).status).toBe(409);
+  expect(await f.read()).not.toHaveProperty('draftFeedback');
+  expect(await f.read()).toMatchObject({ status: 'superseded' });
+});
+
 it('restores a shared question draft without answering, steering or waking the worker', async () => {
   const f = await openQuestion();
   const input = questionDraft('first');
@@ -897,40 +955,52 @@ it('requires the current question attempt and still fences older gates by callba
   expect((await f.read()).draftAnswer).toEqual(saved);
 });
 
-it('permits a contributor to draft while reserving submission for a decision maker', async () => {
-  const f = await openQuestion();
-  const { projectId } = f.scope;
-  await platform.membership.setStageRoleOverride({
-    spaceId: projectId,
-    actorId: owner,
-    override: true,
-  });
-  const placements = [
-    {
-      stageId: f.dispatch.mock.calls[0][0].stage.stageId,
-      permissions: { decisionMakerRoles: ['product-owner'], contributorRoles: ['developer'] },
-    },
-  ];
-  const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
-  let effectiveRoles = ['developer'];
-  const execution = createPostgresExecutionRepository(pool, {
-    binding: platform.binding,
-    intentLaunch,
-    library: { loadLibrary: async () => ({ workflow }) },
-    roles: {
-      members: async () => [
-        { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
-        { userId: f.userId, membershipRole: 'member', effectiveRoles },
-      ],
-    },
-  });
-  const as = api(f.userId, true, { ...platform, execution });
-  expect((await f.save(questionDraft('partial'), as)).status).toBe(200);
-  expect((await as(f.path + '/answer', 'POST', { answer: 'final' })).status).toBe(403);
-  effectiveRoles = [];
-  expect((await f.save(questionDraft('denied'), as)).status).toBe(403);
-  expect((await f.read()).draftAnswer).toEqual(questionDraft('partial'));
-});
+it.for(['question', 'review'])(
+  'permits %s edits by a contributor while reserving submission for a decision maker',
+  async (kind) => {
+    const review = kind === 'review';
+    const f = await (review ? openReview() : openQuestion());
+    const { projectId } = f.scope;
+    await platform.membership.setStageRoleOverride({
+      spaceId: projectId,
+      actorId: owner,
+      override: true,
+    });
+    const placements = [
+      {
+        stageId: f.dispatch.mock.calls[0][0].stage.stageId,
+        permissions: { decisionMakerRoles: ['product-owner'], contributorRoles: ['developer'] },
+      },
+    ];
+    const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
+    let effectiveRoles = ['developer'];
+    const execution = createPostgresExecutionRepository(pool, {
+      binding: platform.binding,
+      intentLaunch,
+      library: { loadLibrary: async () => ({ workflow }) },
+      roles: {
+        members: async () => [
+          { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
+          { userId: f.userId, membershipRole: 'member', effectiveRoles },
+        ],
+      },
+    });
+    const as = api(f.userId, true, { ...platform, execution });
+    const input = review ? { feedback: 'partial' } : questionDraft('partial');
+    const decision = review
+      ? { status: 'rejected', answer: { decision: 'request-changes', ...input } }
+      : { answer: 'final' };
+    expect((await f.save(input, as)).status).toBe(200);
+    expect((await as(f.path + '/answer', 'POST', decision)).status).toBe(403);
+    effectiveRoles = [];
+    expect(
+      (await f.save(review ? { feedback: 'denied' } : questionDraft('denied'), as)).status,
+    ).toBe(403);
+    expect(await f.read()).toMatchObject(
+      review ? { draftFeedback: 'partial' } : { draftAnswer: input },
+    );
+  },
+);
 
 it('cancels only the displayed hosted run and fences pending and late work', async () => {
   const f = await hostedRun();
@@ -1672,7 +1742,11 @@ it('authorizes the hosted section and lane gates against their own pinned identi
   expect((await room(solo)).write).toBe(true);
   await f.answer('approve');
   expect((await room(solo)).read).toBe(false);
-  expect((await room(await f.pending())).read).toBe(false);
+  const ladder = await f.pending();
+  expect((await room(ladder)).read).toBe(false);
+  expect((await editorFor(f, ladder.humanTaskId).save({ feedback: 'not a review' })).status).toBe(
+    409,
+  );
   await f.answer('gated');
   const branches = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
   expect(branches.map((c) => c.stage.unitSlug)).toEqual(['b', 'c']);
@@ -1680,20 +1754,59 @@ it('authorizes the hosted section and lane gates against their own pinned identi
   await f.drive();
   await Promise.all(f.dispatch.mock.calls.slice(-2).map(([c]) => f.complete(c)));
   await f.drive();
+  const b = editorFor(f, (await f.pending('b')).humanTaskId);
+  const c = editorFor(f, (await f.pending('c')).humanTaskId);
+  const saves = await Promise.all([b.save({ feedback: 'left' }), c.save({ feedback: 'right' })]);
+  expect(saves.map((r) => r.status)).toEqual([200, 200]);
+  expect((await c.read()).draftFeedback).toBe('right');
   await f.answer('approve', 'c');
-  expect((await f.pending()).unitSlug).toBe('b');
+  expect(await c.read()).not.toHaveProperty('draftFeedback');
+  expect((await f.pending('b')).draftFeedback).toBe('left');
   await f.answer('approve', 'b');
   const batch = await f.pending();
   expect(batch.detail.unitSlugs).toEqual(['b', 'c']);
   expect((await room(batch)).write).toBe(true);
+  const review = editorFor(f, batch.humanTaskId);
+  expect((await review.save({ feedback: 'Do not include on approval' })).status).toBe(200);
   expect(await f.answer('approve')).toBe('SUCCEEDED');
+  expect(await review.read()).not.toHaveProperty('draftFeedback');
+  expect((await review.read()).answer).toEqual({ decision: 'approve' });
   expect((await room(batch)).read).toBe(false);
+});
+
+it('redelivers only submitted skeleton feedback and starts a fresh review after revision', async () => {
+  const f = await hostedLanes();
+  await f.answer('approve', 'a');
+  const review = editorFor(f, (await f.pending()).humanTaskId);
+  expect((await review.save({ feedback: 'Unsubmitted' })).status).toBe(200);
+  const feedback = 'Handle the empty response';
+  const input = { status: 'rejected', answer: { decision: 'request-changes', feedback } };
+  expect((await f.call(review.path + '/answer', 'POST', input)).status).toBe(200);
+  expect((await f.call(review.path + '/answer', 'POST', input)).status).toBe(409);
+  await f.drive();
+  expect(f.dispatch.mock.calls.at(-1)[0]).toMatchObject({
+    stage: { unitSlug: 'a', stageId: f.first.stageId },
+    retry: { guidance: feedback },
+  });
+  await f.complete();
+  await f.drive();
+  await f.complete();
+  await f.drive();
+  await f.answer('approve', 'a');
+  const next = await f.pending();
+  expect(next.detail).toMatchObject({ walkingSkeleton: true, revision: 1 });
+  expect(next.humanTaskId).not.toBe(review.humanTaskId);
+  expect(next).not.toHaveProperty('draftFeedback');
+  expect((await review.save({ feedback: 'Late edit' })).status).toBe(409);
+  expect((await review.read()).answer).toEqual(input.answer);
 });
 
 it('normalizes a partial section rewind, preserves the producer and invalidates the solo gate', async () => {
   const f = await hostedLanes();
   await f.answer('approve', 'a');
   const gate = await f.pending();
+  const review = editorFor(f, gate.humanTaskId);
+  expect((await review.save({ feedback: 'Withdrawn on rewind' })).status).toBe(200);
   const { intentId } = f.scope;
   const prior = await f.records();
   const request = { fromStageId: f.last.stageId, guidance: 'Check all units' };
@@ -1706,6 +1819,8 @@ it('normalizes a partial section rewind, preserves the producer and invalidates 
   expect(current.humanTasks.find((t) => t.humanTaskId === gate.humanTaskId).status).toBe(
     'superseded',
   );
+  expect(await review.read()).not.toHaveProperty('draftFeedback');
+  expect((await review.save({ feedback: 'Retired' })).status).toBe(409);
   expect(current.stages.filter((s) => s.unitSlug).map((s) => s.attempt)).toEqual([1, 1]);
   expect(current.stages.find((s) => !s.unitSlug)).toEqual(prior.stages.find((s) => !s.unitSlug));
   expect(current.unitPlan.autonomyMode).toBeNull();
@@ -2498,7 +2613,8 @@ it.for(['sq', 'review'])(
     await a.flush();
     const agreed = text(a).toString();
     expect(text(b).toString()).toBe(agreed);
-    if (!review) expect((await f.save(questionDraft(agreed))).status).toBe(200);
+    const backup = review ? { feedback: agreed } : questionDraft(agreed);
+    expect((await f.save(backup)).status).toBe(200);
     // A checkpoint after the last REST save wins on a cold reconnect.
     text(a).insert(0, 'Latest ');
     await a.flush();
@@ -2507,7 +2623,8 @@ it.for(['sq', 'review'])(
     await server.close();
     const restored = await join(await start(), f.userId);
     expect(text(restored).toString()).toBe('Latest ' + agreed);
-    if (!review) {
+    if (review) expect((await f.read()).draftFeedback).toBe(agreed);
+    else {
       expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
       expect((await f.read()).draftAnswer).toEqual(questionDraft(agreed));
     }

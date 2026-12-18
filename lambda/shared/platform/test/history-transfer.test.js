@@ -504,9 +504,13 @@ it('keeps question and review drafts out of transferred history', () => {
   row.document_id = row.data.documentId = 'intent-review-' + scope.intentId + '-history-gate';
   expect(() => validateHistoryBundle(reseal(snapshot))).toThrow(/Unsubmitted answers/);
   const pending = structuredClone(bundle);
-  pending.datasets.processRecords.find(
+  const gate = pending.datasets.processRecords.find(
     (r) => r.record_key === 'HUMAN#history-gate',
-  ).data.draftAnswer = { agentNote: 'private' };
+  ).data;
+  gate.draftAnswer = { agentNote: 'private' };
+  expect(() => validateHistoryBundle(reseal(pending))).toThrow(/Unsubmitted answers/);
+  delete gate.draftAnswer;
+  gate.draftFeedback = 'private';
   expect(() => validateHistoryBundle(reseal(pending))).toThrow(/Unsubmitted answers/);
 });
 
