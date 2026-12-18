@@ -196,6 +196,9 @@ const checked = { ...binding, checks: 'typescript-v1' };
 it('keeps earlier GitHub runs pinned and denies removed check profiles', () => {
   expect(() => requireGitHubBinding([checked], projectId, binding)).not.toThrow();
   expect(() => requireGitHubBinding([binding], projectId, checked)).toThrow();
+  const npm = { ...checked, checks: 'typescript-npm-v1' };
+  expect(() => requireGitHubBinding([npm], projectId, checked)).toThrow();
+  expect(() => requireGitHubBinding([checked], projectId, npm)).toThrow();
 });
 
 it('rejects unsupported toolchains and removal of pinned tests even with replacement tests', () => {

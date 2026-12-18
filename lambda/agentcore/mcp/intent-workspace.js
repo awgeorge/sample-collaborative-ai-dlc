@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { runIntentChecks } from '../intent-check.js';
 import {
   checkDocumentation,
+  packageMetadata,
+  npmProfile,
   checkFileLimit,
   checkInputLimit,
   checkSources,
@@ -96,7 +98,7 @@ async function inDirectory(base, parts, create, work) {
 
 // Read through the same path, link and content checks as an author. A
 // preview is advisory and can never create an orchestrator receipt.
-async function preview(run, repo) {
+async function preview(run, repo, profile) {
   const sources = [];
   const dirs = [''];
   let bytes = 0,
@@ -116,7 +118,10 @@ async function preview(run, repo) {
         const path = dir ? dir + '/' + entry : entry;
         if (entry.endsWith('/')) dirs.push(path.slice(0, -1));
         else if (!checkDocumentation(path)) {
-          if (!path.endsWith('.ts') || sources.length >= checkFileLimit)
+          if (
+            (!path.endsWith('.ts') && !packageMetadata(path)) ||
+            sources.length >= checkFileLimit + (profile === npmProfile ? 2 : 0)
+          )
             throw new UnsupportedCheck();
           const { untrustedText } = await run('read_workspace_file', { repo, path });
           bytes += Buffer.byteLength(untrustedText);
@@ -127,8 +132,9 @@ async function preview(run, repo) {
       offset = nextOffset;
     } while (offset !== null);
   }
-  checkSources(sources);
+  checkSources(sources, profile);
   const { status, tests } = await runIntentChecks(sources, {
+    profile,
     runner: new URL('../checks/intent-check-runner.js', import.meta.url),
   });
   return { status, tests };
@@ -155,7 +161,7 @@ export function createIntentWorkspace({ workspaceDir, repos, grant }) {
       checking = true;
       previews++;
       try {
-        return await preview(run, repo);
+        return await preview(run, repo, target.repo.checks);
       } finally {
         checking = false;
       }
@@ -166,6 +172,12 @@ export function createIntentWorkspace({ workspaceDir, repos, grant }) {
     const list = tool === 'list_workspace';
     const leaf = list ? null : parts.pop();
     const writing = tool === 'write_workspace_file';
+    if (
+      target.repo.checks === npmProfile &&
+      (writing || tool === 'delete_workspace_file') &&
+      packageMetadata(path.toLowerCase())
+    )
+      throw new UnsupportedCheck();
     let bytes;
     if (writing) {
       bytes = Buffer.from(content);

@@ -3,7 +3,7 @@ import { cleanupGateDrafts, retireGateDraft } from './gate-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
-import { checkProfile } from '../intent-checks.js';
+import { supportedCheckProfile } from '../intent-checks.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
 import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
@@ -153,7 +153,7 @@ export function createIntentWorkflowRepository({
           'Code generation requires an approved GitHub repository',
           409,
         );
-      if (plan.github.some((b) => b.checks !== checkProfile))
+      if (plan.github.some((b) => !supportedCheckProfile(b.checks)))
         throw new PlatformError(
           'UNSUPPORTED_INTENT_PLAN',
           'Code generation requires an approved build and test profile for every repository',

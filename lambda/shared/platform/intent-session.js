@@ -1,6 +1,6 @@
 import { isCodeGenerationStage } from '../stage-loopback.js';
 import { createHash } from 'node:crypto';
-import { checkProfile } from './intent-checks.js';
+import { supportedCheckProfile } from './intent-checks.js';
 import { checkpointLimit } from './intent-checkpoint.js';
 
 export const intentSessionLimit = checkpointLimit + 1024 * 1024;
@@ -76,7 +76,9 @@ export const planTool = 'request_plan_approval';
 export function intentWorkspaceMode(plan, stage) {
   if (plan.githubWorkspace !== 1 || !plan.github?.length || !isCodeGenerationStage(stage)) return;
   const mode = stage.policy?.planApproval === 'required' ? 'approval' : 'edit';
-  return plan.github.every((binding) => binding.checks === checkProfile) ? 'checked-' + mode : mode;
+  return plan.github.every((binding) => supportedCheckProfile(binding.checks))
+    ? 'checked-' + mode
+    : mode;
 }
 
 export const requiresPlan = (mode) => mode === 'approval' || mode === 'checked-approval';

@@ -399,6 +399,7 @@ try {
   );
   assert.equal(launch.github[0].issueReaderInstallationId, 42);
   assert.equal(launch.github[0].checks, 'typescript-v1');
+  assert.equal(launch.github[1].checks, 'typescript-npm-v1');
   assert.ok(launch.issues);
 
   console.log('Private intent, dashboard, document and event settings verified.');

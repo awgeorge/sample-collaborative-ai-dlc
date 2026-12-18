@@ -52,7 +52,7 @@ variable "intent_applications" {
       can(regex("^[1-9][0-9]{0,15}$", var.intent_applications.github.app_id)) &&
       can(regex("^https://[a-z0-9-]+[.]vault[.]azure[.]net/keys/[A-Za-z0-9-]{1,127}/[a-f0-9]{32}$", var.intent_applications.github.app_key_id)) &&
       length(var.intent_applications.github.repositories) > 0 &&
-      alltrue([for repo in var.intent_applications.github.repositories : repo.checks == null || repo.checks == "typescript-v1"])
+      alltrue([for repo in var.intent_applications.github.repositories : repo.checks == null ? true : contains(["typescript-v1", "typescript-npm-v1"], repo.checks)])
     )
     error_message = "GitHub publication requires a numeric App ID, a versioned Key Vault key URI and repository bindings with a supported check profile."
   }

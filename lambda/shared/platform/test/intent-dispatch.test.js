@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { packageIntentWorker } from '../../../../scripts/package-intent-worker.mjs';
 import { hostedIntentEndpoints } from '../azure/intent-routes.js';
 import { tmpdir } from 'node:os';
+import { npmProject } from './intent-npm-fixture.js';
 import { copilotFixture } from './intent-copilot-fixture.js';
 import { createIntentCopilotApi } from '../../../azure-broker/intent-copilot.js';
 import { join } from 'node:path';
@@ -259,6 +260,8 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
     if (path === '/intent/check' && faults.check) {
       const responseBody = await response.json();
       if (faults.check === 'lost') throw Error('lost verifier reply');
+      if (faults.check === 'wrong_lock')
+        return Response.json({ ...responseBody, lockSha256: '0'.repeat(64) });
       if (faults.check === 'swapped')
         return Response.json({ ...responseBody, dispatchId: '0'.repeat(64) });
     }
@@ -332,18 +335,31 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
   };
 }
 
-it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
+it.for([
+  'test_failed',
+  'build_failed',
+  'protected',
+  'lost',
+  'swapped',
+  'changed_manifest',
+  'changed_lock',
+  'wrong_lock',
+])(
   'checks both projects before any publication and handles %s',
   async (failure, { onTestFinished }) => {
     const repos = ['sample/one', 'sample/two'];
     const f = await setup(undefined, undefined, undefined, [{}], repos);
+    const packages = ['changed_manifest', 'changed_lock', 'wrong_lock'].includes(failure)
+      ? npmProject(['strip-ansi']).files()
+      : undefined;
     const github = await githubFixture(f.scope.projectId, repos, {
+      ...packages,
       'src/value.ts': 'export const value: number = 0;',
       'test/value.test.ts':
         'import {value} from "../src/value.js"; export function testValue(){return value===1;}',
     });
     onTestFinished(github.cleanup);
-    for (const b of github.bindings) b.checks = 'typescript-v1';
+    for (const b of github.bindings) b.checks = packages ? 'typescript-npm-v1' : 'typescript-v1';
     githubBindings.push(...github.bindings);
     f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
     f.execute.mockImplementation(async (payload, { store }) => {
@@ -362,6 +378,11 @@ it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
           join(workspaceDir, repo, 'src/value.ts'),
           'export const value: number = ' + value + ';',
         );
+        if (index && failure.startsWith('changed_')) {
+          // Even a semantically identical replacement must not bypass the seed pin.
+          const name = failure === 'changed_lock' ? 'package-lock.json' : 'package.json';
+          await writeFile(join(workspaceDir, repo, name), packages[name] + '\n');
+        }
         if (index && failure === 'protected')
           await writeFile(
             join(workspaceDir, repo, 'test/value.test.ts'),
@@ -387,7 +408,7 @@ it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
     expect(await advance()).toBe('WAITING');
     expect(await f.tick()).toBe('pending');
     await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), { timeout: 5000 });
-    if (['lost', 'swapped'].includes(failure)) f.faults.check = failure;
+    if (['lost', 'swapped', 'wrong_lock'].includes(failure)) f.faults.check = failure;
     const state = await advance();
     expect(github.writes).toEqual([]);
     expect(github.fetchImpl.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
@@ -428,6 +449,29 @@ it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
     }
   },
 );
+
+it('rejects an altered transitive package before dispatching an author', async ({
+  onTestFinished,
+}) => {
+  const repos = ['sample/price'];
+  const f = await setup(undefined, undefined, undefined, [{}], repos);
+  const fixture = npmProject(['strip-ansi']);
+  fixture.lock.packages['node_modules/ansi-regex'].integrity = 'sha512-unreviewed';
+  const github = await githubFixture(f.scope.projectId, repos, {
+    ...fixture.files(),
+    'src/a.ts': 'export const n=1;',
+    'test/a.test.ts': 'export function testA(){return true;}',
+  });
+  onTestFinished(github.cleanup);
+  github.bindings[0].checks = 'typescript-npm-v1';
+  githubBindings.push(...github.bindings);
+  f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
+  await f.start();
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(f.requests).toEqual([]);
+  expect(github.writes).toEqual([]);
+});
 
 it('stops an unsupported pinned source without queuing workers or retrying GitHub', async ({
   onTestFinished,
@@ -699,7 +743,7 @@ it('rejects hosted code generation without a bound repository before scheduling'
   expect(f.dispatch).not.toHaveBeenCalled();
 });
 
-it.for([false, true])(
+it.for([false, 'typescript-v1', 'typescript-npm-v1'])(
   'resumes isolated Copilot with rotated user material and hosted GitHub %s',
   async (hosted, { onTestFinished }) => {
     const root = await mkdtemp(join(tmpdir(), 'intent-command-'));
@@ -712,18 +756,22 @@ it.for([false, true])(
         { mode: 0o700 },
       );
       const repo = 'sample/service';
+      const packages =
+        hosted === 'typescript-npm-v1' ? npmProject(['strip-ansi']).files() : undefined;
       const f = await setup(command, root, undefined, undefined, hosted ? [repo] : undefined);
       const github =
         hosted &&
         (await githubFixture(f.scope.projectId, [repo], {
+          ...packages,
           readme: repo + ' readme',
           'src/response.ts': 'export const response: string = "todo";',
           'test/response.test.ts':
-            'import { response } from "../src/response.js"; export function testAnswer(){ return response === "answered on main"; }',
+            (packages ? 'import strip from "strip-ansi";' : 'const strip=(s:string)=>s;') +
+            'import { response } from "../src/response.js"; export function testAnswer(){ return strip(response) === "answered on main"; }',
         }));
       if (hosted) {
         onTestFinished(github.cleanup);
-        github.bindings[0].checks = 'typescript-v1';
+        github.bindings[0].checks = hosted;
         githubBindings.push(...github.bindings);
         const attachmentId = randomUUID();
         const bytes = Buffer.from('private issue reference');
@@ -854,8 +902,13 @@ it.for([false, true])(
         expect(verified.rows.map((row) => row.data)).toMatchObject([
           {
             repo,
-            profile: 'typescript-v1',
+            profile: hosted,
             report: {
+              ...(packages && {
+                lockSha256: createHash('sha256')
+                  .update(packages['package-lock.json'])
+                  .digest('hex'),
+              }),
               tree: github.git(repo, ['rev-parse', branch + '^{tree}']),
               diff: { added: 0, deleted: 0, modified: 1 },
               result: { status: 'passed', tests: 1 },

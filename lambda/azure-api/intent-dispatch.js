@@ -44,6 +44,7 @@ function command(
     approvalGuidance,
     hostedGitHub,
     workspaceMode,
+    workspaceRepos,
     issueFiles,
     answerFiles,
   },
@@ -73,7 +74,7 @@ function command(
     attachments: [...(issueFiles ?? []), ...(answerFiles ?? [])],
     stageId: dispatch.stage.stageId,
     ...(hostedGitHub && { hostedGitHub: true }),
-    ...(copilot && hostedGitHub && workspaceMode && { workspaceMode }),
+    ...(copilot && hostedGitHub && workspaceMode && { workspaceMode, workspaceRepos }),
     ...laneScope(dispatch.stage),
     requestedCli: meta.agentCli,
     resumeFrom: dispatch.resumeHumanTaskId,
@@ -256,7 +257,7 @@ export function createAzureIntentDispatcher({
     try {
       const probe = await post(job, 'challenge');
       verifyProbe(probe);
-      const { sources, tree, diff } = project;
+      const { sources, tree, diff, lockSha256 } = project;
       const response = await post(
         { ...job, challenge: probe.challenge },
         'check',
@@ -272,13 +273,15 @@ export function createAzureIntentDispatcher({
           return true;
         },
       );
-      requireFields(response, ['dispatchId', 'runtimeVersion', 'result']);
+      requireFields(response, ['dispatchId', 'runtimeVersion', 'result', 'lockSha256']);
+      ensure(response.lockSha256 === lockSha256);
       ensure(response.dispatchId === task.checkId && response.runtimeVersion === runtimeVersion);
       return {
         checkId: task.checkId,
         runtimeVersion,
         tree,
         diff,
+        ...(lockSha256 && { lockSha256 }),
         result: verifyCheckResult(response.result),
       };
     } catch (error) {

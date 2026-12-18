@@ -11,7 +11,8 @@ import {
 } from './intent-checkpoint.js';
 import {
   checkDocumentation,
-  checkProfile,
+  supportedCheckProfile,
+  packageMetadata,
   checkSources,
   UnsupportedCheck,
 } from './intent-checks.js';
@@ -87,9 +88,9 @@ function hashTree(dir) {
 }
 
 // Use exactly the same path mapping, modes and Git object encoding as prepare.
-// Only the selected repository's TypeScript reaches the verifier.
+// Only the selected repository's TypeScript and pinned manifests reach the verifier.
 export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
-  if (binding.checks !== checkProfile) throw new UnsupportedCheck();
+  if (!supportedCheckProfile(binding.checks)) throw new UnsupportedCheck();
   const prefix = root(binding.repo, multi);
   const current = files(checkpoint, prefix);
   const original = files(seed, prefix);
@@ -101,7 +102,9 @@ export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
     if (!before) diff.added++;
     else if (before.sha !== file.sha || before.mode !== file.mode) diff.modified++;
     if (protectedGitHubWorkflow(name) || checkDocumentation(name)) continue;
-    if (!name.endsWith('.ts') || file.mode !== '100644') throw new UnsupportedCheck();
+    if (packageMetadata(name) && before?.sha !== file.sha) throw new UnsupportedCheck();
+    if ((!name.endsWith('.ts') && !packageMetadata(name)) || file.mode !== '100644')
+      throw new UnsupportedCheck();
     try {
       sources.push([name, decoder.decode(Buffer.from(file.content, 'base64'))]);
     } catch {
@@ -109,7 +112,10 @@ export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
     }
   }
   for (const [name, file] of original) {
-    if (!current.has(name)) diff.deleted++;
+    if (!current.has(name)) {
+      if (packageMetadata(name)) throw new UnsupportedCheck();
+      diff.deleted++;
+    }
     if (
       name.startsWith('test/') &&
       name.endsWith('.test.ts') &&
@@ -118,8 +124,8 @@ export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
       throw new UnsupportedCheck();
   }
   sources.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  checkSources(sources);
-  return { sources, diff, tree: gitTreeId(current.values()) };
+  const { lockSha256 } = checkSources(sources, binding.checks);
+  return { sources, diff, tree: gitTreeId(current.values()), ...(lockSha256 && { lockSha256 }) };
 }
 
 export function createGitHubObjects(access) {

@@ -74,7 +74,7 @@ export function governedCopilot({
         approval;
       if (governedTools.includes(checksTool))
         prompt +=
-          ' Use run_workspace_checks to preview the strict ES2022 TypeScript build and tests after editing. Use only dependency-free src/**/*.ts and test/**/*.test.ts with relative .js imports. Each test file must export synchronous zero-argument functions named testName that return true on success. Preserve all existing tests. No package scripts or shell. The engine independently checks the sealed result before review or delivery.';
+          ' Use run_workspace_checks to preview the strict ES2022 TypeScript build and tests after editing. Use src/**/*.ts and test/**/*.test.ts with relative .js imports. If a package.json is present, you can also import its pinned direct dependencies by name. Preserve package.json and package-lock.json. Never install packages or import internal paths. Each test file must export synchronous zero-argument functions named testName that return true on success. Preserve all existing tests. No package scripts or shell. The engine independently checks the sealed result before review or delivery.';
     }
     return { command, args, prompt, promptViaStdin: true, env: {} };
   }

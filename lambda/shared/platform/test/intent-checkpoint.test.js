@@ -1,3 +1,4 @@
+import { libraryProject } from './intent-npm-fixture.js';
 import { createIntentWorkspace } from '../../../agentcore/mcp/intent-workspace.js';
 import { mergeIntentWorkspace } from '../intent-checkpoint.js';
 import { execFile } from 'node:child_process';
@@ -43,6 +44,35 @@ const dispatchId = 'a'.repeat(64);
 const stageInstanceId = 'plan-0';
 const repos = ['owner/sample'];
 const session = { cli: 'copilot', cliSessionId: randomUUID() };
+
+it('selects pinned profiles per repository and prevents changes to npm metadata', async () => {
+  const workspaceDir = await fresh(),
+    repo = 'sample/price',
+    other = 'sample/plain';
+  const run = createIntentWorkspace({
+    workspaceDir,
+    repos: [
+      { url: repo, checks: 'typescript-npm-v1' },
+      { url: other, checks: 'typescript-v1' },
+    ],
+  });
+  for (const r of [repo, other]) {
+    for (const [path, source] of Object.entries(libraryProject())) {
+      const file = join(workspaceDir, r, path);
+      await mkdir(join(file, '..'), { recursive: true });
+      await writeFile(file, source);
+    }
+  }
+  for (const path of ['package.json', 'package-lock.json']) {
+    await expect(run('read_workspace_file', { repo, path })).resolves.toHaveProperty(
+      'untrustedText',
+    );
+    await expect(run('write_workspace_file', { repo, path, content: '{}' })).rejects.toThrow();
+    await expect(run('delete_workspace_file', { repo, path })).rejects.toThrow();
+  }
+  expect(await run('run_workspace_checks', { repo })).toEqual({ status: 'passed', tests: 2 });
+  await expect(run('run_workspace_checks', { repo: other })).rejects.toThrow();
+});
 
 it('bounds previews to one selected checkout and refuses commands, links and concurrent runs', async () => {
   const workspaceDir = await fresh(),

@@ -1,5 +1,9 @@
 import { runIntentChecks } from './intent-check.js';
-import { checkProfile, checkSources, checkInputLimit } from '../shared/platform/intent-checks.js';
+import {
+  supportedCheckProfile,
+  checkSources,
+  checkInputLimit,
+} from '../shared/platform/intent-checks.js';
 import { prepareIssueFiles } from './intent-attachments.js';
 import { randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -143,7 +147,7 @@ async function copilotRuntime({ input, paths, directory, command, redeem, signal
           payload.workspaceMode && {
             AIDLC_INTENT_WORKSPACE_MODE: payload.workspaceMode,
             AIDLC_INTENT_WORKSPACE_DIR: paths.workspaceDir,
-            AIDLC_INTENT_REPOS: JSON.stringify(payload.repos),
+            AIDLC_INTENT_REPOS: JSON.stringify(payload.workspaceRepos ?? payload.repos),
           }),
       },
       deps: driver.deps,
@@ -407,7 +411,7 @@ export function createIntentWorker({
         if (dispatchId) return reply(409);
         if (
           input.runtimeVersion !== runtimeVersion ||
-          input.profile !== checkProfile ||
+          !supportedCheckProfile(input.profile) ||
           typeof input.dispatchId !== 'string' ||
           !/^[a-f0-9]{64}$/.test(input.dispatchId) ||
           !Number.isSafeInteger(input.deadline) ||
@@ -415,11 +419,16 @@ export function createIntentWorker({
           input.deadline > Date.now() + 60000
         )
           return reply(403);
-        checkSources(input.sources);
+        const { lockSha256 } = checkSources(input.sources, input.profile);
         dispatchId = input.dispatchId;
-        const result = await runIntentChecks(input.sources);
+        const result = await runIntentChecks(input.sources, { profile: input.profile });
         if (Date.now() >= input.deadline) return reply(409);
-        return reply(200, { dispatchId, runtimeVersion, result });
+        return reply(200, {
+          dispatchId,
+          runtimeVersion,
+          result,
+          ...(lockSha256 && { lockSha256 }),
+        });
       }
       if (operation === 'result') {
         requireFields(input, ['dispatchId']);

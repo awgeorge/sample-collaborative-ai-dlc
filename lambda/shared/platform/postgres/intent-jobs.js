@@ -226,6 +226,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         meta,
         hostedGitHub: Boolean(run.github),
         workspaceMode: intentWorkspaceMode(run.plan, stage),
+        workspaceRepos: run.plan.github?.map(({ repo, checks }) => ({ url: repo, checks })),
         answerFiles: job.answerFiles?.map(({ ref: _ref, ...descriptor }) => descriptor),
         issueFiles: run.plan.issueFiles?.map(
           ({ attachmentId, filename, mimeType, size, sha256 }) => ({

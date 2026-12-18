@@ -1,4 +1,4 @@
-import { checkProfile } from './intent-checks.js';
+import { supportedCheckProfile } from './intent-checks.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isValidRepoPath, isSafeRef } from '../repo-validation.js';
 import { PlatformError, requireFields, requireIdentifier } from './contracts.js';
@@ -30,7 +30,7 @@ export function intentGitHubBindings(env) {
       const { projectId, repo, repositoryId, installationId, baseBranch } = entry;
       requireIdentifier(projectId, 'projectId');
       if (
-        (entry.checks !== undefined && entry.checks !== checkProfile) ||
+        (entry.checks !== undefined && !supportedCheckProfile(entry.checks)) ||
         !isValidRepoPath(repo) ||
         !/^[a-zA-Z0-9-]+\/[\w.-]+$/.test(repo) ||
         ![repositoryId, installationId].every((id) => Number.isSafeInteger(id) && id > 0) ||

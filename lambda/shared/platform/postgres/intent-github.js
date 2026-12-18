@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildEventRow } from '../../v2-process-keys.js';
-import { checkProfile, UnsupportedCheck, verifyCheckResult } from '../intent-checks.js';
+import {
+  supportedCheckProfile,
+  npmProfile,
+  UnsupportedCheck,
+  verifyCheckResult,
+} from '../intent-checks.js';
 import {
   conditionalFailure,
   membershipAccessGeneration,
@@ -45,12 +50,15 @@ function checkTargets(run, review) {
 // Revalidate the persisted evidence before every ref write, including retries.
 // A report for an earlier tree, lane, run, or worker profile is never reusable.
 function requireReport(task, report, tree) {
-  requireFields(report, ['checkId', 'runtimeVersion', 'tree', 'diff', 'result']);
+  requireFields(report, ['checkId', 'runtimeVersion', 'tree', 'diff', 'result', 'lockSha256']);
   requireIdentifier(report.runtimeVersion, 'runtimeVersion');
   requireFields(report.diff, ['added', 'modified', 'deleted']);
   const result = verifyCheckResult(report.result);
   if (
-    task.binding.checks !== checkProfile ||
+    !supportedCheckProfile(task.binding.checks) ||
+    (task.binding.checks === npmProfile
+      ? typeof report.lockSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(report.lockSha256)
+      : report.lockSha256 !== undefined) ||
     report.checkId !== task.checkId ||
     typeof report.tree !== 'string' ||
     !/^[a-f0-9]{40}$/.test(report.tree) ||
@@ -298,7 +306,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         if (error instanceof UnsupportedCheck)
           return failed(
             context,
-            'Unsupported TypeScript project, changed protected test, or invalid check evidence',
+            'Unsupported TypeScript project, changed protected tests or package files, or invalid check evidence',
           );
         if (
           error instanceof UnsupportedGitHubSnapshot &&
