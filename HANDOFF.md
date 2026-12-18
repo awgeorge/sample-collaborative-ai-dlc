@@ -90,6 +90,10 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   checks approvals and joins sealed workspaces before downstream dispatch.
   Local tests exercise signed single-use workers, cancellation, grant
   retirement and workspace recovery from immutable Blob checkpoints.
+- Opt-in GitHub.com integration for hosted intents. The controller pins source
+  commits, publishes approved work to run-specific branches and verifies
+  every repository before releasing dependent units. A partial update
+  resumes from its saved progress.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
@@ -162,8 +166,8 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, repository integration for hosted parallel
-  sections and autonomous stage approvals.
+- Remaining gate kinds and drafts, final GitHub pull requests, branch cleanup,
+  other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
@@ -203,7 +207,10 @@ The [hosted lifecycle controls](docs/development/azure-platform.md#hosted-cancel
 use the displayed run version. Recover an interrupted listener on its original
 run. A stage rewind requires active admission and the new starter's connection.
 The [hosted lane scheduler](docs/development/azure-platform.md#hosted-parallel-lanes-and-multi-lane-rewind)
-supports dashboard starts for projects without configured repositories.
+supports dashboard starts without repositories or with approved GitHub repositories.
+The [GitHub integration guide](docs/development/azure-platform.md#hosted-github-integration-and-merge-recovery)
+covers project bindings, the separate GitHub App signing key, workspace
+limits and recovery after partial publication. The profile defaults off.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -324,6 +331,14 @@ The manual workflow has no deployment authority in this code-only scope.
 
 ## Validation evidence and economical restart
 
+Hosted GitHub integration through `9c800b77` passed 305 focused platform
+tests on loopback PostgreSQL and Azurite, 451 dashboard tests and 25
+packaging and publication tests on 2026-12-18. The dashboard build passed.
+Disposable local Git repositories exercised real tree and commit objects,
+lost acknowledgements, branch drift, partial updates and repeated recovery.
+The governed runner used an offline CLI stand-in. GitHub HTTP, Key Vault
+and Durable delivery were simulated. No live GitHub or Azure setup was performed.
+
 Hosted parallel scheduling and multi-lane rewind through `ac10fa36`
 passed 291 focused platform tests on loopback PostgreSQL and Azurite,
 448 dashboard tests and 25 packaging and publication tests on 2026-12-18.
@@ -331,7 +346,7 @@ The dashboard type check and build passed. Coverage includes independent
 questions, wave revisions, lost replies, changed dependency plans, partial
 repository evidence, parked siblings and retained workspace recovery.
 Durable delivery and provider calls were simulated. Live deployment and
-Git integration remain outstanding.
+Git integration were outstanding at that checkpoint.
 
 Hosted cancellation, listener recovery and rewind through `736199c1`
 passed 234 focused platform tests on loopback PostgreSQL and Azurite,

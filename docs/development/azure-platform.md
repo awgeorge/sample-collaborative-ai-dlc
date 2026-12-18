@@ -625,7 +625,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-repository integration for hosted lanes and hosted Codex credential integration,
+final GitHub pull request delivery and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -1034,8 +1034,8 @@ attempt still use zero. No additional database migration is required.
 
 ### Hosted parallel lanes and multi-lane rewind
 
-The hosted dashboard accepts parallel sections for projects without configured
-repositories. Each plan needs one upstream producer of `unit-of-work-dependency`.
+The hosted dashboard accepts parallel sections with approved GitHub repositories
+or no repositories. Each plan needs one upstream producer of `unit-of-work-dependency`.
 The controller parses the current artifact from that attempt, saves the units
 and dependency waves in PostgreSQL and requires human validation. A changed
 plan invalidates the review. Workers cannot supply scheduling decisions.
@@ -1055,12 +1055,10 @@ from its original fork to the latest sealed workspace. Conflicts fail the
 run. Joined checkpoints omit CLI conversations. A retry uses the saved
 integration key and inputs. A dependent unit can start only after integration.
 
-The built-in dispatcher merges workspace files only. Dashboard startup rejects
-repository-backed parallel plans before queuing work. A trusted custom dispatcher
-using `schedule` must implement `dispatchIntent.integrate` for repository work
-and return `ok: true` with `integrationResults` confirming every configured
-repository. Partial integration fails the lane and blocks its dependents.
-A hosted Git merge provider remains unfinished.
+The built-in dispatcher supports [GitHub.com integration](#hosted-github-integration-and-merge-recovery).
+A custom dispatcher using `schedule` without the hosted GitHub profile must
+return `ok: true` with `integrationResults` confirming every configured
+repository from `dispatchIntent.integrate`. Partial evidence blocks dependents.
 
 Lane questions and validations park independently. When every active lane is
 waiting for review or an answer and no work can advance, the dashboard exposes
@@ -1081,6 +1079,73 @@ Upgrade the API, dashboard, controller, credential broker, gateway and worker
 together before admitting parallel runs. The controller uses existing process
 records and Durable activity names. Earlier sequential runs keep their saved
 plans and callbacks. No additional migration is required.
+
+### Hosted GitHub integration and merge recovery
+
+**Opt in per project.** Repository-free runs need no GitHub settings.
+For repository-backed starts, configure the same `INTENT_GITHUB_REPOSITORIES`
+JSON array on the dashboard API and private intent controller. Each entry
+binds one project to one GitHub.com repository and base branch.
+
+```json
+[
+  {
+    "projectId": "example-project",
+    "repo": "example/service",
+    "repositoryId": 123,
+    "installationId": 456,
+    "baseBranch": "main"
+  }
+]
+```
+
+Only the private controller needs `INTENT_GITHUB_APP_ID` and
+`INTENT_GITHUB_APP_KEY_ID`. The latter is the versioned Key Vault key URI
+for the GitHub App's RSA signing key. Keep it separate from the worker grant
+key. The controller needs signing access and HTTPS access to `api.github.com`.
+Install the App only on approved repositories with Contents read/write.
+The controller requests [installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+for a single numeric repository ID and the current operation. It checks the
+returned identity, permissions and expiry. Copilot consent remains separate.
+The profile adds no installation secrets to the dashboard, worker or SQL.
+App installation, key import, network configuration and live access checks
+are separate operational work.
+
+**Source and publication.** Startup rejects unmapped repositories, other
+providers, sparse checkout and PR-per-unit delivery. The controller pins the
+source commits before dispatch and verifies the recursive trees and blob IDs.
+The checkpoint bounds of 16 MiB and 10,000 entries apply across repositories.
+Truncated trees, submodules, symlinks, reserved paths, credential material and
+changes to GitHub workflow files are unsupported. A single repository occupies
+the workspace root. Multiple repositories use their `owner/repo` paths.
+Workers receive files without remotes or Git metadata. New ignored files are
+excluded, tracked files remain tracked and files outside repository roots
+stay local to the workspace. Sensors use conservative file coverage.
+
+Parked work stays in sealed checkpoints. After stage checks and approvals,
+the controller publishes sequential changes and integrates completed units
+on `aidlc/<intentId>-<orchestratorRunId>` in each repository. A changed unit
+gets a separate ref and a [two-parent commit](https://docs.github.com/en/rest/git/commits#create-a-commit)
+joining its changes to the current intent head. Unchanged repositories are
+verified too. Only generated branches are written. Final pull requests,
+base-branch delivery and branch cleanup remain separate work.
+
+**Interrupted merges.** PostgreSQL records the expected heads and prepared
+commits before any ref update, then each confirmed repository. The controller
+rechecks ownership and uses [non-forced updates](https://docs.github.com/en/rest/git/refs#update-a-reference).
+A lost response resumes by reading the exact ref. If a branch moved elsewhere,
+publication waits for reconciliation. The dashboard shows the pending operation
+and confirmed count. The listener retries on its reconciliation timer.
+**Recover run** wakes the same saved operation. Inspect unexpected branch
+changes before intervening. The controller checks the complete set of heads
+again before marking a unit merged or starting dependent work.
+
+Cancellation at a closed worker boundary preserves published branches.
+Rewind forks a new run branch from the retained verified commits or the
+original source pins. It leaves earlier branches and receipts intact.
+Upgrade the controller, API, dashboard and worker together before enabling
+the profile. No SQL migration is needed. Existing executions keep their
+original dispatch path.
 
 ### Durable Functions intent orchestration
 
@@ -1200,7 +1265,8 @@ matching validated rollout. Copilot uses the conversation store described
 below. A different stage receives only the workspace. The versioned JSON
 manifest is limited to 16 MiB including base64 encoding and 10,000 entries.
 Regular files, executable bits, directories and a restricted set of Git
-metadata are supported. Git remotes are rebuilt from pinned repositories.
+metadata are supported. The hosted GitHub profile uses file snapshots.
+For earlier Git checkpoints, remotes are rebuilt from pinned repositories.
 Runtime directories, hooks, local Git configuration and credential homes
 are excluded. Links, unsafe paths, unsupported metadata, recognized
 credential material and unrelated conversation files fail closed.
@@ -2608,11 +2674,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling and multi-lane rewind, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                     |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, repository integration for hosted lanes, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                            |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind and GitHub branch integration, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, final GitHub pull request delivery, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                            |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
