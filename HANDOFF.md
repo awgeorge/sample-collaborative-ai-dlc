@@ -98,6 +98,8 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   branches after all repositories have delivered. Optional GitHub Issues
   integration imports an open issue, its discussion and supported files,
   posts delivery links and closes the issue after verifying all merges.
+- [Hosted intent and gate attachments](docs/development/azure-platform.md#hosted-intent-and-gate-attachments)
+  support manual uploads to drafts, individual questions and reviews.
   Each dispatch restores pinned files as read-only workspace references.
   Copilot authors can inspect text and small raster images by ID.
 - Opt-in governed Copilot stages with a separate private Functions broker,
@@ -175,7 +177,7 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Remaining gate kinds and drafts, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
-- Manual intent uploads, gate attachments and remaining lifecycle/API parity.
+- Remaining lifecycle/API parity and hosted PDF and Office text extraction.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
   delivery/recovery and associated operational controls.
 - AWS extraction, complete data/identity migration, operational backup/restore,
@@ -227,7 +229,8 @@ Issues write permission for the private controller. Qualify both Apps
 and the visibility of cross-repository links before activation. Check the
 API download host allowlist and whether imported files may be shared with
 space readers and Copilot. History transfer rejects bundles containing
-private issue file records or pinned references.
+private intent file records or pinned references. Earlier hosted runs retain
+text-only gates. Qualify upload limits and interruption recovery before activation.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -347,6 +350,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted manual and gate uploads through `0c2da263` passed 425 focused
+backend tests on fresh local PostgreSQL and Azurite, 262 dashboard tests,
+32 packaging checks and two offline Copilot CLI checks on 2026-12-18.
+The dashboard build passed. Coverage includes loss of access during a write,
+lost acknowledgements, concurrent answers, private gateway reads on resume,
+lane isolation and rewind. No live provider or cloud deployment was used.
 
 Hosted issue attachments through `0c76e800` passed 363 focused backend
 tests on fresh loopback PostgreSQL and Azurite, 226 dashboard tests,
