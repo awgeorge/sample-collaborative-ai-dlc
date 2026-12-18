@@ -50,7 +50,14 @@ test('the isolated worker starts from a reproducible standalone context with pin
   }
   const runner = 'checks/intent-check-runner.js';
   assert.match(docker, /COPY checks\/ .\/checks\//);
-  for (const file of [runner, 'checks/lib.es2022.d.ts'])
+  assert.equal(
+    await read('checks/npm-approval.json'),
+    await readFile(
+      new URL('../../lambda/shared/platform/intent-npm-approval.json', import.meta.url),
+      'utf8',
+    ),
+  );
+  for (const file of [runner, 'checks/npm-approval.json', 'checks/lib.es2022.d.ts'])
     assert.ok((await read('.dockerignore')).split('\n').includes('!' + file));
   const child = fork(path.join(dir, runner), [], {
     cwd: dir,

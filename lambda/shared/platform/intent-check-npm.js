@@ -1,38 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { requireFields } from './contracts.js';
+import approval from './intent-npm-approval.json' with { type: 'json' };
 
-// Review these pins alongside the release lock. Project inputs can select a
-// subset of this graph, never supply a package download or a build command.
-export const checkPackages = {
-  'ansi-regex': {
-    version: '6.2.2',
-    integrity:
-      'sha512-Bq3SmSpyFHaWjPk8If9yc6svM8c56dB5BAtW4Qbw5jHTwwXXcTLoRMkpDJp6VL0XzlWaCHTXrkFURMYmD0sLqg==',
-  },
-  'decimal.js': {
-    version: '10.6.0',
-    integrity:
-      'sha512-YpgQiITW3JXGntzdUmyUR1V812Hn8T1YVXhCu+wO3OpS4eU9l4YdD3qjyiKdV6mvV29zapkMeD390UVEf2lkUg==',
-  },
-  'strip-ansi': {
-    version: '7.2.0',
-    integrity:
-      'sha512-yDPMNjp4WyfYBkHnjIRLfca1i6KMyGCtsVgoKe/z1+6vukgaENdgGBZt+ZmKPc4gavvEZ5OgHfHdrazhgNyG7w==',
-    dependencies: {
-      'ansi-regex': '^6.2.2',
-    },
-  },
-  typescript: {
-    version: '6.0.3',
-    integrity:
-      'sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==',
-  },
-  zod: {
-    version: '4.6.7',
-    integrity:
-      'sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==',
-  },
-};
+// Both the controller and the guest use the exact reviewed release graph.
+export const checkPackages = approval.packages;
 
 const assert = (condition) => {
   if (!condition) throw new Error('Unsupported npm project');

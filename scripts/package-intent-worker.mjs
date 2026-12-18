@@ -1,8 +1,11 @@
-import { libraries } from '../lambda/agentcore/checks/intent-check-libraries.js';
+import {
+  verifiedCatalog,
+  standardDeclarations,
+} from '../lambda/agentcore/checks/intent-npm-catalog.js';
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { createRequire, isBuiltin } from 'node:module';
-import { mkdir, readdir, readFile, copyFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, copyFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeCopilotRuntime } from './copilot-worker-runtime.mjs';
@@ -13,6 +16,7 @@ const source = path.join(root, 'lambda/agentcore');
 // Each subprocess is its own entry point. Keep paths used by import.meta.url
 // and include the prompt assets read when run-stage is first loaded.
 export async function packageIntentWorker(directory) {
+  const { libraries, bytes: approval } = verifiedCatalog();
   await mkdir(path.join(directory, 'prompts'), { recursive: true });
   const compiler = createRequire(path.join(source, 'checks/package.json')).resolve('typescript');
   const entries = {
@@ -74,9 +78,8 @@ export async function packageIntentWorker(directory) {
   await writeCopilotRuntime(directory, 'aidlc-intent-worker');
   // Bundled TypeScript locates its standard library beside its entry point.
   const lib = path.dirname(compiler);
-  const declarations = (await readdir(lib))
-    .filter((file) => /^lib\.(?:es|decorators)[\w.]+\.d\.ts$/.test(file))
-    .toSorted();
+  const declarations = standardDeclarations(lib);
+  await writeFile(path.join(directory, 'checks/npm-approval.json'), approval);
   for (const file of declarations)
     await copyFile(path.join(lib, file), path.join(directory, 'checks', file));
   const assets = [
@@ -91,6 +94,7 @@ export async function packageIntentWorker(directory) {
     'Dockerfile',
     'package.json',
     'package-lock.json',
+    'checks/npm-approval.json',
     ...Object.keys(entries).map((s) => s + '.js'),
     ...declarations.map((file) => 'checks/' + file),
     ...assets,
