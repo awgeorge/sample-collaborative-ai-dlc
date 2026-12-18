@@ -58,7 +58,9 @@ test('Grafana and alert selectors use the exported OTLP instruments and bounded 
   }
   assert.match(variables.get('environment').query, /aidlc_operations_total, aidlc_environment/);
   const logQuery = panels.find((p) => p.datasource.type === 'loki').targets[0].expr;
-  const traceQuery = panels.find((p) => p.datasource.type === 'tempo').targets[0].query;
+  const search = panels.find((p) => p.datasource.type === 'tempo');
+  assert.equal(search.type, 'table');
+  const traceQuery = search.targets[0].query;
   for (const { key } of receiver
     .logs()[0]
     .attributes.filter((a) => ['outcome', 'aidlc_environment'].includes(a.key)))

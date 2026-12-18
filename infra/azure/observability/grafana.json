@@ -587,7 +587,7 @@
     {
       "id": 14,
       "title": "Recent error traces",
-      "type": "traces",
+      "type": "table",
       "description": "Open a trace to follow its parent and child spans. Use Explore for a specific X-AIDLC-Trace-Id.",
       "datasource": {
         "type": "tempo",
@@ -603,6 +603,7 @@
         {
           "refId": "A",
           "queryType": "traceql",
+          "tableType": "traces",
           "query": "{ resource.service.name =~ \"aidlc-.+\" && resource.deployment.environment.name = \"$environment\" && status = error }",
           "limit": 50
         }
