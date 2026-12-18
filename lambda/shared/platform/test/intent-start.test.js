@@ -550,6 +550,15 @@ it('requires explicit hosted startup and selects the separate task hub without e
     COPILOT_OAUTH_CLIENT_ID: intentLaunch.oauthClientId,
   };
   expect(azureIntentLaunchConfiguration(env)).toBeUndefined();
+  for (const service of ['queue', 'table', 'blob']) {
+    expect(() =>
+      azureIntentLaunchConfiguration({
+        ...env,
+        AZURE_INTENT_START_ENABLED: 'true',
+        [`QuorumStorage__${service}ServiceUri`]: `https://${taskHub.account}.${service}.core.windows.net/`,
+      }),
+    ).toThrow('A dedicated intent route is required');
+  }
   expect(azureIntentLaunchConfiguration({ ...env, AZURE_INTENT_START_ENABLED: 'true' })).toEqual(
     intentLaunch,
   );

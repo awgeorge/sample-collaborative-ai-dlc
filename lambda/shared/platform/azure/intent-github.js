@@ -13,13 +13,19 @@ export function intentGitHubConfiguration(env, issueReader = false) {
   if (issueReader && !bindings.some((b) => b.issueReaderInstallationId)) return;
   const keyId = issueReader ? env.INTENT_GITHUB_READER_KEY_ID : env.INTENT_GITHUB_APP_KEY_ID;
   const app = issueReader ? env.INTENT_GITHUB_READER_APP_ID : env.INTENT_GITHUB_APP_ID;
-  if (issueReader && (keyId === env.INTENT_GITHUB_APP_KEY_ID || app === env.INTENT_GITHUB_APP_ID))
-    throw unavailable();
+  if (issueReader && app === env.INTENT_GITHUB_APP_ID) throw unavailable();
   const key = keyReference(keyId);
+  // Key Vault grants cover every version of a named signing key.
+  const conflicts = [env.INTENT_SESSION_SIGNING_KEY_ID, env.QUORUM_SESSION_SIGNING_KEY_ID];
+  if (issueReader) conflicts.push(env.INTENT_GITHUB_APP_KEY_ID);
   if (
     !/^[1-9]\d{0,15}$/.test(app ?? '') ||
     keyId !== key.origin + '/keys/' + key.name + '/' + key.version ||
-    [env.INTENT_SESSION_SIGNING_KEY_ID, env.QUORUM_SESSION_SIGNING_KEY_ID].includes(keyId)
+    conflicts.some((id) => {
+      if (!id) return false;
+      const other = keyReference(id);
+      return key.origin === other.origin && key.name.toLowerCase() === other.name.toLowerCase();
+    })
   )
     throw unavailable();
   return { bindings, keyId, app };

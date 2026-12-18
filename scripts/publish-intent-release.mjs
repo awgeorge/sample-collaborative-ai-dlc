@@ -211,24 +211,22 @@ export function verifyIntentBinding(binding, release) {
   if (binding.dashboard !== undefined) {
     const controller = binding.settings['azure-intent-controller'];
     const dashboard = binding.dashboard;
-    const fields = [
-      'APPLICATION_ORIGIN',
-      'INTENT_COPILOT_MODEL',
-      'INTENT_GITHUB_READER_APP_ID',
-      'INTENT_GITHUB_READER_KEY_ID',
-    ];
+    const identity = ['ENTRA_API_AUDIENCE', 'ENTRA_API_SCOPE', 'ENTRA_PLATFORM_ADMIN_ROLE'];
+    const readerFields = ['INTENT_GITHUB_READER_APP_ID', 'INTENT_GITHUB_READER_KEY_ID'];
+    const fields = [...identity, 'APPLICATION_ORIGIN', 'INTENT_COPILOT_MODEL', ...readerFields];
     if (
       !binding.drain_client_id ||
       !dashboard ||
       Object.keys(dashboard).some((name) => !fields.includes(name)) ||
       !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(dashboard.APPLICATION_ORIGIN) ||
+      identity.some((name) => typeof dashboard[name] !== 'string' || !dashboard[name].trim()) ||
       !isPinnedCopilotModel(dashboard.INTENT_COPILOT_MODEL)
     )
       throw new Error('Invalid dashboard binding');
     // Compare the reader against the controller's signing authority without
     // ever forwarding publication credentials to the API.
     const reader = intentGitHubConfiguration({ ...controller, ...dashboard }, true);
-    if (!reader && fields.slice(2).some((key) => Object.hasOwn(dashboard, key)))
+    if (!reader && readerFields.some((key) => Object.hasOwn(dashboard, key)))
       throw new Error('Unexpected dashboard reader');
   }
   return poolTarget(binding, release.worker_digest, 'intent');

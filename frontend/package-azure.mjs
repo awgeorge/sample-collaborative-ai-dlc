@@ -38,6 +38,7 @@ export function dashboardConfiguration({ frontend, routes, entra_redirect, conse
     const role = prefix === '/api/' ? 'api' : 'broker';
     if (
       typeof url !== 'string' ||
+      /\.(?:scm|privatelink)\.azurewebsites\.net$/.test(url) ||
       !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.azurewebsites\.net$/.test(url) ||
       !(
         url.startsWith(`https://${app[1]}-${role}.`) || url.startsWith(`https://${app[1]}-${role}-`)

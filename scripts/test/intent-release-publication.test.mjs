@@ -503,6 +503,9 @@ async function hosted(t, github = false, dashboard = false) {
         { ...repository, issueReaderInstallationId: 94 },
       ]);
       binding.dashboard = {
+        ENTRA_API_AUDIENCE: id(6),
+        ENTRA_API_SCOPE: 'access',
+        ENTRA_PLATFORM_ADMIN_ROLE: 'admin',
         APPLICATION_ORIGIN: 'https://app.example.org',
         INTENT_COPILOT_MODEL: 'pinned-v1',
         INTENT_GITHUB_READER_APP_ID: '456',
@@ -931,6 +934,12 @@ test('checks the private API against the manifest, controller and GitHub reader 
   assert.ok((await stage(first, 'readiness')).ready);
   for (const change of [
     { INTENT_RELEASE_SHA256: hash('stale') },
+    { ENTRA_API_AUDIENCE: id(7) },
+    { ENTRA_API_SCOPE: 'other' },
+    { ENTRA_PLATFORM_ADMIN_ROLE: 'other' },
+    { AZURE_COPILOT_TOKEN_VAULT_URL: 'unexpected' },
+    { QuorumStorage: 'overridden' },
+    { QuorumStorage__accountName: 'aidlctestijobs' },
     { INTENT_HUB_NAME: 'OtherHub' },
     { INTENT_STORAGE_ACCOUNT: 'aidlctestqjobs' },
     { COPILOT_OAUTH_CLIENT_ID: 'other' },

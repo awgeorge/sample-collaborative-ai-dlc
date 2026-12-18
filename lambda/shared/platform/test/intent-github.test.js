@@ -146,6 +146,14 @@ it('separates read-only issue imports from controller issue writes and preserves
     INTENT_GITHUB_READER_KEY_ID: env.INTENT_GITHUB_APP_KEY_ID.replace('/github/', '/reader/'),
   };
   expect(bindIntentGitHub(meta, intentGitHubBindings(settings))).toEqual([binding]);
+  const rotated =
+    settings.INTENT_GITHUB_APP_KEY_ID.split('/').slice(0, -1).join('/') + '/' + 'f'.repeat(32);
+  expect(() =>
+    createIntentGitHubAccess({
+      env: { ...settings, INTENT_GITHUB_READER_KEY_ID: rotated.replace('/github/', '/GitHub/') },
+      issueReader: true,
+    }),
+  ).toThrow('Hosted GitHub access unavailable');
   for (const issueReader of [true, false]) {
     const grant = issueReader ? 'read' : 'write';
     const { signer, fetcher, value } = app({ permissions: { issues: grant, metadata: 'read' } });

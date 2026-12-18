@@ -87,7 +87,9 @@ export function intentSiteControls({
       Object.entries(expected).some(([key, value]) => live[key] !== value) ||
       Object.keys(live).some(
         (key) =>
-          /^(?:AZURE_INTENT_|INTENT_|IntentStorage)/i.test(key) && !Object.hasOwn(expected, key),
+          /^(?:AZURE_INTENT_|INTENT_|IntentStorage|QuorumStorage$|QuorumStorage__accountName|AZURE_COPILOT_|COPILOT_OAUTH_)/i.test(
+            key,
+          ) && !Object.hasOwn(expected, key),
       )
     )
       throw new Error('Dashboard launch profile does not match the intent release');

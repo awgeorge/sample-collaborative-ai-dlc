@@ -74,7 +74,10 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
         },
         { for role, site in local.intent_routed_sites : "intent-${role}" => {
           sources = azurerm_subnet.intent_host[role].address_prefixes
-          hosts   = ["login.microsoftonline.com", "cdn.functions.azure.com"]
+          hosts = concat(
+            ["login.microsoftonline.com", "cdn.functions.azure.com"],
+            role == "controller" && local.intent_github != null ? ["api.github.com"] : []
+          )
         } },
         { for key, host in local.collaboration : "documents" => {
           sources = azurerm_subnet.documents[key].address_prefixes
@@ -86,7 +89,11 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
           sources = azurerm_subnet.quorum_host[key].address_prefixes
           hosts = concat(
             ["login.microsoftonline.com", "cdn.functions.azure.com"],
-            key == "broker" ? ["github.com", "api.github.com"] : []
+            key == "broker" ? ["github.com", "api.github.com"] : [],
+            key == "api" && try(var.intent_dashboard.issue_reader, null) != null ? [
+              "api.github.com", "github.com", "user-images.githubusercontent.com",
+              "private-user-images.githubusercontent.com", "github-production-user-asset-6210df.s3.amazonaws.com"
+            ] : []
           )
         } }
       )

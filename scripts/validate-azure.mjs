@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { githubAttachmentHosts } from '../lambda/shared/tracker-attachments.js';
 import { dashboardConfiguration } from '../frontend/package-azure.mjs';
 import { azureYjsConfiguration } from '../lambda/yjs-server/azure-config.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
@@ -29,6 +30,27 @@ import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
 
 function verifyCollaboration(plan, api) {
+  const rules = plan.resource_changes
+    .find(
+      (resource) =>
+        resource.type === 'azurerm_firewall_policy_rule_collection_group' &&
+        resource.name === 'quorum',
+    )
+    .change.after.application_rule_collection.find((group) => group.action === 'Allow').rule;
+  const destinations = (name) => rules.find((rule) => rule.name === name).destination_fqdns;
+  const functions = ['login.microsoftonline.com', 'cdn.functions.azure.com'];
+  assert.deepEqual(
+    destinations('api').toSorted(),
+    [...functions, 'api.github.com', ...githubAttachmentHosts].toSorted(),
+  );
+  assert.deepEqual(
+    destinations('intent-controller').toSorted(),
+    [...functions, 'api.github.com'].toSorted(),
+  );
+  for (const role of ['intent-gateway', 'intent-broker', 'documents'])
+    assert.ok(!destinations(role).some((name) => name.includes('github')));
+  for (const [name, value] of Object.entries(plan.output_changes.intent_deployment.after.dashboard))
+    assert.equal(api[name], value);
   const container = plan.resource_changes.find(
     (resource) => resource.type === 'azurerm_container_app' && resource.name === 'documents',
   ).change.after.template[0].container[0];
@@ -69,15 +91,14 @@ function verifyCollaboration(plan, api) {
       /CONTROL|COPILOT|QUORUM|INTENT|GITHUB|Storage|ADVERTISE/.test(name),
     ),
   );
-  const { frontend, entra_redirect, consent_redirect } =
-    plan.output_changes.collaboration_deployment.after;
   const deployment = plan.output_changes.collaboration_deployment.after;
+  const { frontend, entra_redirect, consent_redirect } = deployment;
   const { ingress } = dashboardConfiguration(deployment);
   assert.match(
     ingress,
-    /location \^~ \/api\/agent-auth\/copilot\/ \{\s+proxy_pass https:\/\/aidlctest-broker\./,
+    /location \^~ \/api\/agent-auth\/copilot\/ \{[^}]*proxy_pass https:\/\/aidlctest-broker\./,
   );
-  assert.match(ingress, /location \^~ \/api\/ \{\s+proxy_pass https:\/\/aidlctest-api\./);
+  assert.match(ingress, /location \^~ \/api\/ \{[^}]*proxy_pass https:\/\/aidlctest-api\./);
   assert.throws(() =>
     dashboardConfiguration({
       ...deployment,

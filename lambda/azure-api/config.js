@@ -72,8 +72,11 @@ export function azureIntentLaunchConfiguration(env = process.env, credential) {
     env.AZURE_INTENT_START_ENABLED !== 'true' ||
     !account ||
     account === env.QUORUM_STORAGE_ACCOUNT ||
-    env.QuorumStorage__blobServiceUri?.replace(/\/$/, '') ===
-      'https://' + account + '.blob.core.windows.net'
+    ['blob', 'table', 'queue'].some(
+      (service) =>
+        env[`QuorumStorage__${service}ServiceUri`]?.replace(/\/$/, '') ===
+        `https://${account}.${service}.core.windows.net`,
+    )
   )
     throw new PlatformError('INVALID_INTENT_PROFILE', 'A dedicated intent route is required', 503);
   const github = intentGitHubBindings(env);

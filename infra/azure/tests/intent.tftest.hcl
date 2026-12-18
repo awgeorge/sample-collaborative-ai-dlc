@@ -660,7 +660,7 @@ run "managed_intent_release" {
       length(azurerm_subnet_route_table_association.intent_host) == 3 &&
       alltrue([for group in azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection : group.action == "Deny" ? contains(one(group.rule).source_addresses, "10.241.0.0/24") :
         length(group.rule) == 5 && alltrue([for rule in group.rule : !contains(["intent-controller", "intent-broker", "intent-gateway"], rule.name) ||
-          toset(rule.destination_fqdns) == toset(["login.microsoftonline.com", "cdn.functions.azure.com"])
+          toset(rule.destination_fqdns) == toset(concat(["login.microsoftonline.com", "cdn.functions.azure.com"], rule.name == "intent-controller" ? ["api.github.com"] : []))
         ])
       ])
     )

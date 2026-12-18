@@ -83,7 +83,7 @@ variable "intent_dashboard" {
         can(regex("^[1-9][0-9]{0,15}$", var.intent_dashboard.issue_reader.app_id)) &&
         can(regex("^https://[a-z0-9-]+[.]vault[.]azure[.]net/keys/[A-Za-z0-9-]{1,127}/[a-f0-9]{32}$", var.intent_dashboard.issue_reader.app_key_id)) &&
         var.intent_dashboard.issue_reader.app_id != var.intent_applications.github.app_id &&
-        var.intent_dashboard.issue_reader.app_key_id != var.intent_applications.github.app_key_id,
+        lower(dirname(var.intent_dashboard.issue_reader.app_key_id)) != lower(dirname(var.intent_applications.github.app_key_id)),
       false) : var.intent_dashboard.issue_reader == null
     )
     error_message = "Issue import needs a separate reader App and versioned signing key only when a repository has an issue reader installation."
@@ -94,8 +94,11 @@ locals {
   # Only stable non-secret routing inputs enter the journal fingerprint.
   # The digest is verified against the actual manifest at each transition.
   intent_dashboard = var.intent_dashboard == null ? null : merge({
-    APPLICATION_ORIGIN   = try(var.quorum_applications.application_origin, null)
-    INTENT_COPILOT_MODEL = var.intent_dashboard.model
+    APPLICATION_ORIGIN        = try(var.quorum_applications.application_origin, null)
+    ENTRA_API_AUDIENCE        = try(var.quorum_host.api_audience, null)
+    ENTRA_API_SCOPE           = try(var.quorum_host.api_scope, null)
+    ENTRA_PLATFORM_ADMIN_ROLE = try(var.quorum_host.admin_role, null)
+    INTENT_COPILOT_MODEL      = var.intent_dashboard.model
     }, var.intent_dashboard.issue_reader == null ? {} : {
     INTENT_GITHUB_READER_APP_ID = var.intent_dashboard.issue_reader.app_id
     INTENT_GITHUB_READER_KEY_ID = var.intent_dashboard.issue_reader.app_key_id
