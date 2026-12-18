@@ -457,18 +457,15 @@ export function IntentOutcomeCallout({
       } else if (intent.hostedCopilot?.gitRecovery) {
         const { operation, repo, confirmed, total } = intent.hostedCopilot.gitRecovery;
         kind = 'stalled';
-        const waitingFor =
-          operation === 'verify'
-            ? 'final verification'
-            : operation === 'publish'
-              ? 'publication'
-              : operation === 'prepare'
-                ? 'commit preparation'
-                : operation === 'check'
-                  ? 'build and tests'
-                  : 'source checkout';
+        const waitingFor = {
+          pin: 'GitHub source checkout',
+          checkout: 'GitHub source checkout',
+          check: 'Build and tests',
+          prepare: 'GitHub commit preparation',
+          publish: 'GitHub publication',
+          verify: 'GitHub final verification',
+        }[operation];
         title =
-          'GitHub ' +
           waitingFor +
           ' pending' +
           (repo ? ' for ' + repo : '') +

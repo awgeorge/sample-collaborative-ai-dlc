@@ -572,34 +572,41 @@ describe('IntentOutcomeCallout — RUNNING', () => {
     expect(actionCount()).toBe(0);
   });
 
-  it('shows partial GitHub progress immediately and offers recovery for the existing run', async () => {
-    const recover = vi.fn();
-    renderCallout({
-      detail: {
-        ...RUNNING_HEALTHY,
-        intent: {
-          ...RUNNING_HEALTHY.intent,
-          hostedCopilot: {
-            model: 'approved',
-            runVersion: 'saved',
-            gitRecovery: {
-              operation: 'publish',
-              repo: 'team/app',
-              confirmed: 1,
-              total: 2,
-              canCancel: true,
+  it.each([
+    [
+      'publish',
+      'GitHub publication pending for team/app · 1 of 2 repositories confirmed · Retrying automatically',
+    ],
+    ['check', 'Build and tests pending for team/app · Retrying automatically'],
+  ] as const)(
+    'shows %s progress immediately and offers recovery for the existing run',
+    async (operation, message) => {
+      const recover = vi.fn();
+      renderCallout({
+        detail: {
+          ...RUNNING_HEALTHY,
+          intent: {
+            ...RUNNING_HEALTHY.intent,
+            hostedCopilot: {
+              model: 'approved',
+              runVersion: 'saved',
+              gitRecovery: {
+                operation,
+                repo: 'team/app',
+                confirmed: 1,
+                total: 2,
+                canCancel: true,
+              },
             },
           },
         },
-      },
-      actions: { recover: { onClick: recover } },
-    });
-    expect(status()).toHaveTextContent(
-      'GitHub publication pending for team/app · 1 of 2 repositories confirmed · Retrying automatically',
-    );
-    await userEvent.click(screen.getByRole('button', { name: 'Recover run' }));
-    expect(recover).toHaveBeenCalledOnce();
-  });
+        actions: { recover: { onClick: recover } },
+      });
+      expect(status()).toHaveTextContent(message);
+      await userEvent.click(screen.getByRole('button', { name: 'Recover run' }));
+      expect(recover).toHaveBeenCalledOnce();
+    },
+  );
 
   it('stalled: warning, coarse age, no pulse, nothing more than the line without a restart', () => {
     renderCallout({ detail: I5_STALLED, links: { details: '/space/retail-v2/intent/c93' } });
