@@ -1,3 +1,4 @@
+import type { AttachmentUpload } from './attachment-upload';
 import { downloadAttachment } from './attachment-download';
 import type { AidlcSettingValue } from '../lib/aidlcSettings';
 import { api, type ApiGetOptions } from './api';
@@ -253,14 +254,12 @@ export type TrackerAttachmentImportResult =
   | { status: 'imported'; attachment: IntentAttachment }
   | { status: 'skipped' | 'failed'; reason: string };
 
-export interface IntentAttachmentUpload {
+export interface IntentAttachmentUpload extends AttachmentUpload {
   attachmentId: string;
   filename: string;
   mimeType: string;
   size: number;
-  s3Key: string;
-  url: string;
-  fields: Record<string, string>;
+  s3Key?: string;
   expiresIn: number;
 }
 

@@ -397,6 +397,44 @@ describe('IntentComposePage', () => {
     expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
   });
 
+  it('sends incoming hosted draft files to the authenticated API and refreshes the attachment list', async () => {
+    useProjectCache.mockReturnValue({
+      project: baseProject({ intentAttachmentUploads: true }),
+      loading: false,
+    });
+    get.mockResolvedValue(
+      draftIntent({ hostedCopilot: { model: 'approved-model' }, executionEnabled: true }),
+    );
+    const file = new File(['note'], 'brief.txt', { type: 'text/plain' });
+    const descriptor = { filename: file.name, size: file.size, mimeType: file.type };
+    const upload = {
+      ...descriptor,
+      attachmentId: 'a',
+      transport: 'application',
+      contentType: file.type,
+      fields: {},
+      url: '/projects/p1/intents/i1/attachments/a/content',
+    };
+    attachmentUploadUrls.mockResolvedValue({ uploads: [upload] });
+    const put = vi.spyOn(api, 'putBinary').mockImplementation(async () => {
+      attachments.mockResolvedValue({ attachments: [upload], attachmentRevision: 1 });
+    });
+    try {
+      renderPage(undefined, { wizardStep: 1, incomingFiles: [file] });
+      expect(await screen.findByTestId('attachment-list')).toHaveTextContent('brief.txt');
+      expect(attachmentUploadUrls).toHaveBeenCalledWith('p1', 'i1', [descriptor]);
+      expect(put).toHaveBeenCalledExactlyOnceWith(
+        upload.url,
+        file,
+        file.type,
+        expect.any(AbortSignal),
+      );
+      expect(screen.getByTestId('attachment-picker')).toBeEnabled();
+    } finally {
+      put.mockRestore();
+    }
+  });
+
   it('imports hosted GitHub attachments by ID and offers retry and removal without manual uploads', async () => {
     trackerAttachments
       .mockReset()

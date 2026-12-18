@@ -19,7 +19,7 @@ import {
   type IntentGitSelection,
 } from '@/components/intent/IntentGitConfiguration';
 import { ApiError } from '@/services/api';
-import { uploadAttachment } from '@/services/attachment-upload';
+import { uploadAttachment, type AttachmentUpload } from '@/services/attachment-upload';
 import {
   attachmentType,
   MAX_ATTACHMENTS,
@@ -103,6 +103,9 @@ function IntentComposePageContent() {
   const displayedIntent = intent ?? createdIntent;
   const executionReason = intentExecutionDisabledReason(displayedIntent);
   const hosted = displayedIntent?.hostedCopilot;
+  const uploadsEnabled = hosted
+    ? project?.intentAttachmentUploads === true
+    : project?.intentAttachmentUploads !== false;
   const readOnly =
     spaceReadOnly || advancing || changingSource || displayedIntent?.readOnly === true;
   const [wizardStep, setWizardStep] = useState(routeState?.wizardStep === 1 ? 1 : 2);
@@ -352,7 +355,7 @@ function IntentComposePageContent() {
     };
   }, [projectId, intentId, loadedIntentId]);
 
-  const uploadFile = (upload: { url: string; fields: Record<string, string> }, file: File) =>
+  const uploadFile = (upload: AttachmentUpload, file: File) =>
     uploadAttachment(upload, file, new AbortController().signal, setUploadProgress).catch(
       (cause) => {
         throw new Error(`Failed to upload ${file.name}`, { cause });
@@ -412,6 +415,11 @@ function IntentComposePageContent() {
             // 404: nothing left to release.
             if (!(releaseError instanceof ApiError && releaseError.status === 404)) unreleased += 1;
           }
+        }
+        if (hosted) {
+          const refreshed = await intentsService.attachments(projectId, intentId);
+          setAttachments(refreshed.attachments);
+          setAttachmentRevision(refreshed.attachmentRevision);
         }
         const rejected = results.find(
           (result): result is PromiseRejectedResult => result.status === 'rejected',
@@ -476,8 +484,8 @@ function IntentComposePageContent() {
       replace: true,
       state,
     });
-    if (hosted) {
-      setAttachmentError('Hosted intents accept files imported from GitHub issues only.');
+    if (!uploadsEnabled) {
+      setAttachmentError('File uploads are unavailable for this draft.');
       setWizardStep(1);
       return;
     }
@@ -777,7 +785,7 @@ function IntentComposePageContent() {
               progress={uploadProgress}
               removingId={removingAttachmentId}
               error={attachmentError}
-              onPick={hosted ? undefined : handleAttachmentPick}
+              onPick={uploadsEnabled ? handleAttachmentPick : undefined}
               getFileUrl={(attachmentId, preview) =>
                 intentsService.attachmentDownload(projectId!, intentId!, attachmentId, preview)
               }
@@ -785,8 +793,8 @@ function IntentComposePageContent() {
             >
               {hosted && (intent?.source || attachments.length > 0) && (
                 <p className="text-xs text-muted-foreground">
-                  Review imported files before starting. Copilot can read UTF-8 text and PNG, JPEG
-                  or WebP images up to 1 MB. Other files are stored in the workspace only.
+                  Review attachments before starting. Copilot can read UTF-8 text and PNG, JPEG or
+                  WebP images up to 1 MB. Other files are stored in the workspace only.
                 </p>
               )}
               {intent?.source && intent.id === intentId && projectId && intentId && (
@@ -804,6 +812,7 @@ function IntentComposePageContent() {
                   disabled={
                     readOnly ||
                     starting ||
+                    Boolean(routeState?.incomingFiles?.length) ||
                     uploadProgress !== null ||
                     removingAttachmentId !== null ||
                     Boolean(executionReason)
