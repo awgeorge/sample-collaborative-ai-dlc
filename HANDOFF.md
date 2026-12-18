@@ -1,20 +1,16 @@
 # Azure adapter migration handoff
 
-**2026-12-18 update.** The owner resumed code-only work on trusted controller
-activities with focused local tests. The controller changes are local to
-`codex/azure-controller-activities` and are absent from the published checkpoint.
-Hosted execution and deployment stay disabled.
+**18 December 2026 update.** Start with the
+[Azure migration gap assessment](AZURE_MIGRATION_ASSESSMENT.md) for the
+current code, pilot blockers and validation limits. [PR #1](https://github.com/awgeorge/sample-collaborative-ai-dlc/pull/1)
+includes the trusted controller work and the integration with `awgeorge/main`.
+Hosted starts remain disabled by default. No cloud deployment was performed.
 
-**Published code checkpoint:** [awgeorge/sample-collaborative-ai-dlc, branch georwi01-risk-local-collaborative-ai-dlc](https://github.com/awgeorge/sample-collaborative-ai-dlc/tree/georwi01-risk-local-collaborative-ai-dlc), commit [`ce430b916c5b5aa0570095dfc8e2f329cf460974`](https://github.com/awgeorge/sample-collaborative-ai-dlc/commit/ce430b916c5b5aa0570095dfc8e2f329cf460974).
-
-The migration is substantial but unfinished. This is a preserved work-in-progress
-checkpoint, not a production-ready Azure deployment. No cloud provisioning or
-deployment was performed as part of this migration; hosted execution remains
-disabled. Publishing the checkpoint and these documents does not resume development.
-
-Read the [approved target plan](AZURE_PLATFORM_PLAN.md) alongside the
-[implementation guide](docs/development/azure-platform.md). The plan describes
-the destination; the implementation guide describes what actually exists.
+The remainder records the earlier [published checkpoint](https://github.com/awgeorge/sample-collaborative-ai-dlc/commit/ce430b916c5b5aa0570095dfc8e2f329cf460974)
+on [the migration branch](https://github.com/awgeorge/sample-collaborative-ai-dlc/tree/georwi01-risk-local-collaborative-ai-dlc).
+Its inventories, local branch names and test results are historical. Refer to
+the [approved target plan](AZURE_PLATFORM_PLAN.md) for scope and the
+[implementation guide](docs/development/azure-platform.md) for current contracts.
 
 ## What to give the next person
 
