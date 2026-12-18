@@ -1,6 +1,6 @@
 # Azure adapter migration handoff
 
-**2026-12-17 update.** The owner resumed code-only work on trusted controller
+**2026-12-18 update.** The owner resumed code-only work on trusted controller
 activities with focused local tests. The controller changes are local to
 `codex/azure-controller-activities` and are absent from the published checkpoint.
 Hosted execution and deployment stay disabled.
@@ -91,9 +91,10 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   retirement and workspace recovery from immutable Blob checkpoints.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
-  into a fresh CLI home. The isolated worker build, dedicated controller and
-  gateway packages and optional private DNS endpoints are available locally.
-  Hosted execution stays disabled.
+  into a fresh CLI home. Optional Terraform defines a private intent pool,
+  restricted worker egress and private endpoints. The manual release workflow
+  binds the worker and three ZIPs to one candidate, checks the stopped sites
+  and journals uploads. Hosted execution stays disabled.
 - Walking-skeleton reviews and explicit parallel execution mode decisions.
   Batch review checks current document revisions and repository integration.
 - Authenticated review and Quorum edit routes with an injected workflow listener.
@@ -150,9 +151,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
 
 **Missing or incomplete code:**
 
-- Dedicated intent session pool and app provisioning, image publication,
-  restricted egress and release wiring, hosted Codex token integration and
-  end-to-end agent execution with live providers.
+- Intent site, identity and task hub provisioning, automated drain checks,
+  activation and rollback, hosted Codex token integration and end-to-end
+  agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
 - Remaining gate kinds and drafts, new-intent pin capture, parallel
@@ -199,8 +200,10 @@ has finished and session cleanup has succeeded.
 The [hosted packaging guide](docs/development/azure-platform.md#hosted-intent-packages-and-private-endpoints)
 covers the image build context, three separate ZIPs and opt-in private
 endpoints. Use the runtime version from the generated context and pin the
-published image independently. The infrastructure expects existing private
-sites. The controller has no HTTP start route.
+published image independently. The [private pool and release guide](docs/development/azure-platform.md#private-intent-pool-and-release)
+covers the Terraform inputs, protected environments and stopped-site retries.
+The infrastructure expects existing private sites, identities and hub storage.
+The controller has no HTTP start route.
 
 The [governed Copilot guide](docs/development/azure-platform.md#governed-copilot-intent-stages)
 covers the starter's pinned account, the separate redemption ZIP and the
@@ -297,6 +300,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Intent release automation through `95e0a760` passed 110 focused tooling
+tests and 35 Terraform mock plans on 2026-12-18. Local checks loaded isolated
+ZIPs and verified generated bindings with the startup and deployment parsers.
+Registry, journal and OneDeploy calls used simulated transports. Docker was
+unavailable, so the OCI build and scan used fixtures. No workflow ran against
+GitHub, no Azure resources changed and no live network or provider was tested.
 
 Hosted intent wiring through `d493f16e` passed 407 focused platform and
 agent tests, 11 worker and Functions tooling tests, one native offline CLI

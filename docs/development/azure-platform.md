@@ -623,7 +623,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection, dedicated intent pool provisioning, parallel
+execution-integrated release selection, intent site and hub provisioning, parallel
 scheduling, rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
@@ -1104,9 +1104,9 @@ artifacts separately from the public API and Quorum release.
    Use `intent_endpoint_settings` for `INTENT_GATEWAY_ORIGIN` and
    `INTENT_BROKER_ORIGIN` on the hosts and worker. Use the HTTPS site origins
    for TLS. The worker accepts only RFC 1918 IPv4 destinations on these
-   connections. Verify private DNS from the session network and restrict
-   egress independently. Terraform leaves app creation, public-access controls,
-   dedicated pool provisioning, publication and activation to separate steps.
+   connections. Verify private DNS from the session network. The
+   [intent release](#private-intent-pool-and-release) adds the pool and a
+   separate controller endpoint. App creation and activation stay separate.
 
 **Worker.** Configure the two origins and `INTENT_SESSION_PUBLIC_KEY`
 (base64 DER SubjectPublicKeyInfo for the pinned P-256 key). The image sets
@@ -1115,7 +1115,8 @@ credentials, signing keys, user tokens and provider overrides out of the
 container. It runs as the Node user on port 8080 with `GET /health`.
 Use a writable private `/tmp` for each single-use session.
 
-**Host settings.** Enable just the matching flag on each dedicated site.
+**Host settings.** Keep all three roles disabled during publication. At
+activation, enable only the matching flag on each dedicated site.
 Use the same platform binding and versioned `INTENT_SESSION_SIGNING_KEY_ID`.
 Set `PLATFORM_PROVIDER=azure`, `AZURE_WORKFLOW_VERSION`, `AZURE_RUNTIME_PROFILE`
 and each site's passwordless `AZURE_POSTGRES_URL`. Provide all three distinct
@@ -1148,6 +1149,82 @@ for the artifacts container and the platform's `ENTRA_TENANT_ID` and
   separate token vault settings below. Keep its token access off both
   other identities. Existing standalone broker installations can continue
   using their original settings until the two origins are configured.
+
+### Private intent pool and release
+
+The manual **Intent Release** workflow prepares one immutable candidate and
+publishes it in two independently protected stages. It never applies Terraform,
+changes settings or starts a site. The Terraform inputs default off. A stopped
+host alone does not prove that its durable work has drained. Before replacing a
+pool, key, route or runtime, finish or explicitly retire all running and parked
+work and verify session cleanup. Keep the original profile available until then.
+
+1. **Prepare.** On the default branch select `prepare`. This job has no
+   publication identity. It runs `npm run package:intent-release -- <new-directory>`,
+   builds the Linux AMD64 OCI layout and scans it with the pinned Trivy OS
+   vulnerability gate. Review `release.json`, its SHA-256, the Git revision,
+   worker digest, runtime version and three ZIP hashes. Retain the artifact
+   and receipt independently before the seven-day workflow retention expires.
+2. **Publish the image.** The foundation can supply `intent_worker_publication`
+   before any sites or pool exist. Set `intent_publication = true` and supply
+   the existing `quorum_worker_publisher` principal. This reuses the single
+   registry-wide image publisher. Keep it separate from all runtime and
+   deployment identities. Run `worker` with the prepare run ID. This checks
+   the private registry, uploads a missing `intent-worker` digest without a
+   tag and reads the approved manifest back.
+3. **Provision the private route.** Supply the two `intent_private_endpoints`
+   hostnames and three existing user-assigned identities named
+   `<name>-intent-<role>` in the platform resource group. Pass the approved
+   `worker_digest` and `runtime_version` together in `intent_pool`, plus
+   `max_sessions` and optional `copilot_egress`. The last eighth of the VNet
+   hosts a dedicated internal Container Apps environment with private DNS,
+   zero ready sessions and a 600-second cooldown. The registry pull identity
+   has lifecycle `None`. Only the controller gets session execution and
+   cryptographic use of the dedicated key. Peers get key read access.
+4. **Bind the stopped hosts.** Supply `intent_applications` with
+   `controller_hostname`, `hub_name`, `storage_account`, `workflow_version`,
+   `runtime_profile` and `oauth_client_id`. This adds the controller private
+   endpoint, the private versioned `intent-releases` container and a
+   deployer grant for reading and writing journal blobs. Configure the three
+   existing private Node 22 Flex sites with their corresponding
+   `intent_deployment.settings` entries, including the disabled role flags.
+   Each site needs its own identity for host and deployment storage. Provide
+   those endpoints, private networking, dedicated hub storage, database grants,
+   artifact permissions and the token vault separately.
+5. **Publish ZIPs.** Select `applications` with the same prepare run ID.
+   The deployer needs registry read, pool and site inspection, app settings
+   read, private SCM publication and operation status access. It verifies
+   the existing image, live pool, stopped sites and pinned settings before
+   uploading the broker, gateway and controller in order. Save the receipt.
+   A repeat of the same approved attempt checks all recorded operations,
+   skips successes and can retry a confirmed failed tail. A missing operation
+   ID, conflicting source, configuration drift or changed history halts the
+   release. Reconcile ambiguous submissions independently before any further
+   publication. Intent activation, drain verification and rollback remain separate.
+
+**Workflow controls.** Set repository variable `INTENT_RELEASES_ENABLED=true`
+only after configuring the private `intent-release` runner and environment-bound
+OIDC federation. Publication requires a successful run of the same workflow,
+repository, default branch and current revision. It selects the artifact for
+that run attempt. Protect `intent-worker` and `intent-applications` separately.
+In each environment set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
+`AZURE_CLIENT_ID`, `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_BINDING`.
+Use the JSON output `intent_worker_publication` or `intent_deployment`,
+respectively. For applications also set `INTENT_RELEASE_FROM` to `initial`
+or the previous verified manifest hash. Retain the last trusted
+`journal_anchor` independently and pin its JSON as `INTENT_JOURNAL_ANCHOR`
+to check the linked history on later runs. Never put credentials in a binding.
+
+**Outbound traffic.** The default `disabled` profile blocks worker egress,
+including the private calls needed for execution. For governed Copilot choose
+one of the [restricted plans](#restricted-quorum-egress). The two pools can
+share a billable firewall. Each subnet gets its own Copilot and infrastructure
+allowlist. The intent security group permits same-subnet traffic and private
+HTTPS to the registry, gateway and broker. It denies metadata, the controller
+and other private services. Qualify DNS, routing, isolation, token redemption,
+provider traffic and denied destinations in a disposable session before
+activation. The release checks the pool's egress switch. Live firewall
+behavior requires a separate network check.
 
 ### Governed Copilot intent stages
 
@@ -1601,8 +1678,8 @@ IDs. It is null for model-only plans.
 The [session setting](https://learn.microsoft.com/en-us/azure/container-apps/session-pool)
 is binary. The default `quorum.copilot_egress = "disabled"` retains
 `EgressDisabled` and the original digest-based pool name. Any other supported
-selection adds a dedicated, billable Standard Azure Firewall and static
-outbound IP. The session template depends on the pool subnet's security
+selection uses the billable Standard Azure Firewall and static
+outbound IP shared with any enabled intent egress. The session template depends on the pool subnet's security
 group and [firewall route](https://learn.microsoft.com/en-us/azure/container-apps/use-azure-firewall).
 The image and destination sets determine the new pool origin. There is no
 arbitrary URL input or unrestricted profile.
@@ -2230,7 +2307,7 @@ session-scoped query cache.
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
 | Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image and private endpoints, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                           |
-| Missing implementation, not merely an unrun cloud check          | Dedicated intent pool and app provisioning, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                             |
+| Missing implementation, not merely an unrun cloud check          | Intent site and hub provisioning, automated intent drain and rollback, hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                  |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
