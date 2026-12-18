@@ -442,3 +442,16 @@ it('excludes leased Quorum starts and samples only this host’s pending work', 
   expect(Object.keys(c.gauges('aidlc_queue_depth'))).toEqual(['quorum-signals']);
   expect((await pending()).depth).toBe(0);
 });
+
+it('marks a failed plan on the activity while preserving its Durable acknowledgement', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const f = await host(async () => ({ ok: false }), undefined, c.host('aidlc-api'));
+  expect((await f.start()).status).toBe(202);
+  const { input } = f.client.startNew.mock.calls[0][1];
+  expect(await f.work(input, 'PLANNING')).toBe(true);
+  expect(await f.check(input)).toMatchObject({ state: 'FAILED' });
+  await c.shutdown();
+  expect(c.operations('quorum.phase')).toEqual({ error: 1 });
+});

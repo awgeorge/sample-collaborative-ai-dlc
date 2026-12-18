@@ -82,3 +82,27 @@ tests:
             exp_annotations:
               summary: Repeated intent.claim errors or retries in test
               description: Use the workflow and delivery panels, then inspect the matching error traces before retrying work.
+
+  - interval: 1m
+    input_series:
+      - series: 'aidlc_queue_oldest_age_seconds{aidlc_environment="test",queue="workers"}'
+        values: '300 360+60x5 0+0x3'
+      - series: 'aidlc_queue_oldest_age_seconds{aidlc_environment="other",queue="workers"}'
+        values: '300+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AidlcQueueBacklog
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: AidlcQueueBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              aidlc_environment: test
+              queue: workers
+            exp_annotations:
+              summary: Ready work is stalled in workers in test
+              description: Check the oldest ready work and queue depth panels, claim errors and controller health before retrying delivery.
+      - eval_time: 7m
+        alertname: AidlcQueueBacklog
+        exp_alerts: []

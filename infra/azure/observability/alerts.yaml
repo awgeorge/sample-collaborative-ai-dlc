@@ -4,7 +4,7 @@ groups:
       - alert: AidlcWorkflowFailures
         expr: |
           sum by (aidlc_environment, operation) (
-            increase(aidlc_operations_total{operation=~"workflow.claim|intent.claim|github.claim|workflow.signal|intent.step|intent.dispatch|intent.worker|quorum.phase|quorum.model|github.delivery",outcome=~"error|retry"}[10m])
+            increase(aidlc_operations_total{operation=~"queue.sample|workflow.claim|intent.claim|github.claim|workflow.signal|intent.step|intent.dispatch|intent.worker|quorum.phase|quorum.model|github.delivery",outcome=~"error|retry"}[10m])
           ) >= 3
         for: 2m
         labels:
@@ -41,3 +41,11 @@ groups:
         annotations:
           summary: 'Collaboration persistence failure in {{ $labels.aidlc_environment }}'
           description: 'Check snapshot storage and database lease health before restarting any document owner.'
+      - alert: AidlcQueueBacklog
+        expr: max by (aidlc_environment, queue) (aidlc_queue_oldest_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Ready work is stalled in {{ $labels.queue }} in {{ $labels.aidlc_environment }}'
+          description: 'Check the oldest ready work and queue depth panels, claim errors and controller health before retrying delivery.'
