@@ -18,7 +18,7 @@ const workflow = yaml.load(
 );
 
 test('only manual protected publication can request OIDC and the build only produces a candidate', () => {
-  assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
+  assert.deepEqual(Object.keys(workflow.on).toSorted(), ['push', 'workflow_dispatch']);
   assert.deepEqual(workflow.on.push, {
     paths: ['lambda/shared/platform/intent-npm-approval.json'],
   });

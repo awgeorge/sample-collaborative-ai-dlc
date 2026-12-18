@@ -1,6 +1,7 @@
 import { createPublicKey } from 'node:crypto';
 import { access, constants, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import approval from '../shared/platform/intent-npm-approval.json' with { type: 'json' };
 import { privateIntentPost } from './intent-private-http.js';
 import { createIntentWorker } from './intent-worker.js';
 import { installProcessGroupShutdown } from './cli/spawn.js';
@@ -35,12 +36,14 @@ export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}
   const runtimeVersion = intentRuntimeVersion(
     (await readFile(asset('runtime-version'), 'utf8')).trim(),
   );
+  const catalog = await readFile(asset('checks/npm-approval.json'), 'utf8');
+  if (catalog !== JSON.stringify(approval, null, 2) + '\n')
+    throw new Error('Worker npm catalog differs from the bundled approval');
   const copilotCommand = asset('node_modules/@github/copilot-linux-x64/copilot');
   await access(copilotCommand, constants.X_OK);
   await access(asset('.markitdown/bin/python'), constants.X_OK);
   for (const name of [
     'checks/intent-check-runner.js',
-    'checks/npm-approval.json',
     'checks/lib.es2022.d.ts',
     'mcp/gateway-proxy.js',
     'mcp/stdio-relay.js',

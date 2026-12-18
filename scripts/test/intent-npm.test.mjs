@@ -82,6 +82,23 @@ test('proposals are read-only, recording checks the reviewed bytes, and verifica
   ]);
 });
 
+test('a changed package pin needs a fresh proposal even if the bundled source is unchanged', (t) => {
+  const { review, manifest, info, packages } = fixture(t);
+  const original = review('propose');
+  review('record', original.sha256);
+  const row = packages['node_modules/sample'];
+  manifest.dependencies.sample = '1.1.0';
+  info.sample.version = row.version = manifest.dependencies.sample;
+  row.resolved = 'https://registry.npmjs.org/sample/-/sample-1.1.0.tgz';
+  row.integrity = 'sha512-' + hash('sha512', 'updated sample', 'base64');
+  const updated = review('propose');
+  assert.notEqual(updated.sha256, original.sha256);
+  assert.throws(() => review('record', original.sha256), /changed/);
+  assert.throws(() => review('verify'), /Unreviewed/);
+  review('record', updated.sha256);
+  assert.deepEqual(review('verify'), updated);
+});
+
 test('rejects unpinned, unapproved and non-portable inputs even at proposal time', (t) => {
   for (const change of [
     (f) => (f.manifest.dependencies.leaf = '^1.0.0'),
@@ -92,6 +109,7 @@ test('rejects unpinned, unapproved and non-portable inputs even at proposal time
     (f) => (f.packages['node_modules/leaf'].optionalDependencies = { external: '*' }),
     (f) => (f.manifest.intentLibraries = 'sample'),
     (f) => (f.packages['node_modules/sample/node_modules/leaf'] = {}),
+    (f) => (f.packages['lambda/agentcore/node_modules/leaf'] = {}),
     (f) => (f.info.sample.dependencies = { leaf: 'latest' }),
     (f) => (f.info.leaf.version = '2.0.0'),
     (f) => (f.info.sample.scripts = { postinstall: 'unsafe' }),

@@ -11,8 +11,8 @@ const workspace = 'lambda/agentcore/checks';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const sha = (bytes) => hash('sha256', bytes);
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
-const ensure = (valid) => {
-  if (!valid) throw new Error('Invalid intent npm release input');
+const ensure = (valid, reason = 'expected regular, bounded ESM files and declarations') => {
+  if (!valid) throw new Error('Invalid intent npm release input, ' + reason);
 };
 const segment = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$/;
 const compiler = 'typescript';
@@ -70,7 +70,9 @@ function library(dir, info, policy) {
       }
     }
   }
-  const license = readdirSync(dir).find((file) => /^licen[sc]e(\.md)?$/i.test(file));
+  const license = readdirSync(dir)
+    .toSorted()
+    .find((file) => /^licen[sc]e(\.md)?$/i.test(file));
   ensure(license && Object.keys(files).length <= 512);
   const content = { files, license: read(license) };
   const bytes = JSON.stringify(content);
@@ -88,15 +90,20 @@ export function proposeCatalog(directory = root) {
       requested &&
       typeof requested === 'object' &&
       !Array.isArray(requested) &&
-      isDeepStrictEqual(lock.packages[workspace].dependencies, manifest.dependencies),
+      isDeepStrictEqual(lock.packages[workspace]?.dependencies, manifest.dependencies),
+    'check intentLibraries and the workspace lock',
   );
   const names = Object.keys(requested);
-  ensure(names.length > 0 && names.length <= 32 && !names.includes(compiler));
+  ensure(
+    names.length > 0 && names.length <= 32 && !names.includes(compiler),
+    'select 1 to 32 runtime libraries excluding TypeScript',
+  );
   const libraries = {};
   const packages = {};
   for (const name of [...names, compiler].toSorted()) {
     ensure(
       segment.test(name) && name !== 'constructor' && Object.hasOwn(manifest.dependencies, name),
+      'expected a directly pinned, unscoped package',
     );
     const key = 'node_modules/' + name;
     const dir = resolve(base, key);
@@ -118,12 +125,16 @@ export function proposeCatalog(directory = root) {
         !row.optional &&
         !row.peer &&
         !row.inBundle,
+      `check registry, version, integrity and dependency flags for ${name}`,
     );
     // The release and the guest use exactly one flattened dependency graph.
     ensure(
       !Object.keys(lock.packages).some(
-        (path) => path === workspace + '/' + key || path.startsWith(key + '/node_modules/'),
+        (path) =>
+          [workspace, 'lambda/agentcore', 'lambda'].some((parent) => path === parent + '/' + key) ||
+          path.startsWith(key + '/node_modules/'),
       ),
+      `expected a flat lock for ${name}`,
     );
     const info = JSON.parse(regularFile(dir, 'package.json'));
     ensure(
@@ -146,12 +157,16 @@ export function proposeCatalog(directory = root) {
             typeof info.dependencies === 'object' &&
             !Array.isArray(info.dependencies))) &&
         isDeepStrictEqual(row.dependencies, info.dependencies),
+      `check installed metadata, lifecycle scripts and dependency edges for ${name}`,
     );
     const dependencies = {};
     for (const child of Object.keys(info.dependencies ?? {}).toSorted()) {
       const v = manifest.dependencies[child];
       const spec = info.dependencies[child];
-      ensure(names.includes(child) && [v, '^' + v, '~' + v].includes(spec));
+      ensure(
+        names.includes(child) && [v, '^' + v, '~' + v].includes(spec),
+        `unapproved dependency or selector in ${name}`,
+      );
       dependencies[child] = spec;
     }
     const pin = {
@@ -171,6 +186,7 @@ export function proposeCatalog(directory = root) {
   ensure(Buffer.byteLength(JSON.stringify(libraries)) <= 8 * 1024 * 1024);
   const catalog = { version: 1, profile: 'typescript-npm-v1', packages };
   const bytes = JSON.stringify(catalog, null, 2) + '\n';
+  ensure(Buffer.byteLength(bytes) <= 128 * 1024, 'catalog exceeds 128 KiB');
   return { libraries, catalog, bytes, sha256: sha(bytes) };
 }
 

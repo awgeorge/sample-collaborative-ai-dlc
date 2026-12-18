@@ -194,6 +194,10 @@ test('the isolated worker starts from a reproducible standalone context with pin
     'create_artifact',
     'send_output',
   ]);
+  const catalog = 'checks/npm-approval.json';
+  await writeFile(path.join(dir, catalog), JSON.stringify(changed));
+  await assert.rejects(loadIntentWorker(env), /bundled approval/);
+  await writeFile(path.join(dir, catalog), await readFile(path.join(root, 'other', catalog)));
   await rm(path.join(dir, runner));
   await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
   await writeFile(path.join(dir, runner), await readFile(path.join(root, 'other', runner)));
