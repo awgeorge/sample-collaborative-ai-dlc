@@ -524,6 +524,9 @@ async function hosted(t) {
       env: {
         ...f.apps.env,
         INTENT_ACTIVATION_ENABLED: 'true',
+        ...(action === 'applications' && {
+          INTENT_SOURCE_BINDING: JSON.stringify(first.apps.binding),
+        }),
         INTENT_RELEASE_FROM: receipt.sha256,
         INTENT_JOURNAL_ANCHOR: JSON.stringify(receipt.journal_anchor),
         ...env,
@@ -609,7 +612,7 @@ test('rollback drains both pools, resumes verified uploads and leaves the predec
     stage(first, 'rollback', next, { ...rollbackEnv(second), ...changes });
   const before = writes.length;
   await assert.rejects(restore({ INTENT_ROLLBACK_ENABLED: 'false' }), /protected/);
-  await assert.rejects(restore(rollbackEnv(first)), /rollback source/);
+  await assert.rejects(restore(rollbackEnv(first)), /release source/);
   assert.equal(writes.length, before);
   assert.equal(state.row.active, next.sha256);
   for (const f of [second, first]) {
@@ -718,7 +721,7 @@ test('refuses to replace unmanaged settings and to publish against an active rel
   const { first, stage, settings, writes, state } = await hosted(t);
   const controller = settings()[targets.at(-1)];
   controller.EXTRA = 'unexpected';
-  await assert.rejects(stage(first, 'activate'), /Unmanaged/);
+  await assert.rejects(stage(first, 'activate'), /private intent settings/);
   assert.equal(state.row.active, null);
   assert.deepEqual(writes, []);
   delete controller.EXTRA;
@@ -751,4 +754,42 @@ test('drain works after artifact expiry only with the pinned source, revision an
   assert.equal(state.row.active, null);
   assert.equal(running.size, 0);
   await assert.rejects(stage(first, 'activate'));
+});
+
+test('a managed forward switch must prove the previous route and share its hub, signing key and peers', async (t) => {
+  const { first, stage, candidate, state } = await hosted(t);
+  const next = await candidate(hash('next'));
+  await assert.rejects(
+    stage(next, 'applications', undefined, { INTENT_SOURCE_BINDING: '' }),
+    /release source/,
+  );
+  await assert.rejects(
+    stage(next, 'applications', undefined, { INTENT_JOURNAL_ANCHOR: '' }),
+    /protected/,
+  );
+  const old = structuredClone(first.apps.binding);
+  old.settings['azure-intent-controller'].AzureFunctionsJobHost__extensions__durableTask__hubName =
+    'OtherHub';
+  await assert.rejects(
+    stage(next, 'applications', undefined, { INTENT_SOURCE_BINDING: JSON.stringify(old) }),
+    /release source/,
+  );
+  const current = next.apps.binding;
+  current.settings[
+    'azure-intent-controller'
+  ].AzureFunctionsJobHost__extensions__durableTask__hubName = 'OtherHub';
+  current.pool_settings.route_sha256 = intentRouteHash(current.settings);
+  await assert.rejects(
+    stage(next, 'applications', undefined, {
+      INTENT_DRAIN_BINDING: JSON.stringify({ ...state.verifier, hub_name: 'OtherHub' }),
+    }),
+    /release source/,
+  );
+  assert.deepEqual(next.sent, []);
+});
+
+test('a registered maintenance identity cannot be silently dropped from the release binding', async (t) => {
+  const { first, stage } = await hosted(t);
+  delete first.apps.binding.drain_client_id;
+  await assert.rejects(stage(first, 'applications'), /drain route/);
 });

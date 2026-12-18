@@ -69,11 +69,15 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.equal(publish.steps.at(-2).if, "inputs.stage != 'drain'");
   for (const [stage, key] of [
     ["!= 'worker'", 'INTENT_DRAIN_BINDING'],
-    ["== 'rollback'", 'INTENT_SOURCE_BINDING'],
+
     ["== 'activate'", 'INTENT_ACTIVATION_ENABLED'],
     ["== 'rollback'", 'INTENT_ROLLBACK_ENABLED'],
   ])
     assert.equal(last.env[key], '${{ inputs.stage ' + stage + ' && vars.' + key + " || '' }}");
+  assert.equal(
+    last.env.INTENT_SOURCE_BINDING,
+    "${{ (inputs.stage == 'applications' || inputs.stage == 'rollback') && vars.INTENT_SOURCE_BINDING || '' }}",
+  );
   assert.equal(last.env.INTENT_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });

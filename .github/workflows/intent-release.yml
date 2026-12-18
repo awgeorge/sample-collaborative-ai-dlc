@@ -114,7 +114,7 @@ jobs:
           INTENT_RELEASE_FROM: ${{ vars.INTENT_RELEASE_FROM }}
           INTENT_JOURNAL_ANCHOR: ${{ inputs.stage != 'worker' && vars.INTENT_JOURNAL_ANCHOR || '' }}
           INTENT_DRAIN_BINDING: ${{ inputs.stage != 'worker' && vars.INTENT_DRAIN_BINDING || '' }}
-          INTENT_SOURCE_BINDING: ${{ inputs.stage == 'rollback' && vars.INTENT_SOURCE_BINDING || '' }}
+          INTENT_SOURCE_BINDING: ${{ (inputs.stage == 'applications' || inputs.stage == 'rollback') && vars.INTENT_SOURCE_BINDING || '' }}
           INTENT_ACTIVATION_ENABLED: ${{ inputs.stage == 'activate' && vars.INTENT_ACTIVATION_ENABLED || '' }}
           INTENT_ROLLBACK_ENABLED: ${{ inputs.stage == 'rollback' && vars.INTENT_ROLLBACK_ENABLED || '' }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}

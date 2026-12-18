@@ -168,6 +168,7 @@ function verifyLiveHost(binding, target, site, settings) {
   const [identity] = Object.values(site.identity.userAssignedIdentities);
   if (
     !settings ||
+    (binding.drain_client_id && Object.keys(settings).length !== Object.keys(expected).length) ||
     site.properties.defaultHostName !== binding.hostnames[roleName(target)] ||
     (identity.clientId !== undefined &&
       identity.clientId.toLowerCase() !== expected.AzureWebJobsStorage__clientId.toLowerCase()) ||
@@ -214,7 +215,7 @@ export const intentMaintenance = (stage) =>
 // Only the worker image, capacity, pool and matching runtime may change.
 // Rebuild the permitted source binding and compare it with the protected
 // output as well as the release journal before using either pool.
-function rollbackSource(binding, source, record) {
+function verifySource(binding, source, record) {
   const settings = structuredClone(binding.settings);
   const controller = settings['azure-intent-controller'];
   controller.INTENT_SESSION_POOL_ORIGIN = record.pool_origin;
@@ -230,10 +231,11 @@ function rollbackSource(binding, source, record) {
   };
   if (
     !isDeepStrictEqual(source, expected) ||
+    (source.pool_origin === binding.pool_origin && !isDeepStrictEqual(source, binding)) ||
     source.pool_settings.public_key_sha256 !== binding.pool_settings.public_key_sha256 ||
     source.pool_settings.copilot_egress !== binding.pool_settings.copilot_egress
   )
-    throw new Error('Unverified intent rollback source');
+    throw new Error('Unverified intent release source');
   verifyIntentBinding(source, {
     worker_digest: record.worker_digest,
     runtime_version: controller.INTENT_RUNTIME_VERSION,
@@ -290,11 +292,11 @@ export async function publishIntentRelease({
       throw new Error('Expected a dedicated intent worker publisher');
   } else {
     pool = verifyIntentBinding(binding, release);
-    if (lifecycle || binding.drain_client_id) {
+    if (lifecycle || Object.hasOwn(binding, 'drain_client_id') || env.INTENT_DRAIN_BINDING) {
       verifyIntentDrainTarget(binding, JSON.parse(env.INTENT_DRAIN_BINDING || 'null'));
       if (
         !binding.settings['azure-intent-controller'].AzureWebJobsStorage__accountName ||
-        (lifecycle && !env.INTENT_JOURNAL_ANCHOR) ||
+        ((lifecycle || from !== 'initial') && !env.INTENT_JOURNAL_ANCHOR) ||
         (stage === 'activate' &&
           (env.INTENT_ACTIVATION_ENABLED !== 'true' ||
             binding.pool_settings.copilot_egress === 'disabled')) ||
@@ -343,10 +345,13 @@ export async function publishIntentRelease({
       pool_settings: binding.pool_settings,
     },
   });
-  const source = rollback
-    ? rollbackSource(binding, JSON.parse(env.INTENT_SOURCE_BINDING), plan.drainSource)
-    : plan.drainSource && binding.drain_client_id
-      ? { ...binding, ...plan.drainSource }
+  const source =
+    plan.drainSource && binding.drain_client_id
+      ? verifySource(
+          binding,
+          env.INTENT_SOURCE_BINDING ? JSON.parse(env.INTENT_SOURCE_BINDING) : binding,
+          plan.drainSource,
+        )
       : binding;
   async function verifyPools() {
     const probe = { ...request, signal: AbortSignal.timeout(30000) };

@@ -15,6 +15,8 @@ function fixture() {
     settings: {
       'azure-intent-controller': {
         AZURE_INTENT_BROKER_CLIENT_ID: 'broker',
+        AZURE_BROKER_CLIENT_ID: 'consent',
+        AZURE_CONTROL_CLIENT_ID: 'control',
         AZURE_INTENT_GATEWAY_CLIENT_ID: 'gateway',
         AZURE_INTENT_CONTROLLER_CLIENT_ID: 'controller',
         IntentStorage__blobServiceUri: 'https://aidlctestijobs.blob.core.windows.net/',

@@ -57,12 +57,7 @@ export function intentSiteControls({ binding, source, request, verifyHost, wait 
         : binding;
     if (site.role === 'controller' && running && route.pool_origin !== source.pool_origin)
       throw new Error('Unexpected running intent route');
-    const expected = route.settings[site.target];
     verifyHost(route, site.target, resource, { ...settings, [site.flag]: 'false' });
-    // PUT replaces all settings. Never silently drop extras or send a
-    // secret read from a site back through the deployment path.
-    if (Object.keys(settings).length !== Object.keys(expected).length)
-      throw new Error('Unmanaged intent app settings');
     return { running, enabled: flag === 'true', route };
   }
 
@@ -173,7 +168,7 @@ export async function manageIntentSites({ stage, from, controls, plan, drain, ve
     return evidence;
   };
   await plan.verifyVersion();
-  await controls.verifySites();
+  await controls.verifySites(stage === 'readiness' ? active !== null : undefined);
   // Never switch the route under an outstanding operation, even when
   // rolling back a partially submitted forward deployment.
   if (stage === 'rollback')

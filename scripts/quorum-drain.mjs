@@ -250,6 +250,8 @@ export function verifyIntentDrainTarget(binding, value) {
     verifier.client_id.toLowerCase() !== binding.drain_client_id?.toLowerCase() ||
     [
       binding.publisher_id,
+      controller.AZURE_BROKER_CLIENT_ID,
+      controller.AZURE_CONTROL_CLIENT_ID,
       controller.AZURE_INTENT_CONTROLLER_CLIENT_ID,
       controller.AZURE_INTENT_GATEWAY_CLIENT_ID,
       controller.AZURE_INTENT_BROKER_CLIENT_ID,
