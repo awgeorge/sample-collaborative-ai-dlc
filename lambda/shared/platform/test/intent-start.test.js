@@ -2316,7 +2316,7 @@ it('offers only approved GitHub issues to members and pins the verified source a
   const input = { draftOnly: true, title: 'Seed', prompt: 'Imported text', source };
   expect((await api(other)(list)).status).toBe(403);
   expect((await api(other)(path, 'POST', input)).status).toBe(403);
-  expect((await call(list.replace('-81', '-82'))).status).toBe(409);
+  expect((await call(list.replace(source.bindingId, 'github-issues-82'))).status).toBe(409);
   expect(issueFetch).not.toHaveBeenCalled();
   const project = (await call(rootPath)).body;
   expect(project.trackers).toMatchObject([{ id: source.bindingId, externalProjectKey: repo }]);
