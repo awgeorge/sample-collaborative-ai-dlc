@@ -1,3 +1,4 @@
+import { HOSTED_LANE_RESTART } from '@/lib/intentActions';
 import * as React from 'react';
 import { Link } from 'react-router';
 import {
@@ -368,7 +369,10 @@ export function IntentOutcomeCallout({
   };
   const restartStageConfirm = (stageId: string): Confirmation => ({
     title: `Restart from ${stageName(stageId)}?`,
-    description: `Agents run this stage and everything after it again, so new costs apply. Completed stages are kept; the previous attempt stays in history.${costSentence}`,
+    description:
+      intent.hostedCopilot?.runVersion && stages.some((s) => s.stageId === stageId && s.unitSlug)
+        ? HOSTED_LANE_RESTART + ' New costs apply.' + costSentence
+        : `Agents run this stage and everything after it again, so new costs apply. Completed stages are kept; the previous attempt stays in history.${costSentence}`,
     confirm: 'Restart from this stage',
   });
   // Restart from the stage when the caller allows it, else the whole workflow.

@@ -465,6 +465,7 @@ function StageRow({
   const failure = row.runtimeError ? describeFailure(undefined, row.runtimeError) : null;
   // Any writer may retry a FAILED run; other retries require stage permission.
   const canRetry =
+    !(row.unitSlug && detail?.intent.hostedCopilot) &&
     (mayControlStage(row.stageId) ||
       (!readOnly &&
         detail?.intent.status === 'FAILED' &&

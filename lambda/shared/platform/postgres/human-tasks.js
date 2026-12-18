@@ -369,6 +369,7 @@ export function createHumanTaskRepository({
           }),
         };
         const saved = await put(db, updated);
+        if (meta.hostedLanesParked) await saveMeta(db, { ...meta, hostedLanesParked: false });
         if (runId)
           await db.query(
             'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',

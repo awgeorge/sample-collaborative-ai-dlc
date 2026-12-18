@@ -1479,3 +1479,33 @@ it('retires an old DAG before re-promotion and never recycles a returning lane a
   expect(fresh.units.map((u) => u.slug).toSorted()).toEqual(['a', 'new']);
   expect(fresh.stages.find((s) => s.unitSlug === 'a').attempt).toBe(1);
 });
+
+it('offers rewind only at a fully parked lane boundary and withdraws it on the first answer', async () => {
+  const f = await hostedLanes();
+  const detail = async () => (await f.call(f.resource, 'GET')).body.intent;
+  expect((await detail()).hostedCopilot.lanesParked).toBe(true);
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('gated');
+  const request = { fromStageId: f.first.stageId };
+  expect((await f.post('rewind', request)).status).toBe(409);
+  await Promise.all(f.dispatch.mock.calls.slice(-2).map(([c]) => f.complete(c)));
+  await f.drive();
+  const [b, c] = f.dispatch.mock.calls.slice(-2).map(([call]) => call);
+  await f.complete(b);
+  await f.drive();
+  expect((await detail()).hostedCopilot.lanesParked).toBeUndefined();
+  expect((await f.post('cancel')).status).toBe(409);
+  await f.complete(c);
+  await f.drive();
+  expect((await detail()).hostedCopilot.lanesParked).toBe(true);
+  const task = await f.pending('b');
+  await f.call(f.resource + '/gates/' + task.humanTaskId + '/answer', 'POST', {
+    answer: { decision: 'approve' },
+  });
+  expect((await f.post('rewind', request)).status).toBe(409);
+  expect((await detail()).hostedCopilot.lanesParked).toBeUndefined();
+  await f.drive();
+  expect((await f.post('rewind', request)).status).toBe(202);
+  expect((await f.records()).humanTasks.some((t) => t.status === 'pending')).toBe(false);
+});

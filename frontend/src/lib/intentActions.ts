@@ -6,6 +6,8 @@ const RESHAPE_STATUSES: ReadonlySet<Intent['status']> = new Set(['WAITING', 'FAI
 /** Why a Viewer's intent action is disabled: they read the run but change nothing (#777). */
 export const VIEW_ONLY_REASON = 'You have view-only access to this space.';
 export const HISTORY_READ_ONLY_REASON = 'This intent is read-only history in this deployment.';
+export const HOSTED_LANE_RESTART =
+  'This restarts all units in the section and all later work. If any unit has unfinished earlier stages, the section restarts from the beginning.';
 export const HOSTED_ACTION_UNAVAILABLE = 'This action is unavailable for hosted Copilot intents.';
 
 export function intentExecutionDisabledReason(

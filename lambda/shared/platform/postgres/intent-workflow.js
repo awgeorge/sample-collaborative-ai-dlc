@@ -397,6 +397,7 @@ export function createIntentWorkflowRepository({
     const saved = await saveMeta(db, {
       ...meta,
       status,
+      ...(meta.hostedLanesParked && { hostedLanesParked: false }),
       completedAt: now,
       failureReason: failureReason ?? null,
     });

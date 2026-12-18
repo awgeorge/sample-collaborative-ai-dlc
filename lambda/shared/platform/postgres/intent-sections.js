@@ -228,6 +228,13 @@ export function createIntentSections({
   async function failed(context, reason) {
     const { run, cursor, db } = context;
     if (cursor?.slug) {
+      const failedStage =
+        run.plan.stages[Math.min(cursor.index ?? run.section.first, run.section.last)];
+      context.meta = {
+        ...context.meta,
+        currentStage: failedStage.stageId,
+        currentPhase: failedStage.phase,
+      };
       await unit(context, cursor, 'FAILED', { failureReason: reason });
       for (const lane of run.section.lanes) {
         const blocked = lane.dependsOn.find((slug) =>
@@ -266,6 +273,7 @@ export function createIntentSections({
       skeleton ? l.slug === solo : l.slug !== solo && (!gated || l.batchIndex === section.batch),
     );
     const active = group.filter((l) => l.state === 'RUNNING');
+    let parked = 0;
     // Skip parked lanes entirely until their own answer is committed.
     for (const cursor of active) {
       const child = await loadCursor(context, cursor);
@@ -275,8 +283,10 @@ export function createIntentSections({
       if (
         row.callbackClosed &&
         (await read(meta.executionId, 'HUMAN#' + id, db))?.status === 'pending'
-      )
+      ) {
+        parked++;
         continue;
+      }
       return inspect(child);
     }
     const ready = group.find(
@@ -340,7 +350,13 @@ export function createIntentSections({
       await put(db, run);
       return { merge: section.merging };
     }
-    if (active.length) return waiting;
+    if (active.length) {
+      // META stays RUNNING so each answer can resume independently. Advertise
+      // a safe restart only once every outstanding callback has closed.
+      if (parked === active.length && !meta.hostedLanesParked)
+        await saveMeta(db, { ...meta, hostedLanesParked: true });
+      return waiting;
+    }
     if (group.some((l) => l.state !== 'MERGED'))
       throw conditionalFailure('Unresolved lane prerequisites');
     if (skeleton) return review(context, 'skeleton', plan);

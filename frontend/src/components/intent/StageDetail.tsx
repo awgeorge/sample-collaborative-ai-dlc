@@ -1,3 +1,4 @@
+import { HOSTED_LANE_RESTART } from '@/lib/intentActions';
 import { useSpacePermissions } from '@/contexts/SpacePermissionsContext';
 import { artifactReference } from '@/contexts/artifactContent';
 import { useMemo, useState } from 'react';
@@ -194,7 +195,7 @@ function RestartDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { rewindIntent } = useIntent();
+  const { rewindIntent, detail } = useIntent();
   const [guidance, setGuidance] = useState('');
   const [busy, setBusy] = useState(false);
   const returnFocus = useReturnFocus(open);
@@ -230,8 +231,10 @@ function RestartDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>Restart from {stageName}?</AlertDialogTitle>
           <AlertDialogDescription>
-            {stageName} and every stage after it will run again. Documents those stages produced are
-            kept as history and replaced by the new run.
+            {detail?.intent.hostedCopilot?.runVersion && row.unitSlug
+              ? HOSTED_LANE_RESTART
+              : stageName + ' and every stage after it will run again.'}{' '}
+            Documents those stages produced are kept as history and replaced by the new run.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="space-y-1.5">
@@ -322,7 +325,8 @@ export function StageDetail({
   const canRewind =
     mayControlStage(row.stageId) &&
     row.planned &&
-    REWINDABLE_STATUSES.has(detail?.intent.status ?? '') &&
+    (detail?.intent.hostedCopilot?.lanesParked ||
+      REWINDABLE_STATUSES.has(detail?.intent.status ?? '')) &&
     row.state !== 'PENDING' &&
     row.state !== 'SKIPPED';
   // One-click retry for a FAILED stage: same reset + relaunch as a rewind,
@@ -330,6 +334,7 @@ export function StageDetail({
   // Any writer may retry a FAILED run (recovery); otherwise retry is a
   // stage decision.
   const canRetry =
+    !(row.unitSlug && detail?.intent.hostedCopilot) &&
     row.state === 'FAILED' &&
     (canRewind ||
       (!readOnly &&

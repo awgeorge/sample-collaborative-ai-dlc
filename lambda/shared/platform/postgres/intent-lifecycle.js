@@ -1,3 +1,4 @@
+import { stageFor } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildEventRow } from '../../v2-process-keys.js';
 import { loadPinnedLibrary } from '../authorization.js';
@@ -69,6 +70,32 @@ export function createIntentLifecycle({
       if (!isDeepStrictEqual(run?.scope, scope) || !run.copilot || !run.plan?.stages[run.index])
         throw conditionalFailure();
       const stage = run.plan.stages[run.index];
+      const activeLanes = run.section?.lanes.filter((l) => l.state === 'RUNNING') ?? [];
+      const sectionStages = run.section
+        ? run.plan.stages
+            .filter((s) => s.parallelSection === run.section.index)
+            .map((s) => s.stageId)
+        : null;
+      let parked = false;
+      if (
+        meta.hostedLanesParked &&
+        meta.status === 'RUNNING' &&
+        activeLanes.length &&
+        !run.section.merging
+      ) {
+        for (const lane of activeLanes) {
+          const instance = stageFor(run, lane).stageInstanceId;
+          const row = await read(intentId, 'STAGE#' + instance, db);
+          if (
+            !row?.callbackClosed ||
+            row.stageCallbackId !== lane.callback ||
+            row.orchestratorRunId !== scope.orchestratorRunId ||
+            row.attempt !== lane.attempt
+          )
+            throw conditionalFailure('A lane is still active');
+        }
+        parked = true;
+      }
       const decide = async (stageIds) => {
         if (!needsWorkflow(reviewer)) return;
         if (!pinned || !isDeepStrictEqual(before.meta, meta))
@@ -76,7 +103,7 @@ export function createIntentLifecycle({
         await requireWorkflowDecision(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
       };
       await checkEditWindow(db, meta);
-      return change({ db, meta, run, stage, actor: userId, decide });
+      return change({ db, meta, run, stage, actor: userId, decide, sectionStages, parked });
     });
   }
 
@@ -85,13 +112,13 @@ export function createIntentLifecycle({
     return withRun(request, async (context) => {
       const { meta, run, stage, decide } = context;
       if (meta.status === 'CANCELLED') return meta;
-      if (!['CREATED', 'WAITING', 'FAILED'].includes(meta.status))
+      if (!context.parked && !['CREATED', 'WAITING', 'FAILED'].includes(meta.status))
         throw conditionalFailure('Wait for the current stage to park or finish');
       const target =
         meta.status === 'CREATED'
           ? (run.plan.stages.slice(run.index).find((s) => !s.permissions?.automatic) ?? stage)
           : stage;
-      await decide([target.stageId]);
+      await decide(context.sectionStages ?? [target.stageId]);
       return abort(context, 'CANCELLED');
     });
   }
@@ -100,13 +127,13 @@ export function createIntentLifecycle({
   // request cannot create a second start or steal a relay's in-flight claim.
   function recover(request) {
     requireFields(request.input, ['ifRunVersion']);
-    return withRun(request, async ({ db, meta, run, stage, decide, actor }) => {
+    return withRun(request, async ({ db, meta, run, stage, decide, actor, sectionStages }) => {
       if (
         !['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) ||
         meta.intentReleaseSha256 !== intentLaunch.releaseSha256
       )
         throw conditionalFailure('Expected an active run on its original deployment');
-      await decide([stage.stageId]);
+      await decide(sectionStages ?? [stage.stageId]);
       const start = await db.query(
         `SELECT delivered_at, payload, lease_until > now() AS leased FROM workflow_outbox
          WHERE id=$1 AND execution_id=$2 AND run_id=$3 AND signal_name='intent-start' FOR UPDATE`,
@@ -131,7 +158,8 @@ export function createIntentLifecycle({
           actor,
           type: 'v2.execution.recovery-requested',
           summary: 'Requested recovery of the current workflow',
-          stageInstanceId: stage.stageInstanceId,
+          stageInstanceId: sectionStages ? null : stage.stageInstanceId,
+          sectionIndex: run.section?.index,
         }),
         true,
       );

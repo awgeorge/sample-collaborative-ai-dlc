@@ -193,7 +193,8 @@ export function createIntentRewind({
     return withRun(request, async (context) => {
       const { db, meta, run, actor } = context;
       if (
-        !['SUCCEEDED', 'WAITING', 'FAILED', 'CANCELLED'].includes(meta.status) ||
+        (!context.parked &&
+          !['SUCCEEDED', 'WAITING', 'FAILED', 'CANCELLED'].includes(meta.status)) ||
         meta.intentReleaseSha256 !== intentLaunch.releaseSha256
       )
         throw conditionalFailure('Rewind requires a parked or finished run on its pinned release');
@@ -213,7 +214,7 @@ export function createIntentRewind({
         orchestratorRunId: restartId,
         startedBy: actor,
         rewindFromStageId: fromStageId,
-        ...(sections.size && { constructionAutonomyMode: null }),
+        ...(sections.size && { constructionAutonomyMode: null, hostedLanesParked: false }),
         currentStage: null,
         currentPhase: null,
         completedAt: null,

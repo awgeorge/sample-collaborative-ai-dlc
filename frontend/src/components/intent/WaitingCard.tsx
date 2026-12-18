@@ -1,3 +1,4 @@
+import { HOSTED_LANE_RESTART } from '@/lib/intentActions';
 import { useState } from 'react';
 import { useIntent } from '@/contexts/IntentContext';
 import { Button } from '@/components/ui/button';
@@ -59,6 +60,7 @@ export function WaitingCard({
 
   const parkedRow = stageRows.find((r) => r.state === 'WAITING_FOR_HUMAN') ?? null;
   const stageId = parkedRow?.stageId ?? intent.currentStage ?? '';
+  const sectionRestart = intent.hostedCopilot?.runVersion && activeGate?.sectionIndex != null;
   const displayStageName = parkedRow?.stageInstanceId
     ? stageNameOf(parkedRow.stageInstanceId)
     : stageId;
@@ -175,7 +177,9 @@ export function WaitingCard({
             <AlertDialogTitle>Restart stage</AlertDialogTitle>
             <AlertDialogDescription>
               This will rewind the run to re-execute "{displayStageName || stageId}" from scratch.
-              Any pending questions for this stage are retired.
+              {sectionRestart
+                ? HOSTED_LANE_RESTART
+                : 'Any pending questions for this stage are retired.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {rewindError && !guidanceOpen && (
@@ -204,7 +208,8 @@ export function WaitingCard({
           <DialogHeader>
             <DialogTitle>Restart with guidance</DialogTitle>
             <DialogDescription>
-              Tell the agent what to do differently when it re-runs this stage.
+              Tell the agent what to do differently when it re-runs this stage.{' '}
+              {sectionRestart && HOSTED_LANE_RESTART}
             </DialogDescription>
           </DialogHeader>
           <Textarea

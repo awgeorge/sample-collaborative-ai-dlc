@@ -267,6 +267,18 @@ describe('StageDetail', () => {
   });
 
   // Restart is a stage action, confirmed in a dialog; details keep only wiring.
+  it('requires a section-wide confirmation before restarting a parked hosted lane', async () => {
+    g.intentDetail = {
+      intent: { status: 'RUNNING', hostedCopilot: { runVersion: 'v1', lanesParked: true } },
+    };
+    render(<StageDetail row={{ ...row, state: 'WAITING_FOR_HUMAN', unitSlug: 'api' }} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Restart from this stage' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/all units in the section/);
+    expect(dialog).toHaveTextContent(/restarts from the beginning/);
+    expect(mocks.rewindIntent).not.toHaveBeenCalled();
+  });
+
   it('offers Restart from this stage outside Details and confirms it in a dialog', async () => {
     mocks.rewindIntent.mockResolvedValueOnce(undefined);
     g.intentDetail = {

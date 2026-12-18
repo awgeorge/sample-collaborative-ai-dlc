@@ -162,7 +162,13 @@ export interface IntentRunActionItemsProps {
 }
 
 function runActionItems({ intent, onCancel, onDelete, variant }: IntentRunActionItemsProps) {
-  const cancel = onCancel ? intentCancelAction(intent.status) : null;
+  const cancel = onCancel
+    ? intentCancelAction(
+        intent.status === 'RUNNING' && intent.hostedCopilot?.lanesParked
+          ? 'WAITING'
+          : intent.status,
+      )
+    : null;
   const remove = onDelete ? intentDeleteAction(intent.status, { canDelete: true }) : null;
   if (cancel)
     cancel.disabledReason =
