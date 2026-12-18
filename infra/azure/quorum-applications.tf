@@ -31,7 +31,7 @@ locals {
     { for key, site in azurerm_function_app_flex_consumption.applications : key => site.id }
   )
   quorum_app_settings = length(local.quorum_apps) == 0 ? {} : {
-    api = merge(local.quorum_controller_settings, local.intent_github_api_settings, local.intent_launch_settings)
+    api = merge(local.quorum_controller_settings, local.intent_github_api_settings, local.intent_launch_settings, local.collaboration_api_settings)
     broker = merge(local.quorum_consent_settings, {
       PLATFORM_PROVIDER            = "azure"
       AZURE_BROKER_CLIENT_ID       = azurerm_user_assigned_identity.broker.client_id
@@ -91,6 +91,8 @@ resource "azurerm_function_app_flex_consumption" "applications" {
     azurerm_role_assignment.quorum_token_writer,
     azurerm_role_assignment.broker_secrets,
     azurerm_role_assignment.control_blobs,
+    azurerm_role_assignment.document_reader,
+    azurerm_role_assignment.events,
   ]
 }
 

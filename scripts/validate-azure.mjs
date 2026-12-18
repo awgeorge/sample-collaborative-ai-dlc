@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { azureYjsConfiguration } from '../lambda/yjs-server/azure-config.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
 import {
   azureApiConfiguration,
@@ -25,6 +26,59 @@ import { verifyIntentDrainTarget } from './quorum-drain.mjs';
 import { verifyIntentBinding } from './publish-intent-release.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
+
+function verifyCollaboration(plan, api) {
+  const container = plan.resource_changes.find(
+    (resource) => resource.type === 'azurerm_container_app' && resource.name === 'documents',
+  ).change.after.template[0].container[0];
+  const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
+  const { options, config, singleReplica } = azureYjsConfiguration(env);
+  const dashboard = azureApiConfiguration(api);
+  assert.equal(singleReplica, true);
+  assert.equal(config.port, 1234);
+  assert.equal(config.host, '0.0.0.0');
+  assert.equal(container.readiness_probe[0].path, '/readyz');
+  assert.equal(container.liveness_probe[0].path, '/livez');
+  assert.equal(
+    container.image,
+    'aidlctestimages.azurecr.io/azure-yjs@sha256:' +
+      createHash('sha256').update('documents').digest('hex'),
+  );
+  assert.deepEqual(options.identity, dashboard.identity);
+  assert.deepEqual(options.blobs, dashboard.blobs);
+  assert.deepEqual(options.binding, dashboard.binding);
+  assert.deepEqual(options.collaboration, dashboard.collaboration);
+  assert.deepEqual(options.collaboration, {
+    vaultUrl: 'https://aidlctest-docs.vault.azure.net/',
+    secret: { name: 'yjs-signing', version: '1234567890abcdef1234567890abcdef' },
+  });
+  assert.notEqual(options.managedIdentityClientId, dashboard.managedIdentityClientId);
+  assert.equal(new URL(options.database.connectionString).username, 'aidlctest-yjs');
+  assert.equal(
+    options.database.connectionString.replace('-yjs@', '-control@'),
+    dashboard.database.connectionString,
+  );
+  assert.equal(options.realtime, undefined);
+  assert.deepEqual(dashboard.realtime, {
+    endpoint: 'https://aidlctest-events.webpubsub.azure.com',
+    hub: 'aidlc',
+  });
+  assert.ok(
+    !Object.keys(env).some((name) =>
+      /CONTROL|COPILOT|QUORUM|INTENT|GITHUB|Storage|ADVERTISE/.test(name),
+    ),
+  );
+  const { frontend, entra_redirect, consent_redirect } =
+    plan.output_changes.collaboration_deployment.after;
+  assert.equal(frontend.VITE_API_BASE_URL, api.APPLICATION_ORIGIN + '/api');
+  assert.equal(
+    frontend.VITE_ENTRA_API_SCOPE,
+    'api://' + api.ENTRA_API_AUDIENCE + '/' + api.ENTRA_API_SCOPE,
+  );
+  assert.equal(frontend.VITE_REALTIME_PROVIDER, 'azure-web-pubsub');
+  assert.equal(entra_redirect, api.APPLICATION_ORIGIN + '/auth/callback');
+  assert.equal(consent_redirect, api.APPLICATION_ORIGIN + '/auth/copilot/callback');
+}
 
 function verifyIntentPlan(plan, managed) {
   const binding = plan.output_changes.intent_deployment.after;
@@ -271,6 +325,7 @@ try {
       resource.name === 'applications' &&
       resource.index === 'api',
   ).change.after.app_settings;
+  verifyCollaboration(dashboardPlan, api);
   const launch = azureIntentLaunchConfiguration(api, {
     getToken: () => assert.fail('Unexpected live authentication'),
   });
@@ -282,7 +337,7 @@ try {
   assert.equal(launch.github[0].issueReaderInstallationId, 42);
   assert.ok(launch.issues);
 
-  console.log('Private intent host settings verified.');
+  console.log('Private intent, dashboard, document and event settings verified.');
   console.log('Quorum host, controller and consent settings verified.');
 } finally {
   await rm(temporary, { recursive: true, force: true });

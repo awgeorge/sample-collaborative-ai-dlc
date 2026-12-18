@@ -2,28 +2,12 @@ import { createTelemetry } from '../shared/platform/azure/telemetry.js';
 import { ManagedIdentityCredential } from '@azure/identity';
 import { createDatabase } from '../shared/platform/postgres/database.js';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
-import { azurePlatformConfiguration } from '../shared/platform/azure/configuration.js';
+import { azureYjsConfiguration } from './azure-config.js';
 import { createAzureSecretStore } from '../shared/platform/azure/secrets.js';
 import { createPlatformCollaborationServer } from './platform-service.js';
 import { PostgresStore } from './postgres-store.js';
-import { readConfig } from './config.js';
 
-if (!process.env.AZURE_YJS_CLIENT_ID) throw new Error('AZURE_YJS_CLIENT_ID is required');
-const options = azurePlatformConfiguration({
-  ...process.env,
-  AZURE_CONTROL_CLIENT_ID: process.env.AZURE_YJS_CLIENT_ID,
-});
-const config = readConfig();
-const singleReplica = process.env.YJS_SINGLE_REPLICA === 'true';
-if (
-  !options.collaboration ||
-  (!singleReplica && (!process.env.YJS_INSTANCE_ID || !process.env.YJS_ADVERTISE_ADDRESS)) ||
-  !process.env.YJS_BIND_HOST ||
-  !config.clusterEnabled
-)
-  throw new Error(
-    'Azure Yjs requires explicit identity, network, secret and persistent-cluster configuration',
-  );
+const { options, config, singleReplica } = azureYjsConfiguration(process.env);
 const credential = new ManagedIdentityCredential({ clientId: options.managedIdentityClientId });
 const telemetry = createTelemetry('aidlc-yjs');
 const pool = createDatabase({

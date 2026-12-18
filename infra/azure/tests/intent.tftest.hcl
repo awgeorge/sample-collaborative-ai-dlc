@@ -240,6 +240,7 @@ run "intent_pool_defaults_to_no_egress" {
       length(azurerm_firewall.quorum) == 0 &&
       length(azurerm_subnet_route_table_association.intent) == 0 &&
       length(azurerm_resource_group_template_deployment.quorum) == 0 &&
+      length(azurerm_web_pubsub.events) == 0 && length(azurerm_user_assigned_identity.documents) == 0 &&
       azurerm_container_app_environment.intent["private"].public_network_access == "Disabled" &&
       azurerm_container_app_environment.intent["private"].internal_load_balancer_enabled &&
       !azurerm_subnet.intent_pool["private"].default_outbound_access_enabled &&
@@ -781,7 +782,11 @@ run "managed_hosts_alongside_quorum" {
     intent_pool              = null
     intent_private_endpoints = null
     intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8 }
-    quorum                   = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+    collaboration = {
+      browser_client_id         = "00000000-1111-2222-3333-444444444444"
+      integration_address_space = "10.242.0.0/23"
+    }
+    quorum = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
     quorum_host = {
       hub_name         = "QuorumEditV1"
       model_audience   = "66666666-6666-6666-6666-666666666666"
@@ -801,6 +806,9 @@ run "managed_hosts_alongside_quorum" {
   }
   assert {
     condition = (
+      output.collaboration_deployment == null && length(azurerm_container_app.documents) == 0 &&
+      output.collaboration_bootstrap.secret_name == "yjs-signing" &&
+      !contains(keys(azurerm_function_app_flex_consumption.applications["api"].app_settings), "YJS_TOKEN_SECRET_VERSION") &&
       length(azurerm_key_vault.quorum_tokens) == 1 && length(azurerm_role_assignment.quorum_token_writer) == 1 &&
       azurerm_role_assignment.quorum_token_writer["private"].principal_id == azurerm_user_assigned_identity.broker.principal_id &&
       azurerm_role_assignment.intent_tokens["private"].scope == azurerm_role_assignment.quorum_token_reader["private"].scope &&
@@ -862,6 +870,22 @@ run "retain_intent_worker" {
   }
 }
 
+override_resource {
+  target          = azurerm_user_assigned_identity.documents["private"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-yjs", client_id = "00000000-1111-2222-3333-555555555555", principal_id = "00000000-1111-2222-3333-666666666666" }
+}
+override_resource {
+  target          = azurerm_key_vault.documents["private"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-docs", vault_uri = "https://aidlctest-docs.vault.azure.net/" }
+}
+override_resource {
+  target          = azurerm_web_pubsub.events["private"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.SignalRService/WebPubSub/aidlctest-events", hostname = "aidlctest-events.webpubsub.azure.com" }
+}
+
 run "dashboard_intent_release" {
   command = plan
   variables {
@@ -902,6 +926,11 @@ run "dashboard_intent_release" {
       oauth_secret_name    = "oauth-client"
       oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     }
+    collaboration = {
+      browser_client_id         = "00000000-1111-2222-3333-444444444444"
+      integration_address_space = "10.242.0.0/23"
+      release                   = { image_digest = "sha256:${sha256("documents")}", secret_version = "1234567890abcdef1234567890abcdef" }
+    }
     intent_dashboard = {
       model          = "pinned-v1"
       release_sha256 = sha256("dashboard-release")
@@ -916,6 +945,14 @@ run "dashboard_intent_release" {
 
   assert {
     condition = (
+      azurerm_container_app_environment.documents["private"].internal_load_balancer_enabled &&
+      azurerm_container_app_environment.documents["private"].public_network_access == "Disabled" &&
+      !azurerm_container_app.documents["private"].ingress[0].allow_insecure_connections &&
+      azurerm_container_app.documents["private"].template[0].min_replicas == 1 &&
+      azurerm_container_app.documents["private"].template[0].max_replicas == 1 &&
+      !azurerm_web_pubsub.events["private"].public_network_access_enabled &&
+      !azurerm_web_pubsub.events["private"].local_auth_enabled &&
+      azurerm_web_pubsub.events["private"].aad_auth_enabled &&
       !azurerm_function_app_flex_consumption.applications["api"].enabled &&
       output.intent_deployment.dashboard.INTENT_COPILOT_MODEL == "pinned-v1" &&
       azurerm_function_app_flex_consumption.applications["api"].app_settings.INTENT_RELEASE_SHA256 == sha256("dashboard-release") &&
@@ -935,4 +972,75 @@ run "reject_unbound_dashboard" {
     intent_dashboard = { release_sha256 = sha256("bad"), model = "auto" }
   }
   expect_failures = [var.intent_dashboard]
+}
+
+run "reject_collaboration_without_api" {
+  command = plan
+  variables {
+    collaboration = {
+      browser_client_id         = "00000000-1111-2222-3333-444444444444"
+      integration_address_space = "10.242.0.0/23"
+    }
+  }
+  expect_failures = [var.collaboration]
+}
+
+run "reject_collaboration_intent_overlap" {
+  command = plan
+  variables {
+    intent_pool              = null
+    intent_private_endpoints = null
+    intent_host              = { integration_address_space = "10.241.1.0/24", max_instances = 8 }
+    quorum                   = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+    collaboration = {
+      browser_client_id         = "00000000-1111-2222-3333-444444444444"
+      integration_address_space = "10.241.0.0/23"
+    }
+  }
+  expect_failures = [var.collaboration]
+}
+
+run "reject_unpinned_collaboration" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+    collaboration = {
+      browser_client_id         = "00000000-1111-2222-3333-444444444444"
+      integration_address_space = "10.242.0.0/23"
+      release                   = { image_digest = "latest", secret_version = "1234567890abcdef1234567890abcdef" }
+    }
+  }
+  expect_failures = [var.collaboration]
 }

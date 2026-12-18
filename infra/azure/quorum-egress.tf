@@ -76,6 +76,10 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
           sources = azurerm_subnet.intent_host[role].address_prefixes
           hosts   = ["login.microsoftonline.com", "cdn.functions.azure.com"]
         } },
+        { for key, host in local.collaboration : "documents" => {
+          sources = azurerm_subnet.documents[key].address_prefixes
+          hosts   = local.quorum_platform_hosts
+        } },
         # Entra discovery and extension bundles are common to the hosts.
         # Only the consent app exchanges a code at github.com.
         { for key, site in local.quorum_routed_sites : site.name => {
@@ -104,7 +108,7 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
     action   = "Deny"
     rule {
       name              = "deny-other"
-      source_addresses  = concat([var.address_space], [for host in local.intent_host : host.integration_address_space])
+      source_addresses  = local.platform_networks
       destination_fqdns = ["*"]
       protocols {
         type = "Http"

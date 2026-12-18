@@ -149,6 +149,7 @@ resource "azurerm_private_dns_zone_virtual_network_link" "quorum_host" {
 
 resource "azurerm_private_endpoint" "quorum_host" {
   for_each = merge(
+    { for key, vault in azurerm_key_vault.documents : "documents" => { group = "vault", resource = vault.id } },
     { for key in local.token_vault : "tokens" => { group = "vault", resource = azurerm_key_vault.quorum_tokens[key].id } },
     { for key, service in local.quorum_storage_services : key => {
       group = service.service, resource = azurerm_storage_account.quorum[service.account].id

@@ -8,6 +8,7 @@ export async function copyAzureFoundation(directory) {
   const source = fileURLToPath(new URL('../infra/azure/', import.meta.url));
   for (const name of [
     'main.tf',
+    'collaboration.tf',
     'intent-endpoints.tf',
     'intent-host.tf',
     'intent-drain.tf',

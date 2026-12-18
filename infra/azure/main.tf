@@ -1,5 +1,10 @@
 locals {
   platform_group_name = "${var.name}-platform"
+  platform_networks = concat(
+    [var.address_space],
+    [for host in local.intent_host : host.integration_address_space],
+    [for host in local.collaboration : host.integration_address_space]
+  )
 }
 
 resource "azurerm_resource_group" "platform" {
@@ -20,7 +25,7 @@ resource "azurerm_virtual_network" "platform" {
   name                = "${var.name}-network"
   location            = var.location
   resource_group_name = azurerm_resource_group.platform.name
-  address_space       = concat([var.address_space], [for host in local.intent_host : host.integration_address_space])
+  address_space       = local.platform_networks
   tags                = var.tags
 }
 
@@ -231,7 +236,7 @@ resource "azurerm_application_insights" "platform" {
 }
 
 locals {
-  private_services = {
+  private_services = merge({
     blob = {
       resource = azurerm_storage_account.artifacts.id
       zone     = "privatelink.blob.core.windows.net"
@@ -247,7 +252,11 @@ locals {
       zone     = "privatelink.azurecr.io"
       group    = "registry"
     }
-  }
+    }, { for key, service in azurerm_web_pubsub.events : "events" => {
+      resource = service.id
+      zone     = "privatelink.webpubsub.azure.com"
+      group    = "webpubsub"
+  } })
 }
 
 resource "azurerm_private_dns_zone" "services" {
