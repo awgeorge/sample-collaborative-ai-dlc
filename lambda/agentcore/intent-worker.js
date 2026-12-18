@@ -128,12 +128,16 @@ async function copilotRuntime({ input, paths, directory, command, redeem, signal
       model,
       sessionId: paths.cliSessionId,
       usageBaseline: conversation.usageBaseline,
+      hasFiles: Boolean(payload.attachments?.length),
       secrets,
     });
     return {
       expiresAt: lease.expiresAt,
       secrets,
-      env: { AIDLC_INTENT_GATEWAY: 'copilot' },
+      env: {
+        AIDLC_INTENT_GATEWAY: 'copilot',
+        ...(payload.attachments?.length && { AIDLC_INTENT_FILES: 'true' }),
+      },
       deps: driver.deps,
       async save(row) {
         session.assertAvailable();

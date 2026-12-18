@@ -1,12 +1,21 @@
 import path from 'node:path';
-import { governedTools } from '../../shared/platform/intent-session.js';
+import { governedStageTools } from '../../shared/platform/intent-session.js';
 import { createCopilotOutputSink, UUID } from './copilot-output.js';
 import { runChild } from './spawn.js';
 import { isPinnedCopilotModel } from '../../shared/platform/quorum-model.js';
 
 const invalid = () => new Error('Invalid governed Copilot invocation');
 
-export function governedCopilot({ command, session, model, sessionId, usageBaseline, secrets }) {
+export function governedCopilot({
+  command,
+  session,
+  model,
+  sessionId,
+  usageBaseline,
+  secrets,
+  hasFiles,
+}) {
+  const governedTools = governedStageTools(hasFiles);
   if (
     !path.isAbsolute(command) ||
     !isPinnedCopilotModel(model) ||

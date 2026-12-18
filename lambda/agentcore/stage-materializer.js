@@ -35,7 +35,7 @@ import { APPLICATION_CREDENTIAL_ENV, INFERENCE_CREDENTIAL_ENV } from './cli/envi
 import { CREDENTIAL_ADAPTER_ENV_NAMES } from './credential-material-registry.js';
 import { currentCredentialSession } from './credential-session.js';
 import { createRuntimeMcpBridge } from './mcp/runtime-bridge.js';
-import { governedTools } from '../shared/platform/intent-session.js';
+import { governedStageTools } from '../shared/platform/intent-session.js';
 import { currentGatewayGrant } from './mcp/gateway-context.js';
 import { DEFAULT_CODEX_HOME_ROOT } from './cli/codex-store.js';
 import { codexUntrustedProjectsToml, exclusiveOpenCodeConfig } from './cli/exclusive-mcp.js';
@@ -772,6 +772,7 @@ export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
       AIDLC_MCP_GATEWAY_TARGET: env.AIDLC_MCP_GATEWAY_TARGET ?? 'aidlc',
       AIDLC_MCP_GATEWAY_GRANT: grant,
       ...(copilot ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
+      ...(copilot && env.AIDLC_INTENT_FILES === 'true' && { AIDLC_INTENT_FILES: 'true' }),
     },
   };
 };
@@ -858,7 +859,7 @@ export const materializeMcpConfig = async ({
     if (!env.AIDLC_MCP_SOCKET || Object.keys(mcpConfig.mcpServers).length !== 1)
       throw localMcpDisabled('Copilot requires only the scoped MCP relay');
     const relay = mcpConfig.mcpServers.aidlc;
-    relay.tools = governedTools;
+    relay.tools = governedStageTools(env.AIDLC_INTENT_FILES === 'true');
     relay.env = { ...relay.env, COPILOT_GITHUB_TOKEN: '' };
   }
   await writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), {

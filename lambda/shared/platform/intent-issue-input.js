@@ -37,3 +37,36 @@ export async function issueInputChunk({ args, grant, blobs, authorize }) {
     bytesBase64: chunk.toString('base64'),
   };
 }
+
+// A model can request a bounded excerpt, never an arbitrary workspace path.
+// Return markup as inert UTF-8 data. No document execution or conversion.
+export function issueToolContent({ pin, bytes }, offset = 0) {
+  const { mimeType } = pin;
+  if (mimeType.startsWith('text/') || mimeType === 'image/svg+xml') {
+    const text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
+    if (offset >= text.length) throw new Error('Invalid offset');
+    let end = Math.min(text.length, offset + 8000);
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    return [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          untrustedText: text.slice(offset, end),
+          nextOffset: end < text.length ? end : null,
+        }),
+      },
+    ];
+  }
+  if (
+    !offset &&
+    bytes.length <= 1024 * 1024 &&
+    ['image/png', 'image/jpeg', 'image/webp'].includes(mimeType)
+  )
+    return [{ type: 'image', mimeType, data: bytes.toString('base64') }];
+  return [
+    {
+      type: 'text',
+      text: 'This reference is available in the workspace only. Tell the user its contents could not be inspected.',
+    },
+  ];
+}

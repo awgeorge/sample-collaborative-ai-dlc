@@ -26,7 +26,7 @@ const token = process.env.COPILOT_GITHUB_TOKEN;
 if (
   !token ||
   relay.env.COPILOT_GITHUB_TOKEN !== '' ||
-  relay.tools.length !== 3 ||
+  relay.tools.length !== (existsSync('.aidlc/references/manifest.json') ? 4 : 3) ||
   !relay.tools.includes('ask_question') ||
   JSON.stringify(config).includes(token)
 )
@@ -91,8 +91,22 @@ async function tool(name, input) {
 try {
   await client.connect(new StdioClientTransport(relay));
   const { tools } = await client.listTools();
-  if (tools.length !== 3 || tools.some(({ name }) => !relay.tools.includes(name)))
+  if (tools.length !== relay.tools.length || tools.some(({ name }) => !relay.tools.includes(name)))
     throw Error('unexpected tools');
+  if (hasReference) {
+    const [file] = JSON.parse(readFileSync(manifest)).attachments;
+    const output = await client.callTool({
+      name: 'read_attachment',
+      arguments: { attachmentId: file.id },
+    });
+    if (
+      output.isError ||
+      JSON.parse(output.content[0].text).untrustedText !== 'private issue reference' ||
+      !args.includes('--deny-tool=read') ||
+      !args.includes('--allow-tool=aidlc(read_attachment)')
+    )
+      throw Error('unsafe file access');
+  }
   if (new URL(import.meta.url).searchParams.has('discovery')) {
     // The standalone image test pins Azure origins. Keep discovery offline.
     if (!prompt.length) throw Error('missing stage prompt');

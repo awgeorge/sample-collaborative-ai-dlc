@@ -2,7 +2,11 @@ import { z } from 'zod';
 import { verifyGatewayGrant } from '../gateway-grant.js';
 import { buildToolHandlers, toolSchemas } from '../mcp/server.js';
 import { createProcessBridge } from '../mcp/process-bridge.js';
-import { toolAllowedForContext, splitQualifiedToolName } from '../mcp/gateway-authorization.js';
+import {
+  AIDLC_TARGET,
+  toolAllowedForContext,
+  splitQualifiedToolName,
+} from '../mcp/gateway-authorization.js';
 import {
   GRANT_HEADER,
   SESSION_HEADER,
@@ -12,7 +16,8 @@ import {
 import { requireFields } from './contracts.js';
 import { readHttpJson } from './http.js';
 import { checkContent } from './intent-checkpoint.js';
-import { governedTools } from './intent-session.js';
+import { readIssueInput, issueToolContent } from './intent-issue-input.js';
+import { governedTools, issueTool, issueToolSchema } from './intent-session.js';
 import { createIntentCopilotAuthorization } from './postgres/intent-copilot.js';
 
 const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
@@ -27,9 +32,15 @@ export function createIntentMcpHttp({
   publicKeyFor,
   execution,
   knowledge,
+  blobs,
   now = Date.now,
 }) {
-  const { authorizeTool } = createIntentCopilotAuthorization({ pool, binding, oauthClientId, now });
+  const { authorizeTool, authorizeAttachment } = createIntentCopilotAuthorization({
+    pool,
+    binding,
+    oauthClientId,
+    now,
+  });
   return async (request) => {
     if (
       request.method !== 'POST' ||
@@ -40,7 +51,7 @@ export function createIntentMcpHttp({
       const input = await readHttpJson(request, 5 * 1024 * 1024);
       requireFields(input, ['name', 'arguments']);
       const { target, tool } = splitQualifiedToolName(input.name);
-      if (!governedTools.includes(tool)) return deny();
+      if (tool !== issueTool && !governedTools.includes(tool)) return deny();
       const token = request.headers.get(GRANT_HEADER);
       const grant = await verifyGatewayGrant(token, { publicKeyFor, now });
       if (
@@ -56,6 +67,24 @@ export function createIntentMcpHttp({
         { remoteStore: true },
       );
       const { scope } = context;
+      if (tool === issueTool) {
+        if (target !== AIDLC_TARGET || context.role !== 'author') return deny();
+        const { attachmentId, offset } = z
+          .object(issueToolSchema(z))
+          .strict()
+          .parse(input.arguments);
+        const file = await readIssueInput({
+          blobs,
+          grant,
+          attachmentId,
+          authorize: (id) => authorizeAttachment(grant, id, scope),
+        });
+        return {
+          status: 200,
+          headers,
+          body: JSON.stringify({ content: issueToolContent(file, offset) }),
+        };
+      }
       if (!toolAllowedForContext(context, target, tool)) return deny();
       const args = z
         .object(toolSchemas(z, scope.policy)[tool].shape)

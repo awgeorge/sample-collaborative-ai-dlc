@@ -1,3 +1,4 @@
+import { issueToolContent } from '../intent-issue-input.js';
 import { createHash, generateKeyPairSync, sign, randomBytes, randomUUID } from 'node:crypto';
 import { beforeAll, afterAll, it, expect } from 'vitest';
 import { createDatabase } from '../postgres/database.js';
@@ -267,6 +268,14 @@ it('requires a live redeemed turn, pinned scope and allowed role on every govern
     { scope: { stageCallbackId: randomUUID() } },
     { name: 'other___send_output' },
     { name: 'aidlc___update_artifact' },
+    { name: 'aidlc___read_attachment', args: { attachmentId: randomUUID() } },
+    { name: 'aidlc___read_attachment', args: { attachmentId: randomUUID(), path: '/other' } },
+    { name: 'other___read_attachment', args: { attachmentId: randomUUID() } },
+    {
+      name: 'aidlc___read_attachment',
+      scope: { role: 'reader' },
+      args: { attachmentId: randomUUID() },
+    },
     { name: 'aidlc___ask_question', args: { questions: [] }, scope: { canAsk: false } },
     { args: { content: lease.material.value } },
     { args: { content: 'untrusted', ownership: f.worker().ownership } },
@@ -400,4 +409,31 @@ it('serves only pinned file chunks to the active job and fences revocation durin
   expect((await request()).status).toBe(403);
   expect((await request()).status).toBe(403);
   expect(reads).toBe(3);
+});
+
+it('pages untrusted text, sends bounded raster images and never renders markup or Office files', () => {
+  const content = (mimeType, bytes, offset) =>
+    issueToolContent({ pin: { mimeType }, bytes }, offset)[0];
+  const source = 'a'.repeat(7999) + '🌍<script>text</script>';
+  const svg = Buffer.from(source);
+  const first = JSON.parse(content('image/svg+xml', svg).text);
+  expect(first.nextOffset).toBe(7999);
+  const second = JSON.parse(content('image/svg+xml', svg, first.nextOffset).text);
+  expect(first.untrustedText + second.untrustedText).toBe(source);
+  expect(second.nextOffset).toBeNull();
+  expect(content('image/png', Buffer.from('png'))).toEqual({
+    type: 'image',
+    mimeType: 'image/png',
+    data: 'cG5n',
+  });
+  for (const mime of [
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'image/png',
+  ]) {
+    expect(content(mime, Buffer.alloc(1024 * 1024 + 1))).toMatchObject({
+      type: 'text',
+      text: expect.stringContaining('workspace only'),
+    });
+  }
 });

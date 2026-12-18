@@ -55,3 +55,18 @@ export function requireCopilotEndpoint(endpoint) {
 // The gateway independently intersects this set with the stage's allowed
 // operations. No direct repository, shell, URL or built-in GitHub tools.
 export const governedTools = Object.freeze(['ask_question', 'create_artifact', 'send_output']);
+
+// The hosted author may request an input by ID. This never enables the
+// CLI's built-in reader or changes the shared AWS tool catalog.
+export const issueTool = 'read_attachment';
+export const governedStageTools = (hasFiles) =>
+  hasFiles ? [...governedTools, issueTool] : governedTools;
+export const issueToolSchema = (z) => ({
+  attachmentId: z.string().uuid(),
+  offset: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(5 * 1024 * 1024)
+    .optional(),
+});

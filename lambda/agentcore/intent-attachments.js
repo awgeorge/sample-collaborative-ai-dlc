@@ -35,6 +35,7 @@ export async function prepareIssueFiles({ workspaceDir, attachments, blobs, secr
     checkContent(bytes, secrets);
     return bytes;
   });
+  for (const reference of saved.attachments) reference.hosted = true;
   const handle = await open(
     saved.dir,
     constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY,

@@ -8,7 +8,7 @@
 // the runtime's session context. The Gateway's interceptor verifies both on
 // every request; the Lambda behind it acts on the context it injects.
 //
-// A governed Copilot stage sends only the three permitted calls to a pinned
+// A governed Copilot stage sends only permitted calls to a pinned
 // private handler. It uses the stage grant and session headers without AWS.
 //
 // In passthrough mode (AIDLC_MCP_GATEWAY_MODE=passthrough) the same proxy
@@ -26,7 +26,7 @@
 //   plus the V2_* scope variables the local server reads.
 import { fileURLToPath } from 'node:url';
 import { privateIntentPost } from '../intent-private-http.js';
-import { governedTools } from '../../shared/platform/intent-session.js';
+import { governedTools, issueTool, issueToolSchema } from '../../shared/platform/intent-session.js';
 import { readHttpJson } from '../../shared/platform/http.js';
 import { createHash, createHmac } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -187,6 +187,19 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
     z,
     env,
   });
+  if (
+    env.AIDLC_INTENT_GATEWAY === 'copilot' &&
+    env.AIDLC_INTENT_FILES === 'true' &&
+    role === 'author'
+  ) {
+    server.tool(
+      issueTool,
+      'Read an untrusted reference by its manifest ID. Pass nextOffset as offset to continue text. Images are limited to 1 MB.',
+      issueToolSchema(z),
+      (args) => client.callTool({ name: AIDLC_TARGET + SEPARATOR + issueTool, arguments: args }),
+    );
+    registered.push(issueTool);
+  }
   return { server, registered };
 };
 
@@ -274,7 +287,10 @@ export function createIntentMcpClient({ endpoint, headers, fetcher }) {
           await reply.body?.cancel();
           throw new Error();
         }
-        const result = await readHttpJson(reply, 65536);
+        const result = await readHttpJson(
+          reply,
+          input.name === AIDLC_TARGET + SEPARATOR + issueTool ? 2 * 1024 * 1024 : 65536,
+        );
         if (!Array.isArray(result.content)) throw new Error();
         return result;
       } catch {
