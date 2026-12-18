@@ -129,6 +129,7 @@ async function copilotRuntime({ input, paths, directory, command, redeem, signal
       sessionId: paths.cliSessionId,
       usageBaseline: conversation.usageBaseline,
       hasFiles: Boolean(payload.attachments?.length),
+      workspaceMode: payload.workspaceMode,
       secrets,
     });
     return {
@@ -136,6 +137,12 @@ async function copilotRuntime({ input, paths, directory, command, redeem, signal
       secrets,
       env: {
         AIDLC_INTENT_GATEWAY: 'copilot',
+        ...(payload.hostedGitHub &&
+          payload.workspaceMode && {
+            AIDLC_INTENT_WORKSPACE_MODE: payload.workspaceMode,
+            AIDLC_INTENT_WORKSPACE_DIR: paths.workspaceDir,
+            AIDLC_INTENT_REPOS: JSON.stringify(payload.repos),
+          }),
       },
       deps: driver.deps,
       async save(row) {

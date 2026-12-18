@@ -22,13 +22,17 @@ const config = JSON.parse(
   ),
 );
 const relay = config.mcpServers.aidlc;
+const workspace = relay.tools.includes('list_workspace');
 const token = process.env.COPILOT_GITHUB_TOKEN;
 if (
   !token ||
   process.env.AIDLC_INTENT_REFERENCE_DIR ||
   relay.env.AIDLC_INTENT_REFERENCE_DIR ||
   relay.env.COPILOT_GITHUB_TOKEN !== '' ||
-  relay.tools.length !== (existsSync('.aidlc/references/manifest.json') ? 4 : 3) ||
+  relay.env.AIDLC_INTENT_WORKSPACE_DIR ||
+  process.env.AIDLC_INTENT_WORKSPACE_DIR ||
+  relay.tools.length !==
+    (existsSync('.aidlc/references/manifest.json') ? 4 : 3) + (workspace ? 4 : 0) ||
   !relay.tools.includes('ask_question') ||
   JSON.stringify(config).includes(token)
 )
@@ -82,19 +86,15 @@ if (hasReference) {
     throw Error('invalid references');
 }
 const digest = createHash('sha256').update(token).digest('hex');
-writeFileSync(
-  'response',
-  JSON.stringify({
-    digest,
-    hasReference,
-    hasAnswerFile: Boolean(answerFile),
-    sessionId,
-    answered: prompt.includes('main'),
-    model: args[args.indexOf('--model') + 1],
-    workspaceDir: process.cwd(),
-    before: existsSync('response'),
-  }),
-);
+append('fixture.observation', {
+  digest,
+  hasReference,
+  hasAnswerFile: Boolean(answerFile),
+  sessionId,
+  answered: prompt.includes('main'),
+  model: args[args.indexOf('--model') + 1],
+  workspaceDir: process.cwd(),
+});
 console.log(
   JSON.stringify({ type: resume ? 'session.resume' : 'session.start', data: { sessionId } }),
 );
@@ -102,13 +102,34 @@ console.log(
 const client = new Client({ name: 'fixture', version: '1.0.0' });
 async function tool(name, input) {
   const result = await client.callTool({ name, arguments: input });
-  if (result.isError) throw Error('tool failed');
+  if (result.isError) throw Error('tool failed: ' + name);
+  return result.content[0]?.text;
 }
 try {
   await client.connect(new StdioClientTransport(relay));
   const { tools } = await client.listTools();
   if (tools.length !== relay.tools.length || tools.some(({ name }) => !relay.tools.includes(name)))
     throw Error('unexpected tools');
+  if (workspace) {
+    if (
+      !args.includes('--deny-tool=write') ||
+      !args.includes('--allow-tool=aidlc(write_workspace_file)')
+    )
+      throw Error('unexpected workspace policy');
+    const { entries } = JSON.parse(await tool('list_workspace', {}));
+    if (entries.includes('.aidlc/') || !entries.includes('readme'))
+      throw Error('unexpected listing');
+    const path = 'src/response.txt';
+    if (resume) {
+      const { untrustedText } = JSON.parse(await tool('read_workspace_file', { path }));
+      if (untrustedText !== 'parked') throw Error('missing parked changes');
+      await tool('delete_workspace_file', { path: 'scratch.txt' });
+      await tool('write_workspace_file', { path, content: 'answered on main' });
+    } else {
+      await tool('write_workspace_file', { path, content: 'parked' });
+      await tool('write_workspace_file', { path: 'scratch.txt', content: 'temporary' });
+    }
+  }
   for (const reference of references) {
     const output = await client.callTool({
       name: 'read_attachment',
@@ -136,7 +157,7 @@ try {
     await tool('send_output', { content: 'Resuming on main' });
     await tool('create_artifact', {
       id: 'draft',
-      artifactType: 'plan',
+      artifactType: workspace ? 'code-generation-plan' : 'plan',
       title: 'Draft',
       content: '# Plan',
     });

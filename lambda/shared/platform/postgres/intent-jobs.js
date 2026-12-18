@@ -3,7 +3,7 @@ import { pinAnswerFiles } from './intent-gate-files.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
-import { intentSessionLimit } from '../intent-session.js';
+import { intentSessionLimit, intentWorkspaceMode } from '../intent-session.js';
 import { buildApprovalGuidance } from '../../approval-guidance.js';
 import { intentKey, intentScope } from '../intent-workflow.js';
 import { transaction } from './database.js';
@@ -225,6 +225,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         approvalGuidance,
         meta,
         hostedGitHub: Boolean(run.github),
+        workspaceMode: intentWorkspaceMode(run.plan, stage),
         answerFiles: job.answerFiles?.map(({ ref: _ref, ...descriptor }) => descriptor),
         issueFiles: run.plan.issueFiles?.map(
           ({ attachmentId, filename, mimeType, size, sha256 }) => ({

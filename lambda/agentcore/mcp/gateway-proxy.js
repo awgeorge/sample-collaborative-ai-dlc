@@ -28,7 +28,13 @@ import { fileURLToPath } from 'node:url';
 import { createDocumentReader } from './intent-document.js';
 import { documentHeader } from '../../shared/platform/intent-issue-input.js';
 import { privateIntentPost } from '../intent-private-http.js';
-import { governedTools, issueTool, issueToolSchema } from '../../shared/platform/intent-session.js';
+import { createIntentWorkspace, workspaceSchema } from './intent-workspace.js';
+import {
+  governedStageTools,
+  workspaceTools,
+  issueTool,
+  issueToolSchema,
+} from '../../shared/platform/intent-session.js';
 import { readHttpJson } from '../../shared/platform/http.js';
 import { createHash, createHmac } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -175,10 +181,18 @@ export const gatewayForwardingHandlers = ({ client, target }) =>
 // path serves them. Only execution goes through the Gateway.
 export const createGatewayProxyServer = ({ client, target, role, scope, env = process.env }) => {
   const server = new McpServer({ name: 'aidlc-v2-mcp', version: '1.0.0' });
+  const governed = env.AIDLC_INTENT_GATEWAY === 'copilot';
+  const mode =
+    governed && role === 'author' && scope.checkpointOwner
+      ? env.AIDLC_INTENT_WORKSPACE_MODE
+      : undefined;
+  const allowedTools = governed
+    ? governedStageTools(env.AIDLC_INTENT_FILES === 'true', mode)
+    : undefined;
   const registered = registerTools({
     server,
     handlers: gatewayForwardingHandlers({ client, target }),
-    allowedTools: env.AIDLC_INTENT_GATEWAY === 'copilot' ? governedTools : undefined,
+    allowedTools,
     role,
     stageId: scope.stageId,
     policy: scope.policy,
@@ -201,6 +215,34 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
       (args) => client.callTool({ name: AIDLC_TARGET + SEPARATOR + issueTool, arguments: args }),
     );
     registered.push(issueTool);
+  }
+  if (mode && allowedTools.includes('list_workspace')) {
+    const run = createIntentWorkspace({
+      workspaceDir: env.AIDLC_INTENT_WORKSPACE_DIR,
+      repos: JSON.parse(env.AIDLC_INTENT_REPOS),
+      grant: env.AIDLC_MCP_GATEWAY_GRANT,
+    });
+    for (const tool of workspaceTools) {
+      const { description, shape } = workspaceSchema[tool];
+      server.tool(tool, description, shape, async (args) => {
+        try {
+          const result = await client.callTool({
+            name: AIDLC_TARGET + SEPARATOR + tool,
+            arguments: {},
+          });
+          if (result.workspace !== tool) throw new Error();
+          const value = await run(tool, args);
+          return { content: [{ type: 'text', text: JSON.stringify(value) }] };
+        } catch {
+          // Never echo filesystem errors, absolute paths, input bytes or grants.
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'Workspace operation unavailable' }],
+          };
+        }
+      });
+      registered.push(tool);
+    }
   }
   return { server, registered };
 };
@@ -306,6 +348,11 @@ export function createIntentMcpClient({ endpoint, headers, fetcher, referenceDir
           if (!allowDocument || 'content' in result) throw new Error();
           return await readDocument(input.arguments, result.document, request);
         }
+        if (
+          workspaceTools.includes(result.workspace) &&
+          input.name === AIDLC_TARGET + SEPARATOR + result.workspace
+        )
+          return result;
         if (!Array.isArray(result.content)) throw new Error();
         return result;
       } catch {

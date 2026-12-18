@@ -323,12 +323,11 @@ export const createProcessBridge = ({
 
   // The newest checkpoint gate for this (stage, attempt) and the first free round
   // after it, bounded so a pathological loop cannot scan forever.
-  const latestCheckpointGate = async (checkpoint) => {
+  const latestCheckpointGate = async (checkpoint, strict = false) => {
     let latest = null;
     for (let round = 0; round < CHECKPOINT_MAX_ROUNDS; round += 1) {
-      const task = await store
-        .getHumanTask(executionId, checkpointTaskId(checkpoint, round))
-        .catch(() => null);
+      const pending = store.getHumanTask(executionId, checkpointTaskId(checkpoint, round));
+      const task = await (strict ? pending : pending.catch(() => null));
       if (!task) return { latest, nextRound: round };
       latest = task;
     }
@@ -613,6 +612,36 @@ export const createProcessBridge = ({
   // awaits that same promise. Running it twice in one process would re-read the same
   // durable state and could append the withdrawal row below a second time.
   const rehydrated = rehydrateAuthorizations().catch(() => null);
+
+  // File mutations require positive authority for this exact revision. A
+  // missing read must never make an earlier checkpoint look like the latest.
+  const hasPlanApproval = async () => {
+    await rehydrated;
+    const kind = 'plan-approval';
+    const { latest } = await latestCheckpointGate(kind, true);
+    if (
+      latest?.status !== 'answered' ||
+      !latest.callbackConsumedAt ||
+      latest.detail?.checkpoint !== kind ||
+      authorizationRefusal(latest) ||
+      chosenLabel(latest) !== CHECKPOINTS[kind].approve
+    )
+      return false;
+    const receipt = await store.getReceipt(executionId, {
+      kind,
+      stageInstanceId,
+      attempt,
+      unitSlug,
+      ordinal: revisionOrdinal,
+      round: checkpointRoundOf(kind, latest),
+    });
+    return (
+      receipt?.humanTaskId === latest.humanTaskId &&
+      receipt.boundDigest === latest.detail.boundDigest &&
+      receipt.decidedBy === latest.answeredBy &&
+      receipt.choice === CHECKPOINTS[kind].approve
+    );
+  };
 
   // Raise one checkpoint. Everything but the payload is identical to ask_question:
   // same gate kind, same park/poll, same resume path.
@@ -992,6 +1021,7 @@ export const createProcessBridge = ({
     askQuestion,
     confirmSummary,
     requestPlanApproval,
+    hasPlanApproval,
     stampArtifact,
     stampsArtifacts: () => Boolean(policy),
     rehydrateAuthorizations: () => rehydrated,

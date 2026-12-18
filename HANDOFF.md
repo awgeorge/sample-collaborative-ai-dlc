@@ -120,7 +120,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   MarkItDown extraction for PDF, DOCX and XLSX through the same governed tool.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
-  into a fresh CLI home. Optional Terraform defines a private intent pool,
+  into a fresh CLI home. New GitHub code-generation stages give the author
+  bounded file tools and enforce required plan approval before edits.
+  Optional Terraform defines a private intent pool,
   restricted worker egress, stopped Functions sites, private endpoints and
   dedicated task hub storage. The manual release workflow
   binds the worker and three ZIPs to one candidate, checks the stopped sites
@@ -232,7 +234,8 @@ The [hosted lifecycle controls](docs/development/azure-platform.md#hosted-cancel
 use the displayed run version. Recover an interrupted listener on its original
 run. A stage rewind requires active admission and the new starter's connection.
 The [hosted lane scheduler](docs/development/azure-platform.md#hosted-parallel-lanes-and-multi-lane-rewind)
-supports dashboard starts without repositories or with approved GitHub repositories.
+supports dashboard starts with approved GitHub repositories. Artifact-only
+workflows can also start without repositories.
 The [GitHub integration guide](docs/development/azure-platform.md#hosted-github-integration-and-merge-recovery)
 covers project bindings, the separate GitHub App signing key, workspace
 limits and recovery after partial publication. The profile defaults off.

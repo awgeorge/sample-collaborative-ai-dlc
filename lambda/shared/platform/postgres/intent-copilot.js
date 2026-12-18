@@ -10,6 +10,7 @@ import {
   requireIdentifier,
 } from '../contracts.js';
 import { connectedCopilotBinding } from '../copilot-authorization.js';
+import { intentWorkspaceMode } from '../intent-session.js';
 import { intentKey } from '../intent-workflow.js';
 import { isPinnedCopilotModel } from '../quorum-model.js';
 import { requireIntentAccess } from './access.js';
@@ -65,7 +66,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
   requireIdentifier(oauthClientId, 'oauthClientId');
   function check(
     { scope, claim },
-    { revision, leaseUntil, session, operation, attachmentId } = {},
+    { revision, leaseUntil, session, operation, attachmentId, workspace } = {},
   ) {
     return transaction(pool, async (db) => {
       const { executionId, stageCallbackId, orchestratorRunId } = scope;
@@ -177,6 +178,21 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
       )
         throw denied();
       resumeTrace(job);
+      if (workspace) {
+        const mode = intentWorkspaceMode(run.plan, stage);
+        if (
+          !mode ||
+          !session?.checkpointOwner ||
+          meta.status !== 'RUNNING' ||
+          !run.github?.seed ||
+          !isDeepStrictEqual(
+            run.plan.github.map((b) => b.repo),
+            meta.repos,
+          )
+        )
+          throw denied();
+        return mode;
+      }
       if (attachmentId !== undefined) {
         const file =
           run.plan.issueFiles?.find((pin) => pin.attachmentId === attachmentId) ??
@@ -207,6 +223,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
           ? { session, attachmentId }
           : { operation: 'blob.readAttachmentChunk', attachmentId },
       ),
+    authorizeWorkspace: (scope, session) => check({ scope }, { session, workspace: true }),
     authorizeTool: (scope, session) => check({ scope }, { session }),
   };
 }

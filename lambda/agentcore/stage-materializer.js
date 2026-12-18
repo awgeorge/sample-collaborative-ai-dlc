@@ -773,6 +773,12 @@ export const mcpServerLaunch = ({ mcpEntry, trustedEnv, env, grant }) => {
       AIDLC_MCP_GATEWAY_GRANT: grant,
       ...(copilot ? { AIDLC_INTENT_GATEWAY: 'copilot' } : {}),
       ...(copilot &&
+        env.AIDLC_INTENT_WORKSPACE_MODE && {
+          AIDLC_INTENT_WORKSPACE_MODE: env.AIDLC_INTENT_WORKSPACE_MODE,
+          AIDLC_INTENT_WORKSPACE_DIR: env.AIDLC_INTENT_WORKSPACE_DIR,
+          AIDLC_INTENT_REPOS: env.AIDLC_INTENT_REPOS,
+        }),
+      ...(copilot &&
         env.AIDLC_INTENT_FILES === 'true' && {
           AIDLC_INTENT_FILES: 'true',
           AIDLC_INTENT_REFERENCE_DIR: env.AIDLC_INTENT_REFERENCE_DIR,
@@ -863,7 +869,12 @@ export const materializeMcpConfig = async ({
     if (!env.AIDLC_MCP_SOCKET || Object.keys(mcpConfig.mcpServers).length !== 1)
       throw localMcpDisabled('Copilot requires only the scoped MCP relay');
     const relay = mcpConfig.mcpServers.aidlc;
-    relay.tools = governedStageTools(env.AIDLC_INTENT_FILES === 'true');
+    relay.tools = governedStageTools(
+      env.AIDLC_INTENT_FILES === 'true',
+      scope.role === 'author' && scope.checkpointOwner !== false
+        ? env.AIDLC_INTENT_WORKSPACE_MODE
+        : undefined,
+    );
     relay.env = { ...relay.env, COPILOT_GITHUB_TOKEN: '' };
   }
   await writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), {

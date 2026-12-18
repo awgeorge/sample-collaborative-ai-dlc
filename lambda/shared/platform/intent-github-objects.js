@@ -3,6 +3,8 @@ import { githubRepository, verifyGitHub as check } from './intent-github-http.js
 import { repoCheckoutPath } from '../repo-validation.js';
 import {
   checkpointEntries,
+  reservedGitHubPath,
+  protectedGitHubWorkflow,
   checkpointLimit,
   checkContent,
   validateEntry,
@@ -23,8 +25,7 @@ const root = (repo, multi) => (multi ? 'workspace/' + repoCheckoutPath(repo) + '
 function pathAllowed(path) {
   // The worker excludes runtime directories on capture. Never silently
   // interpret their absence as a deletion from the tracked source.
-  if (/(^|\/)(\.git|\.aidlc|\.kiro|\.kiro-data|\.opencode-data|node_modules)(\/|$)/i.test(path))
-    throw new UnsupportedGitHubSnapshot();
+  if (reservedGitHubPath(path)) throw new UnsupportedGitHubSnapshot();
 }
 
 function files(checkpoint, prefix) {
@@ -201,7 +202,7 @@ export function createGitHubObjects(access) {
       if (tree === base.tree && !other) return { sha: base.sha, tree };
       for (const path of new Set([...original.keys(), ...current.keys()])) {
         if (
-          /^\.github\/workflows\//i.test(path) &&
+          protectedGitHubWorkflow(path) &&
           (original.get(path)?.sha !== current.get(path)?.sha ||
             original.get(path)?.mode !== current.get(path)?.mode)
         )

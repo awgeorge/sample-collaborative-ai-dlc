@@ -1381,6 +1381,15 @@ Workers receive files without remotes or Git metadata. New ignored files are
 excluded, tracked files remain tracked and files outside repository roots
 stay local to the workspace. Sensors use conservative file coverage.
 
+**Editing the checkout.** New hosted Copilot plans with a code-generation
+stage (a workspace requirement or a `code-generation-plan` output) require
+a bound GitHub repository. Startup returns `UNSUPPORTED_INTENT_PLAN` without
+one. Artifact-only plans can still run without repositories. The controller
+pins `githubWorkspace: 1` on eligible plans. Previously pinned runs retain
+their original tool set, including on recovery. Drain workers and deploy
+the API, controller, gateway and worker together before admitting new runs.
+This needs no schema migration.
+
 Parked work stays in sealed checkpoints. After stage checks and approvals,
 the controller publishes sequential changes and integrates completed units
 on `aidlc/<intentId>-<orchestratorRunId>` in each repository. A changed unit
@@ -2042,6 +2051,24 @@ requires a live redeemed job and matching session, model and grant. A
 question parks immediately. Artifact writes use canonical Markdown with
 stage ownership and provenance. Extra properties, explicit links, direct
 MCP servers and built-in shell, file and URL tools stay disabled.
+
+During code generation, the author who owns the stage checkpoint can use
+`list_workspace`, `read_workspace_file`, `write_workspace_file` and
+`delete_workspace_file` on the pinned checkout. The proxy sends each operation
+name to the gateway for authorization and performs it locally. Specify paths
+relative to the repository. With several repositories, list without arguments to discover
+the available `repo` values, then specify one on each call. Directory pages
+contain up to 100 entries. Reads and full-file writes support UTF-8 text up to
+256 KiB per file. Deletion removes one regular file. Links, credential files,
+engine directories and GitHub workflow paths remain off limits. Only the
+controller can publish changes.
+
+If the pinned stage requires plan approval, the author must call
+`request_plan_approval`. Reading is available before approval. Writes and
+deletions require the latest human approval to have been consumed and its
+receipt to match the current stage attempt and revision. This checkpoint
+does not replace final review or sensor checks.
+
 For jobs with pinned files, authors also get `read_attachment`
 through the private gateway. It takes a manifest ID and optional offset.
 It returns untrusted text in pages of up to 8,000 UTF-16 code units.

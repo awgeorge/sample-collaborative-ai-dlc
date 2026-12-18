@@ -1,3 +1,4 @@
+import { isCodeGenerationStage } from '../stage-loopback.js';
 import { createHash } from 'node:crypto';
 import { checkpointLimit } from './intent-checkpoint.js';
 
@@ -59,8 +60,27 @@ export const governedTools = Object.freeze(['ask_question', 'create_artifact', '
 // The hosted author may request an input by ID. This never enables the
 // CLI's built-in reader or changes the shared AWS tool catalog.
 export const issueTool = 'read_attachment';
-export const governedStageTools = (hasFiles) =>
-  hasFiles ? [...governedTools, issueTool] : governedTools;
+export const workspaceTools = Object.freeze([
+  'list_workspace',
+  'read_workspace_file',
+  'write_workspace_file',
+  'delete_workspace_file',
+]);
+export const planTool = 'request_plan_approval';
+
+// Only newly pinned GitHub plans can confer workspace authority. Derive
+// this independently at dispatch and for every private gateway request.
+export function intentWorkspaceMode(plan, stage) {
+  if (plan.githubWorkspace !== 1 || !plan.github?.length || !isCodeGenerationStage(stage)) return;
+  return stage.policy?.planApproval === 'required' ? 'approval' : 'edit';
+}
+
+export const governedStageTools = (hasFiles, mode) => [
+  ...governedTools,
+  ...(hasFiles ? [issueTool] : []),
+  ...(mode === 'approval' ? [planTool] : []),
+  ...(mode === 'edit' || mode === 'approval' ? workspaceTools : []),
+];
 export const issueToolSchema = (z) => ({
   attachmentId: z.string().uuid(),
   offset: z

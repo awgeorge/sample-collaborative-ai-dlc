@@ -96,7 +96,12 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
   const claims = [];
   if (copilotCommand) vi.stubEnv('RUNTIME_MCP_CREDENTIALS', 'gateway_only');
   const f = copilotCommand
-    ? await copilotFixture(platform, pool, undefined, repos ? { repos, gitProvider: 'github' } : {})
+    ? await copilotFixture(
+        platform,
+        pool,
+        repos ? [{ produces: ['code-generation-plan'], humanValidation: 'required' }] : undefined,
+        repos ? { repos, gitProvider: 'github' } : {},
+      )
     : await intentFixture(platform, stages, {
         agentCli: 'codex',
         ...(repos && { repos, gitProvider: 'github' }),
@@ -265,8 +270,12 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
         expect(checkpoint.entries.some(([name]) => name.startsWith('workspace/.aidlc/'))).toBe(
           false,
         );
-        const entry = checkpoint.entries.find(([name]) => name === 'workspace/response');
-        if (entry) observations.push(JSON.parse(Buffer.from(entry[2], 'base64')));
+        const entry = checkpoint.entries.find(([name]) => name === 'conversation/copilot.json');
+        if (entry) {
+          const { events } = JSON.parse(Buffer.from(entry[2], 'base64'));
+          const observation = events.findLast((event) => event.type === 'fixture.observation');
+          if (observation) observations.push(observation.data);
+        }
       }
       const ref = await platform.blobs.put(...args);
       if (faults.upload) {
@@ -564,6 +573,12 @@ async function startTools(tools, errors, root) {
   return 'https://127.0.0.1:' + server.address().port + '/api/intent/mcp';
 }
 
+it('rejects hosted code generation without a bound repository before scheduling', async () => {
+  const f = await copilotFixture(platform, pool, [{ produces: ['code-generation-plan'] }]);
+  await expect(f.start()).rejects.toMatchObject({ code: 'UNSUPPORTED_INTENT_PLAN' });
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+
 it.for([false, true])(
   'resumes isolated Copilot with rotated user material and hosted GitHub %s',
   async (hosted, { onTestFinished }) => {
@@ -687,6 +702,11 @@ it.for([false, true])(
       await f.step();
       await collect();
       expect(f.errors).toEqual([]);
+      if (hosted) {
+        expect(await drive()).toEqual({ state: 'WAITING' });
+        expect(github.writes).toEqual([]);
+        await f.answer('approve');
+      }
       expect(await drive()).toEqual({ state: 'SUCCEEDED' });
       if (hosted) {
         const branch = intentGitBranch(f.scope);
@@ -695,10 +715,10 @@ it.for([false, true])(
         expect(f.observations.map((row) => row.hasReference)).toEqual([true, true]);
         expect(f.observations.map((row) => row.hasAnswerFile)).toEqual([false, true]);
         expect(github.git(repo, ['show', branch + ':readme'])).toBe(repo + ' readme');
-        expect(JSON.parse(github.git(repo, ['show', branch + ':response']))).toMatchObject({
-          answered: true,
-          before: true,
-        });
+        expect(github.git(repo, ['show', branch + ':src/response.txt'])).toBe('answered on main');
+        expect(github.git(repo, ['ls-tree', '-r', '--name-only', branch])).not.toContain(
+          'scratch.txt',
+        );
         const remote = deliveryFixture(github);
         const dispatcher = f.make({ githubAccess: remote.access });
         const tick = () => dispatcher.reconcileDelivery();
@@ -725,8 +745,6 @@ it.for([false, true])(
         expect.objectContaining({ content: 'Resuming on main' }),
       );
       const [first, next] = f.observations;
-      expect(first.before).toBe(false);
-      expect(next.before).toBe(true);
       expect(next).toMatchObject({
         sessionId: first.sessionId,
         model: 'selected-model',

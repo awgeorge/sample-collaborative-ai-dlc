@@ -1,3 +1,4 @@
+import { createIntentWorkspace } from '../../../agentcore/mcp/intent-workspace.js';
 import { mergeIntentWorkspace } from '../intent-checkpoint.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -42,6 +43,82 @@ const dispatchId = 'a'.repeat(64);
 const stageInstanceId = 'plan-0';
 const repos = ['owner/sample'];
 const session = { cli: 'copilot', cliSessionId: randomUUID() };
+
+it('scopes text operations to the selected repository and preserves executable modes', async () => {
+  const workspaceDir = await fresh();
+  const repo = 'owner/api',
+    other = 'owner/ui';
+  const run = createIntentWorkspace({ workspaceDir, repos: [repo, other] });
+  expect(await run('list_workspace', {})).toEqual({ repositories: [repo, other] });
+  const path = 'src/test';
+  for (const target of [undefined, 'owner/unknown'])
+    await expect(
+      run('write_workspace_file', { repo: target, path, content: 'x' }),
+    ).rejects.toThrow();
+  // The checkpoint depth includes the workspace and both repository components.
+  await expect(
+    run('write_workspace_file', {
+      repo,
+      path: 'sub/'.repeat(61) + 'leaf',
+      content: 'x',
+    }),
+  ).rejects.toThrow();
+  await run('write_workspace_file', { repo, path, content: '✓' });
+  expect(await run('list_workspace', { repo, path: 'src' })).toEqual({
+    entries: ['test'],
+    nextOffset: null,
+  });
+  expect(await run('read_workspace_file', { repo, path })).toEqual({ untrustedText: '✓' });
+  await expect(run('read_workspace_file', { repo: other, path })).rejects.toThrow();
+  await writeFile(join(workspaceDir, repo, 'run'), 'original', { mode: 0o700 });
+  await run('write_workspace_file', { repo, path: 'run', content: 'changed' });
+  expect((await stat(join(workspaceDir, repo, 'run'))).mode & 0o100).toBeTruthy();
+  await run('delete_workspace_file', { repo, path });
+  await expect(readFile(join(workspaceDir, repo, path))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('rejects reserved paths, escapes, links, credentials, oversized files and binary data', async () => {
+  const root = await fresh();
+  const workspaceDir = join(root, 'repo');
+  await mkdir(workspaceDir);
+  const grant = randomUUID();
+  const run = createIntentWorkspace({ workspaceDir, repos, grant });
+  await writeFile(join(root, 'outside'), 'untouched');
+  await symlink(root, join(workspaceDir, 'linked'));
+  await link(join(root, 'outside'), join(workspaceDir, 'hard'));
+  await symlink(join(root, 'outside'), join(workspaceDir, 'soft'));
+  await mkdir(join(workspaceDir, '.aidlc'));
+  await writeFile(join(workspaceDir, '.env'), 'protected');
+  expect((await run('list_workspace', {})).entries).not.toContain('.aidlc/');
+  expect((await run('list_workspace', {})).entries).not.toContain('.env');
+  for (const path of [
+    grant,
+    '../outside',
+    '/absolute',
+    'a/../escape',
+    'a\\file',
+    '.git/HEAD',
+    '.AIDLC/mcp.json',
+    '.github/workflows/build.yml',
+    'src/.env.local',
+    'nested/.ssh/key',
+    'linked/outside',
+    'soft',
+    'hard',
+  ]) {
+    await expect(run('write_workspace_file', { path, content: 'bad' })).rejects.toThrow();
+    await expect(run('read_workspace_file', { path })).rejects.toThrow();
+    await expect(run('delete_workspace_file', { path })).rejects.toThrow();
+  }
+  for (const content of [grant, 'a\0b', '€'.repeat(100000), '\ud800'])
+    await expect(run('write_workspace_file', { path: 'file', content })).rejects.toThrow();
+  for (const data of [Buffer.from([0xff]), Buffer.alloc(262145, 65), Buffer.from(grant)]) {
+    await writeFile(join(workspaceDir, 'existing'), data);
+    await expect(run('read_workspace_file', { path: 'existing' })).rejects.toThrow();
+  }
+  expect(await readFile(join(root, 'outside'), 'utf8')).toBe('untouched');
+  expect(await readFile(join(workspaceDir, '.env'), 'utf8')).toBe('protected');
+});
 
 it('recovers Git, dirty files and conversation in a new session with a clean origin', async () => {
   const root = await fresh();

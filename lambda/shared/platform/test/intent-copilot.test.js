@@ -219,6 +219,130 @@ it('never retries ambiguous redemption or exposes the response error', async () 
   expect((await f.request()).status).toBe(403);
 });
 
+it('requires pinned workspace access and a consumed plan approval for each mutation', async () => {
+  const f = await sent();
+  const { executionId } = f;
+  const { stageInstanceId } = f.worker();
+  const { projectId, orchestratorRunId } = f.scope;
+  const key = 'INTENT#' + orchestratorRunId;
+  const repo = 'sample/app';
+  const policy = { planApproval: 'required' };
+  const grant = await f.issue({ policyDigest: gatewayPolicyDigest(policy) });
+  const http = createIntentMcpHttp({
+    ...platform,
+    pool,
+    oauthClientId: f.oauthClientId,
+    publicKeyFor: async () => publicKey,
+  });
+  const call = async (tool, overrides = {}, args = {}) =>
+    (
+      await http(
+        new Request('https://mcp.invalid/api', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [GRANT_HEADER]: grant,
+            [SESSION_HEADER]: encodeGatewaySession({
+              validationRound: 0,
+              role: 'author',
+              stageInstanceId,
+              model: 'selected-model',
+              checkpointOwner: true,
+              canAsk: true,
+              policy,
+              ...overrides,
+            }),
+          },
+          body: JSON.stringify({ name: 'aidlc___' + tool, arguments: args }),
+        }),
+      )
+    ).status;
+  expect((await f.request()).status).toBe(200);
+  await f.execution.updateStageState({
+    ...f.worker(),
+    state: 'RUNNING',
+    cli: 'copilot',
+    cliSessionId: randomUUID(),
+  });
+  // Model a released stage with a plan checkpoint and a pinned checkout.
+  const run = (
+    await pool.query('SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2', [
+      executionId,
+      key,
+    ])
+  ).rows[0].data;
+  const save = () =>
+    pool.query('UPDATE process_records SET data=$3 WHERE execution_id=$1 AND record_key=$2', [
+      executionId,
+      key,
+      run,
+    ]);
+  await pool.query('UPDATE executions SET data=data || $2::jsonb WHERE execution_id=$1', [
+    executionId,
+    { repos: [repo] },
+  ]);
+  run.github = { seed: { ref: randomUUID() } };
+  run.plan.github = [{ repo }];
+  run.plan.stages[0].policy = policy;
+  run.plan.stages[0].outputArtifacts = ['code-generation-plan'];
+  await save();
+  expect(await call('list_workspace')).toBe(403);
+  run.plan.githubWorkspace = 1;
+  await save();
+  expect(await call('list_workspace')).toBe(200);
+  for (const bad of [
+    { role: 'reader' },
+    { role: 'reviewer' },
+    { checkpointOwner: false },
+    { validationRound: 2 },
+  ])
+    expect(await call('read_workspace_file', bad)).toBe(403);
+  expect(await call('read_workspace_file', {}, { path: 'private' })).toBe(403);
+  expect(await call('write_workspace_file')).toBe(403);
+  expect(await call('delete_workspace_file')).toBe(403);
+  expect(
+    await call('request_plan_approval', {}, { plan: 'Add file', testInstructions: 'Run tests' }),
+  ).toBe(200);
+  const answerPlan = async (option) => {
+    const { pendingHumanTaskId: humanTaskId } = await f.read();
+    expect(await call('list_workspace')).toBe(403);
+    await f.execution.answerHumanTask({
+      executionId,
+      humanTaskId,
+      status: 'answered',
+      answer: { answers: [{ selectedOptions: [option] }] },
+      answeredBy: f.userId,
+    });
+    expect(await call('write_workspace_file')).toBe(403);
+    await f.activities.resumeHumanTask({
+      executionId,
+      intentId: executionId,
+      projectId,
+      orchestratorRunId,
+      humanTaskId,
+      stageInstanceId,
+      stageCallbackId: f.job.callback,
+    });
+    await f.execution.resumeStageRow(f.worker());
+    return humanTaskId;
+  };
+  const humanTaskId = await answerPlan(0);
+  expect(await call('write_workspace_file')).toBe(200);
+  expect(await call('delete_workspace_file')).toBe(200);
+  expect(await f.execution.listReceipts(executionId)).toMatchObject([
+    { kind: 'plan-approval', humanTaskId },
+  ]);
+  // A newer rejection withdraws permission even while the first receipt exists.
+  expect(
+    await call('request_plan_approval', {}, { plan: 'Replace file', testInstructions: 'Retest' }),
+  ).toBe(200);
+  await answerPlan(1);
+  expect(await call('write_workspace_file')).toBe(403);
+  expect(await call('read_workspace_file')).toBe(200);
+  await f.role('viewer');
+  expect(await call('read_workspace_file')).toBe(403);
+});
+
 it('requires a live redeemed turn, pinned scope and allowed role on every governed tool call', async () => {
   const f = await sent();
   let time = Date.now();
@@ -272,6 +396,7 @@ it('requires a live redeemed turn, pinned scope and allowed role on every govern
     { scope: { stageCallbackId: randomUUID() } },
     { name: 'other___send_output' },
     { name: 'aidlc___update_artifact' },
+    { name: 'aidlc___write_workspace_file', scope: { checkpointOwner: true }, args: {} },
     { name: 'aidlc___read_attachment', args: { attachmentId: randomUUID() } },
     { name: 'aidlc___read_attachment', args: { attachmentId: randomUUID(), path: '/other' } },
     { name: 'other___read_attachment', args: { attachmentId: randomUUID() } },

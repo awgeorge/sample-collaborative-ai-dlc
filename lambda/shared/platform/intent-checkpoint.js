@@ -8,6 +8,12 @@ export const checkpointPathLimit = 1024;
 const keyPattern = /^[a-f0-9]{64}$/;
 const invalid = () => new Error('Invalid intent workspace checkpoint');
 
+// These directories are runtime-owned and never part of a hosted checkout.
+export const reservedGitHubPath = (path) =>
+  /(^|\/)(\.git|\.aidlc|\.kiro|\.kiro-data|\.opencode-data|node_modules)(\/|$)/i.test(path);
+
+export const protectedGitHubWorkflow = (path) => /^\.github\/workflows(\/|$)/i.test(path);
+
 export function validateEntry(name, kind) {
   if (
     typeof name !== 'string' ||

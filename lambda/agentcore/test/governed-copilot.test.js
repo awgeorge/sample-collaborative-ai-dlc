@@ -46,6 +46,50 @@ it('keeps the governed driver opt-in and uses stdin, pinned models and a scoped 
   expect(next.prompt).toBe('answer');
 });
 
+it('exposes plan approval and workspace tools only to the governed checkpoint author', () => {
+  const discover = (role, checkpointOwner) =>
+    createGatewayProxyServer({
+      client: {},
+      target: 'aidlc',
+      role,
+      scope: { canAsk: true, checkpointOwner, policy: { planApproval: 'required' } },
+      env: {
+        AIDLC_INTENT_GATEWAY: 'copilot',
+        AIDLC_INTENT_WORKSPACE_MODE: 'approval',
+        AIDLC_INTENT_REPOS: JSON.stringify(['owner/repo']),
+        AIDLC_INTENT_WORKSPACE_DIR: '/work',
+      },
+    }).registered;
+  const added = [
+    'request_plan_approval',
+    'list_workspace',
+    'read_workspace_file',
+    'write_workspace_file',
+    'delete_workspace_file',
+  ];
+  const { args, prompt } = adapter({ workspaceMode: 'approval' })
+    .deps.getDriver('copilot')
+    .buildInvocation(input);
+  expect(prompt).toContain('request_plan_approval');
+  expect(args).toEqual(
+    expect.arrayContaining([
+      '--deny-tool=shell',
+      '--deny-tool=read',
+      '--deny-tool=write',
+      '--deny-tool=url',
+    ]),
+  );
+  expect(discover('author', true)).toEqual(expect.arrayContaining(added));
+  for (const name of added) expect(args).toContain('--allow-tool=aidlc(' + name + ')');
+  for (const denied of [
+    discover('author', false),
+    discover('reviewer', true),
+    discover('reader', true),
+  ]) {
+    expect(denied.filter((name) => added.includes(name))).toEqual([]);
+  }
+});
+
 it('isolates the CLI credential and routes stdout only to the private sink', async () => {
   const root = await mkdtemp(join(tmpdir(), 'governed-'));
   const command = join(root, 'cli');

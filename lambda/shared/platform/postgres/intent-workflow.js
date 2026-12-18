@@ -6,6 +6,7 @@ import { createIntentSections } from './intent-sections.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
 import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
+import { isCodeGenerationStage } from '../../stage-loopback.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import {
@@ -143,6 +144,15 @@ export function createIntentWorkflowRepository({
         [scope.intentId],
       );
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+    }
+    if (!restart && meta.agentCli === 'copilot' && plan.stages.some(isCodeGenerationStage)) {
+      if (!plan.github?.length)
+        throw new PlatformError(
+          'UNSUPPORTED_INTENT_PLAN',
+          'Code generation requires an approved GitHub repository',
+          409,
+        );
+      plan.githubWorkspace = 1;
     }
     if (launchClientId && files) meta.gateAttachmentsRunId = scope.orchestratorRunId;
     if (!restart && meta.attachments?.length) {

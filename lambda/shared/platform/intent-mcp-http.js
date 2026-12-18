@@ -22,7 +22,13 @@ import {
   documentHeader,
   documentKind,
 } from './intent-issue-input.js';
-import { governedTools, issueTool, issueToolSchema } from './intent-session.js';
+import {
+  governedTools,
+  issueTool,
+  issueToolSchema,
+  workspaceTools,
+  planTool,
+} from './intent-session.js';
 import { createIntentCopilotAuthorization } from './postgres/intent-copilot.js';
 
 const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
@@ -40,12 +46,13 @@ export function createIntentMcpHttp({
   blobs,
   now = Date.now,
 }) {
-  const { authorizeTool, authorizeAttachment } = createIntentCopilotAuthorization({
-    pool,
-    binding,
-    oauthClientId,
-    now,
-  });
+  const { authorizeTool, authorizeAttachment, authorizeWorkspace } =
+    createIntentCopilotAuthorization({
+      pool,
+      binding,
+      oauthClientId,
+      now,
+    });
   return async (request) => {
     if (
       request.method !== 'POST' ||
@@ -56,7 +63,9 @@ export function createIntentMcpHttp({
       const input = await readHttpJson(request, 5 * 1024 * 1024);
       requireFields(input, ['name', 'arguments']);
       const { target, tool } = splitQualifiedToolName(input.name);
-      if (tool !== issueTool && !governedTools.includes(tool)) return deny();
+      const workspace = workspaceTools.includes(tool);
+      if (!workspace && tool !== planTool && tool !== issueTool && !governedTools.includes(tool))
+        return deny();
       const token = request.headers.get(GRANT_HEADER);
       const grant = await verifyGatewayGrant(token, { publicKeyFor, now });
       if (
@@ -92,6 +101,34 @@ export function createIntentMcpHttp({
             : { content: issueToolContent(file, offset) };
         return { status: 200, headers, body: JSON.stringify(result) };
       }
+      const { stageInstanceId, orchestratorRunId, stageCallbackId, stageId, stageAttempt } = scope;
+      const ownership = { stageInstanceId, orchestratorRunId, stageCallbackId };
+      // The process bridge scopes gate writes. Bind its append-only records
+      // to the same current stage under the PostgreSQL execution lock.
+      const store = {
+        ...execution,
+        appendOutput: (record) => execution.appendOutput({ ...record, ownership }),
+        appendEvent: (record) => execution.appendEvent({ ...record, ownership }),
+      };
+      if (workspace || tool === planTool) {
+        if (target !== AIDLC_TARGET || context.role !== 'author' || !scope.checkpointOwner)
+          return deny();
+        const mode = await authorizeWorkspace(grant, scope);
+        if (workspace) {
+          // The proxy sends only the operation. Paths and source bytes stay
+          // in the isolated checkout, outside the gateway's request body.
+          requireFields(input.arguments, []);
+          if (
+            mode === 'approval' &&
+            ['write_workspace_file', 'delete_workspace_file'].includes(tool)
+          ) {
+            const bridge = createProcessBridge({ scope, store, parkGraceMs: 0 });
+            if (!(await bridge.hasPlanApproval())) return deny();
+          }
+          return { status: 200, headers, body: JSON.stringify({ workspace: tool }) };
+        }
+        if (mode !== 'approval' || !scope.canAsk) return deny();
+      }
       if (!toolAllowedForContext(context, target, tool)) return deny();
       const args = z
         .object(toolSchemas(z, scope.policy)[tool].shape)
@@ -103,16 +140,7 @@ export function createIntentMcpHttp({
         (args.links?.length || Object.keys(args.props ?? {}).length)
       )
         return deny();
-      await authorizeTool(grant, scope);
-      const { stageInstanceId, orchestratorRunId, stageCallbackId, stageId, stageAttempt } = scope;
-      const ownership = { stageInstanceId, orchestratorRunId, stageCallbackId };
-      // The process bridge scopes gate writes. Bind its append-only records
-      // to the same current stage under the PostgreSQL execution lock.
-      const store = {
-        ...execution,
-        appendOutput: (record) => execution.appendOutput({ ...record, ownership }),
-        appendEvent: (record) => execution.appendEvent({ ...record, ownership }),
-      };
+      if (tool !== planTool) await authorizeTool(grant, scope);
       const bridge = createProcessBridge({ scope, store, parkGraceMs: 0 });
       await bridge.rehydrateAuthorizations();
       const writer = {
