@@ -15,10 +15,10 @@ variable "intent_private_endpoints" {
   }
 }
 
-# Only these two apps receive worker traffic. Referencing their resource IDs
+# Only the gateway and broker receive worker traffic. Referencing their resource IDs
 # directly avoids importing app settings or publishing credentials into state.
 resource "azurerm_private_endpoint" "intent" {
-  for_each            = var.intent_private_endpoints == null ? {} : var.intent_private_endpoints
+  for_each            = local.intent_sites
   name                = "${var.name}-intent-${each.key}"
   location            = var.location
   resource_group_name = azurerm_resource_group.platform.name

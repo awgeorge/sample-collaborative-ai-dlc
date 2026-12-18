@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { azureApiConfiguration, azureQuorumConfiguration } from '../lambda/azure-api/config.js';
+import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
+import {
+  azureApiConfiguration,
+  azureQuorumConfiguration,
+  intentTaskHub,
+} from '../lambda/azure-api/config.js';
 import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
@@ -16,6 +21,45 @@ import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
+
+function verifyIntentPlan(plan) {
+  const binding = plan.output_changes.intent_deployment.after;
+  const publisher = plan.output_changes.intent_worker_publication.after;
+  assert.deepEqual(registryTarget(binding), registryTarget(publisher));
+  assert.equal(binding.publisher_id, publisher.client_id);
+  const resource = plan.resource_changes.find(
+    (r) => r.type === 'azurerm_resource_group_template_deployment' && r.name === 'intent',
+  ).change.after;
+  const pool = JSON.parse(resource.template_content).resources[0];
+  assert.equal(pool.name, new URL(binding.pool_origin).hostname.split('.')[0]);
+  const key = JSON.parse(resource.parameters_content).publicKey.value;
+  assert.equal(
+    createHash('sha256').update(key).digest('hex'),
+    binding.pool_settings.public_key_sha256,
+  );
+  assert.equal(
+    createPublicKey({ format: 'der', type: 'spki', key: Buffer.from(key, 'base64') })
+      .asymmetricKeyDetails.namedCurve,
+    'prime256v1',
+  );
+  for (const [role, hostname] of Object.entries(binding.hostnames)) {
+    const settings = binding.settings['azure-intent-' + role];
+    const flag = 'AZURE_INTENT_' + role.toUpperCase() + '_ENABLED';
+    assert.equal(settings[flag], 'false');
+    const config = intentHostConfiguration(
+      { ...settings, [flag]: 'true', WEBSITE_DEFAULT_HOSTNAME: hostname },
+      role.toUpperCase(),
+    );
+    assert.equal(config.clientId, settings.AzureWebJobsStorage__clientId);
+    assert.equal(
+      config.keyId,
+      binding.settings['azure-intent-controller'].INTENT_SESSION_SIGNING_KEY_ID,
+    );
+  }
+  const controller = binding.settings['azure-intent-controller'];
+  assert.equal(controller.INTENT_SESSION_POOL_ORIGIN, binding.pool_origin);
+  assert.deepEqual(intentTaskHub(controller), { name: 'IntentRunV1', account: 'aidlctestijobs' });
+}
 
 function verifyQuorumPlan(plan) {
   const binding = plan.output_changes.quorum_deployment.after;
@@ -157,7 +201,7 @@ try {
   );
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
-  let hostPlan;
+  let hostPlan, intentPlan;
   await run(
     [
       'test',
@@ -169,6 +213,7 @@ try {
     (event) => {
       if (event.test_plan) {
         if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
+        if (event['@testrun'] === 'intent_private_release') intentPlan = event.test_plan;
       } else {
         console.log(event['@message']);
         if (event.diagnostic?.detail) console.error(event.diagnostic.detail);
@@ -177,6 +222,9 @@ try {
   );
   assert.ok(hostPlan, 'Missing mocked Quorum host plan');
   verifyQuorumPlan(hostPlan);
+  assert.ok(intentPlan, 'Missing mocked intent deployment');
+  verifyIntentPlan(intentPlan);
+  console.log('Private intent host settings verified.');
   console.log('Quorum host, controller and consent settings verified.');
 } finally {
   await rm(temporary, { recursive: true, force: true });

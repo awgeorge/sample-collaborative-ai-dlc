@@ -213,3 +213,99 @@ run "require_private_sites" {
   variables { intent_private_endpoints = null }
   expect_failures = [var.intent_pool]
 }
+
+run "intent_release_requires_registry_publisher" {
+  command = plan
+  variables { intent_publication = true }
+  expect_failures = [var.intent_publication]
+}
+
+run "intent_publish_before_pool" {
+  command = plan
+  variables {
+    intent_pool              = null
+    intent_private_endpoints = null
+    intent_publication       = true
+    quorum_worker_publisher  = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+  }
+  assert {
+    condition     = output.intent_worker_publication.kind == "intent-worker" && length(azurerm_role_assignment.quorum_publisher) == 2 && length(azurerm_resource_group_template_deployment.intent) == 0 && output.intent_deployment == null
+    error_message = "Publish an initial image without creating a pool or deploying any site."
+  }
+}
+
+run "intent_private_release" {
+  command = plan
+  variables {
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_storage_account.artifacts
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects", primary_blob_endpoint = "https://aidlctestobjects.blob.core.windows.net/" }
+  }
+  override_resource {
+    target          = azurerm_role_definition.quorum_journal[0]
+    override_during = plan
+    values          = { role_definition_resource_id = "/subscriptions/11111111-1111-1111-1111-111111111111/providers/Microsoft.Authorization/roleDefinitions/88888888-0000-0000-0000-000000000099" }
+  }
+  override_resource {
+    target          = azurerm_storage_container.intent_releases["private"]
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects/blobServices/default/containers/intent-releases" }
+  }
+  override_resource {
+    target          = azurerm_user_assigned_identity.intent_pull["private"]
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-pull"
+      client_id    = "00000000-0000-0000-0000-000000000004"
+      principal_id = "99999999-0000-0000-0000-000000000004"
+    }
+  }
+  override_resource {
+    target          = azurerm_postgresql_flexible_server.platform
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-postgres", fqdn = "aidlctest-postgres.postgres.database.azure.com" }
+  }
+  override_resource {
+    target          = azurerm_key_vault.broker
+    override_during = plan
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker", vault_uri = "https://aidlctest-broker.vault.azure.net/" }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent["controller"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.10" }
+      private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-controller.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.10"] }] }]
+    }
+  }
+  assert {
+    condition = (
+      output.intent_deployment.kind == "intent-applications" &&
+      output.intent_deployment.client_id != output.intent_worker_publication.client_id &&
+      length(output.intent_deployment.sites) == 3 &&
+      length(azurerm_private_endpoint.intent) == 3 &&
+      length(azurerm_role_assignment.quorum_release_reader) == 1 &&
+      output.intent_deployment.journal_url == "https://aidlctestobjects.blob.core.windows.net/intent-releases/applications.json" &&
+      azurerm_role_assignment.intent_releases["private"].scope == azurerm_storage_container.intent_releases["private"].id &&
+      alltrue([for rule in azurerm_network_security_group.quorum["intent"].security_rule : rule.name != "private-intent" || toset(rule.destination_address_prefixes) == toset(["10.240.0.6", "10.240.0.7"])])
+    )
+    error_message = "Deploy only to private sites with a separate journal and no worker route to controller."
+  }
+}

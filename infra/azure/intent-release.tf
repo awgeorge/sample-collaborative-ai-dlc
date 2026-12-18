@@ -1,0 +1,132 @@
+# AcrPush is registry-wide. Reuse the one dedicated publisher, with an
+# independent opt-in and release binding, even before an intent pool exists.
+variable "intent_publication" {
+  type     = bool
+  default  = false
+  nullable = false
+  validation {
+    condition     = !var.intent_publication || var.quorum_worker_publisher != null
+    error_message = "Intent publication requires the foundation's dedicated registry publisher."
+  }
+}
+
+variable "intent_applications" {
+  description = "Deployment binding for three separately provisioned, stopped private intent Functions sites."
+  type = object({
+    controller_hostname = string
+    hub_name            = string
+    storage_account     = string
+    workflow_version    = string
+    runtime_profile     = string
+    oauth_client_id     = string
+  })
+  default = null
+  validation {
+    condition = var.intent_applications == null ? true : (
+      var.intent_publication && var.intent_pool != null &&
+      !can(regex("[.](scm|privatelink)[.]azurewebsites[.]net$", var.intent_applications.controller_hostname)) &&
+      can(regex("^${var.name}-intent-controller(-[a-z0-9]+)?([.][a-z0-9-]+)?[.]azurewebsites[.]net$", var.intent_applications.controller_hostname)) &&
+      can(regex("^[A-Za-z][A-Za-z0-9]{2,44}$", var.intent_applications.hub_name)) &&
+      can(regex("^[a-z0-9]{3,24}$", var.intent_applications.storage_account)) &&
+      !contains(["${var.name}qjobs", "${var.name}objects"], var.intent_applications.storage_account) &&
+      can(regex("^[a-zA-Z0-9._-]+$", var.intent_applications.oauth_client_id)) &&
+      trimspace(var.intent_applications.workflow_version) != "" && trimspace(var.intent_applications.runtime_profile) != ""
+    )
+    error_message = "Supply a private controller, dedicated hub storage, pinned workflow and OAuth client with an approved intent pool and publisher."
+  }
+}
+
+locals {
+  intent_apps  = var.intent_applications == null || length(local.intent) == 0 || !var.intent_publication ? {} : { private = var.intent_applications }
+  intent_sites = merge(coalesce(var.intent_private_endpoints, {}), { for key, app in local.intent_apps : "controller" => app.controller_hostname })
+  intent_publisher = var.intent_publication && var.quorum_worker_publisher != null ? merge(local.quorum_registry, {
+    kind      = "intent-worker"
+    client_id = var.quorum_worker_publisher.client_id
+  }) : null
+}
+
+output "intent_worker_publication" {
+  value      = local.intent_publisher
+  depends_on = [azurerm_role_assignment.quorum_publisher, azurerm_private_endpoint.services]
+}
+
+# Keep OneDeploy receipts separate from the runtime and Quorum journals.
+resource "azurerm_storage_container" "intent_releases" {
+  for_each              = local.intent_apps
+  name                  = "intent-releases"
+  storage_account_id    = azurerm_storage_account.artifacts.id
+  container_access_type = "private"
+  lifecycle { prevent_destroy = true }
+}
+
+resource "azurerm_role_assignment" "intent_releases" {
+  for_each           = local.intent_apps
+  scope              = azurerm_storage_container.intent_releases[each.key].id
+  role_definition_id = azurerm_role_definition.quorum_journal[0].role_definition_resource_id
+  principal_id       = var.deployer_object_id
+  principal_type     = "ServicePrincipal"
+  lifecycle {
+    precondition {
+      condition = (
+        !contains([for identity in local.quorum_runtime_identities : lower(identity.principal_id)], lower(var.deployer_object_id)) &&
+        !contains([for identity in local.quorum_runtime_identities : lower(identity.client_id)], lower(var.deployer_client_id))
+      )
+      error_message = "Deployment and journal access must be separate from runtime identities."
+    }
+  }
+}
+
+locals {
+  intent_settings = one([for key, app in local.intent_apps : {
+    for role, identity in data.azurerm_user_assigned_identity.intent_host : "azure-intent-${role}" => merge({
+      for name, value in local.intent_controller_settings : name => value
+      if !contains(["AZURE_INTENT_CONTROLLER_ENABLED", "INTENT_SESSION_POOL_ORIGIN", "INTENT_RUNTIME_VERSION"], name)
+      }, {
+      PLATFORM_PROVIDER                     = "azure"
+      "AZURE_INTENT_${upper(role)}_ENABLED" = "false"
+      AZURE_WORKFLOW_VERSION                = app.workflow_version
+      AZURE_RUNTIME_PROFILE                 = app.runtime_profile
+      AZURE_POSTGRES_URL                    = "postgres://${identity.name}@${azurerm_postgresql_flexible_server.platform.fqdn}/${azurerm_postgresql_flexible_server_database.platform.name}"
+      AzureWebJobsStorage__credential       = "managedidentity"
+      AzureWebJobsStorage__clientId         = identity.client_id
+      }, role == "broker" ? {
+      AZURE_KEY_VAULT_URL           = azurerm_key_vault.broker.vault_uri
+      AZURE_COPILOT_TOKEN_VAULT_URL = "https://${var.name}-tokens.vault.azure.net/"
+      } : {
+      AZURE_BLOB_ENDPOINT = azurerm_storage_account.artifacts.primary_blob_endpoint
+      }, role == "controller" ? {
+      INTENT_SESSION_POOL_ORIGIN                                                      = local.intent_controller_settings.INTENT_SESSION_POOL_ORIGIN
+      INTENT_RUNTIME_VERSION                                                          = var.intent_pool.runtime_version
+      AzureFunctionsJobHost__extensions__durableTask__hubName                         = app.hub_name
+      AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName = "IntentStorage"
+      IntentStorage__credential                                                       = "managedidentity"
+      IntentStorage__clientId                                                         = identity.client_id
+      IntentStorage__blobServiceUri                                                   = "https://${app.storage_account}.blob.core.windows.net/"
+      IntentStorage__queueServiceUri                                                  = "https://${app.storage_account}.queue.core.windows.net/"
+      IntentStorage__tableServiceUri                                                  = "https://${app.storage_account}.table.core.windows.net/"
+      } : {
+      COPILOT_OAUTH_CLIENT_ID = app.oauth_client_id
+    })
+  }])
+}
+
+output "intent_deployment" {
+  value = one([for key, app in local.intent_apps : merge(local.quorum_registry, {
+    kind          = "intent-applications"
+    client_id     = var.deployer_client_id
+    publisher_id  = var.quorum_worker_publisher.client_id
+    journal_url   = "${azurerm_storage_account.artifacts.primary_blob_endpoint}intent-releases/applications.json"
+    sites         = { for role, host in local.intent_sites : "azure-intent-${role}" => "${azurerm_resource_group.platform.id}/providers/Microsoft.Web/sites/${var.name}-intent-${role}" }
+    hostnames     = local.intent_sites
+    settings      = local.intent_settings
+    worker_digest = var.intent_pool.worker_digest
+    pool_origin   = local.intent_controller_settings.INTENT_SESSION_POOL_ORIGIN
+    pool_settings = {
+      max_sessions      = var.intent_pool.max_sessions
+      copilot_egress    = var.intent_pool.copilot_egress
+      public_key_sha256 = sha256(local.intent_public_key)
+      route_sha256      = sha256(jsonencode(local.intent_settings))
+    }
+  })])
+  depends_on = [azurerm_private_endpoint.intent, azurerm_role_assignment.intent_executor, azurerm_role_assignment.intent_key, azurerm_role_assignment.intent_releases, azurerm_role_assignment.quorum_release_reader]
+}

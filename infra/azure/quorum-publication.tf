@@ -27,7 +27,9 @@ locals {
   quorum_runtime_identities = concat(
     [azurerm_user_assigned_identity.control, azurerm_user_assigned_identity.broker],
     values(azurerm_user_assigned_identity.quorum),
-    values(azurerm_user_assigned_identity.quorum_pull)
+    values(azurerm_user_assigned_identity.quorum_pull),
+    values(azurerm_user_assigned_identity.intent_pull),
+    values(data.azurerm_user_assigned_identity.intent_host)
   )
 }
 
@@ -51,7 +53,7 @@ resource "azurerm_role_assignment" "quorum_publisher" {
 }
 
 resource "azurerm_role_assignment" "quorum_release_reader" {
-  count                = var.quorum_worker_publisher != null && length(local.quorum_apps) > 0 ? 1 : 0
+  count                = var.quorum_worker_publisher != null && (length(local.quorum_apps) > 0 || length(local.intent_apps) > 0) ? 1 : 0
   scope                = azurerm_container_registry.runtime.id
   role_definition_name = "AcrPull"
   principal_id         = var.deployer_object_id
@@ -82,7 +84,7 @@ resource "azurerm_storage_container" "quorum_releases" {
 # The publisher lists and reads versions and conditionally overwrites one
 # blob. Storage Blob Data Contributor also grants deletion and is too broad.
 resource "azurerm_role_definition" "quorum_journal" {
-  count             = length(azurerm_storage_container.quorum_releases)
+  count             = length(local.intent_apps) > 0 || length(local.quorum_apps) > 0 ? 1 : 0
   name              = "${var.name} Quorum journal writer"
   scope             = azurerm_resource_group.platform.id
   assignable_scopes = [azurerm_resource_group.platform.id]
