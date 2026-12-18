@@ -1,5 +1,9 @@
+locals {
+  platform_group_name = "${var.name}-platform"
+}
+
 resource "azurerm_resource_group" "platform" {
-  name     = "${var.name}-platform"
+  name     = local.platform_group_name
   location = var.location
   tags     = var.tags
 }

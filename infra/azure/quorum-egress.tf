@@ -1,7 +1,15 @@
 # A pool can opt into one Copilot plan. Never accept URLs or free-form
 # firewall rules from a workflow, model request or Terraform caller.
 locals {
-  quorum_egress       = { for key, pool in local.quorum : key => pool if pool.copilot_egress != "disabled" }
+  quorum_egress = { for key, pool in local.quorum : key => pool if pool.copilot_egress != "disabled" }
+  intent_egress = { for key, pool in local.intent : key => pool if pool.copilot_egress != "disabled" }
+  # AzureFirewallSubnet is unique per VNet. Preserve the original firewall
+  # addresses but grant each session subnet only its own selected plan.
+  session_egress = setunion(toset(keys(local.quorum_egress)), toset(keys(local.intent_egress)))
+  intent_copilot_hosts = length(local.intent_egress) == 0 ? [] : [
+    "api.github.com",
+    var.intent_pool.copilot_egress == "standard" ? "api.githubcopilot.com" : "api.${var.intent_pool.copilot_egress}.githubcopilot.com",
+  ]
   quorum_routed_sites = { for key, site in local.quorum_sites : key => site if length(local.quorum_egress) > 0 }
   quorum_copilot_hosts = length(local.quorum_egress) == 0 ? [] : [
     "api.github.com",
@@ -18,7 +26,7 @@ locals {
 }
 
 resource "azurerm_subnet" "quorum_firewall" {
-  for_each                        = local.quorum_egress
+  for_each                        = local.session_egress
   name                            = "AzureFirewallSubnet"
   resource_group_name             = azurerm_resource_group.platform.name
   virtual_network_name            = azurerm_virtual_network.platform.name
@@ -27,7 +35,7 @@ resource "azurerm_subnet" "quorum_firewall" {
 }
 
 resource "azurerm_public_ip" "quorum_firewall" {
-  for_each            = local.quorum_egress
+  for_each            = local.session_egress
   name                = "${var.name}-quorum-egress"
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location
@@ -37,7 +45,7 @@ resource "azurerm_public_ip" "quorum_firewall" {
 }
 
 resource "azurerm_firewall_policy" "quorum" {
-  for_each                 = local.quorum_egress
+  for_each                 = local.session_egress
   name                     = "${var.name}-quorum"
   resource_group_name      = azurerm_resource_group.platform.name
   location                 = var.location
@@ -47,7 +55,7 @@ resource "azurerm_firewall_policy" "quorum" {
 }
 
 resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
-  for_each           = local.quorum_egress
+  for_each           = local.session_egress
   name               = "session-egress"
   firewall_policy_id = azurerm_firewall_policy.quorum[each.key].id
   priority           = 100
@@ -58,7 +66,10 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
     dynamic "rule" {
       for_each = merge(
         { for name, hosts in { copilot = local.quorum_copilot_hosts, infrastructure = local.quorum_platform_hosts } :
-          name => { sources = azurerm_subnet.quorum_pool[each.key].address_prefixes, hosts = hosts }
+          name => { sources = azurerm_subnet.quorum_pool[each.key].address_prefixes, hosts = hosts } if length(local.quorum_egress) > 0
+        },
+        { for name, hosts in { intent-copilot = local.intent_copilot_hosts, intent-infrastructure = local.quorum_platform_hosts } :
+          name => { sources = azurerm_subnet.intent_pool[each.key].address_prefixes, hosts = hosts } if length(local.intent_egress) > 0
         },
         # Entra discovery and extension bundles are common to the hosts.
         # Only the consent app exchanges a code at github.com.
@@ -103,7 +114,7 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
 }
 
 resource "azurerm_firewall" "quorum" {
-  for_each            = local.quorum_egress
+  for_each            = local.session_egress
   name                = "${var.name}-quorum"
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location
@@ -119,7 +130,7 @@ resource "azurerm_firewall" "quorum" {
 }
 
 resource "azurerm_route_table" "quorum" {
-  for_each                      = local.quorum_egress
+  for_each                      = local.session_egress
   name                          = "${var.name}-quorum"
   resource_group_name           = azurerm_resource_group.platform.name
   location                      = var.location
@@ -147,11 +158,28 @@ resource "azurerm_subnet_route_table_association" "quorum_host" {
   depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
 }
 
-# More-specific private routes bypass the default route. Permit only the
-# environment's own subnet and the private registry login and data IPs.
+resource "azurerm_subnet_route_table_association" "intent" {
+  for_each       = local.intent_egress
+  subnet_id      = azurerm_subnet.intent_pool[each.key].id
+  route_table_id = azurerm_route_table.quorum[each.key].id
+  depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
+}
+
+resource "azurerm_subnet_network_security_group_association" "intent" {
+  for_each                  = local.intent_egress
+  subnet_id                 = azurerm_subnet.intent_pool[each.key].id
+  network_security_group_id = azurerm_network_security_group.quorum["intent"].id
+}
+
+# More-specific private routes bypass the default route. Intent sessions
+# additionally need HTTPS to the two verified site addresses, never the
+# controller or any of the other private endpoints.
 resource "azurerm_network_security_group" "quorum" {
-  for_each            = local.quorum_egress
-  name                = "${var.name}-quorum"
+  for_each = merge(
+    { for key, pool in local.quorum_egress : key => azurerm_subnet.quorum_pool[key].address_prefixes },
+    { for key, pool in local.intent_egress : "intent" => azurerm_subnet.intent_pool[key].address_prefixes }
+  )
+  name                = each.key == "intent" ? "${var.name}-intent" : "${var.name}-quorum"
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location
   tags                = var.tags
@@ -175,7 +203,7 @@ resource "azurerm_network_security_group" "quorum" {
     source_port_range          = "*"
     destination_port_range     = "*"
     source_address_prefix      = "*"
-    destination_address_prefix = one(azurerm_subnet.quorum_pool[each.key].address_prefixes)
+    destination_address_prefix = one(each.value)
   }
   security_rule {
     name                   = "private-registry"
@@ -190,6 +218,22 @@ resource "azurerm_network_security_group" "quorum" {
       for zone in azurerm_private_endpoint.services["registry"].private_dns_zone_configs :
       [for record in zone.record_sets : record.ip_addresses if record.type == "A"]
     ]))
+  }
+  dynamic "security_rule" {
+    for_each = each.key == "intent" ? [true] : []
+    content {
+      name                   = "private-intent"
+      priority               = 125
+      direction              = "Outbound"
+      access                 = "Allow"
+      protocol               = "Tcp"
+      source_port_range      = "*"
+      destination_port_range = "443"
+      source_address_prefix  = "*"
+      destination_address_prefixes = [for endpoint in azurerm_private_endpoint.intent :
+        endpoint.private_service_connection[0].private_ip_address
+      ]
+    }
   }
   security_rule {
     name                       = "routed-https"

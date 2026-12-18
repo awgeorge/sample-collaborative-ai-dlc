@@ -8,6 +8,8 @@ export async function copyAzureFoundation(directory) {
   const source = fileURLToPath(new URL('../infra/azure/', import.meta.url));
   for (const name of [
     'main.tf',
+    'intent-endpoints.tf',
+    'intent-pool.tf',
     'quorum.tf',
     'quorum-egress.tf',
     'quorum-host.tf',

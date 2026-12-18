@@ -158,14 +158,23 @@ try {
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
   let hostPlan;
-  await run(['test', '-filter=tests/foundation.tftest.hcl', '-json', '-verbose'], (event) => {
-    if (event.test_plan) {
-      if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
-    } else {
-      console.log(event['@message']);
-      if (event.diagnostic?.detail) console.error(event.diagnostic.detail);
-    }
-  });
+  await run(
+    [
+      'test',
+      '-filter=tests/foundation.tftest.hcl',
+      '-filter=tests/intent.tftest.hcl',
+      '-json',
+      '-verbose',
+    ],
+    (event) => {
+      if (event.test_plan) {
+        if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
+      } else {
+        console.log(event['@message']);
+        if (event.diagnostic?.detail) console.error(event.diagnostic.detail);
+      }
+    },
+  );
   assert.ok(hostPlan, 'Missing mocked Quorum host plan');
   verifyQuorumPlan(hostPlan);
   console.log('Quorum host, controller and consent settings verified.');

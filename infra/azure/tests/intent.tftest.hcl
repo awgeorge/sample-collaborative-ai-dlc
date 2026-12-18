@@ -1,0 +1,215 @@
+mock_provider "azurerm" {}
+
+variables {
+  subscription_id          = "11111111-1111-1111-1111-111111111111"
+  tenant_id                = "22222222-2222-2222-2222-222222222222"
+  deployer_client_id       = "33333333-3333-3333-3333-333333333333"
+  deployer_object_id       = "55555555-5555-5555-5555-555555555555"
+  location                 = "test-region"
+  name                     = "aidlctest"
+  postgres_admin_object_id = "44444444-4444-4444-4444-444444444444"
+  postgres_admin_name      = "test-bootstrap"
+  postgres_admin_type      = "ServicePrincipal"
+  address_space            = "10.240.0.0/20"
+  tags                     = { environment = "test", owner = "fixture" }
+  postgres_sku             = "GP_Standard_D2s_v3"
+  postgres_storage_mb      = 32768
+  backup_retention_days    = 14
+  intent_private_endpoints = {
+    gateway = "aidlctest-intent-gateway.azurewebsites.net"
+    broker  = "aidlctest-intent-broker.azurewebsites.net"
+  }
+  intent_pool = { worker_digest = "sha256:${sha256("intent")}", runtime_version = sha256("runtime"), max_sessions = 4, copilot_egress = "business" }
+}
+
+override_resource {
+  target          = azurerm_resource_group.platform
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform" }
+}
+override_resource {
+  target          = azurerm_container_registry.runtime
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ContainerRegistry/registries/aidlctestimages"
+    login_server = "aidlctestimages.azurecr.io"
+  }
+}
+override_resource {
+  target          = azurerm_user_assigned_identity.control
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-control"
+    client_id    = "00000000-0000-0000-0000-000000000001"
+    principal_id = "99999999-0000-0000-0000-000000000001"
+  }
+}
+override_resource {
+  target          = azurerm_user_assigned_identity.broker
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-broker"
+    client_id    = "00000000-0000-0000-0000-000000000002"
+    principal_id = "99999999-0000-0000-0000-000000000002"
+  }
+}
+override_resource {
+  target          = azurerm_container_app_environment.intent["private"]
+  override_during = plan
+  values = {
+    id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.App/managedEnvironments/aidlctest-intent"
+    default_domain    = "fixture.region.azurecontainerapps.io"
+    static_ip_address = "10.240.14.10"
+  }
+}
+override_resource {
+  target          = azurerm_key_vault_key.intent["private"]
+  override_during = plan
+  values = {
+    id                      = "https://aidlctest-broker.vault.azure.net/keys/intent-sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    public_key_pem          = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2uulZhsLYrvFMkxAjaR0HqfzLff4\nZWN57bAZWzwbA/WSfBdPsB5nkuUtU+/lXJdZmT8Y1dswpahATbK6ah3uPA==\n-----END PUBLIC KEY-----\n"
+    resource_versionless_id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker/keys/intent-sessions"
+  }
+}
+override_data {
+  target          = data.azurerm_user_assigned_identity.intent_host["controller"]
+  override_during = plan
+  values = {
+    client_id    = "00000000-0000-0000-0000-000000000005"
+    principal_id = "99999999-0000-0000-0000-000000000005"
+  }
+}
+override_data {
+  target          = data.azurerm_user_assigned_identity.intent_host["gateway"]
+  override_during = plan
+  values = {
+    client_id    = "00000000-0000-0000-0000-000000000006"
+    principal_id = "99999999-0000-0000-0000-000000000006"
+  }
+}
+override_data {
+  target          = data.azurerm_user_assigned_identity.intent_host["broker"]
+  override_during = plan
+  values = {
+    client_id    = "00000000-0000-0000-0000-000000000007"
+    principal_id = "99999999-0000-0000-0000-000000000007"
+  }
+}
+override_resource {
+  target          = azurerm_private_endpoint.intent["gateway"]
+  override_during = plan
+  values = {
+    private_service_connection = { status = "Approved", private_ip_address = "10.240.0.6" }
+    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-gateway.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.6"] }] }]
+  }
+}
+override_resource {
+  target          = azurerm_private_endpoint.intent["broker"]
+  override_during = plan
+  values = {
+    private_service_connection = { status = "Approved", private_ip_address = "10.240.0.7" }
+    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-broker.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.7"] }] }]
+  }
+}
+override_resource {
+  target          = azurerm_private_endpoint.services["registry"]
+  override_during = plan
+  values = {
+    private_dns_zone_configs = [{ record_sets = [{ type = "A", ip_addresses = ["10.240.0.8", "10.240.0.9"] }] }]
+  }
+}
+
+run "intent_pool_defaults_to_no_egress" {
+  command = plan
+  variables {
+    intent_pool = { worker_digest = "sha256:${sha256("intent")}", runtime_version = sha256("runtime"), max_sessions = 4 }
+  }
+  assert {
+    condition = (
+      length(azurerm_firewall.quorum) == 0 &&
+      length(azurerm_subnet_route_table_association.intent) == 0 &&
+      length(azurerm_resource_group_template_deployment.quorum) == 0 &&
+      azurerm_container_app_environment.intent["private"].public_network_access == "Disabled" &&
+      azurerm_container_app_environment.intent["private"].internal_load_balancer_enabled &&
+      !azurerm_subnet.intent_pool["private"].default_outbound_access_enabled &&
+      jsondecode(azurerm_resource_group_template_deployment.intent["private"].template_content).resources[0].properties.sessionNetworkConfiguration.status == "EgressDisabled"
+    )
+    error_message = "Intent qualification must remain private without implicitly enabling public egress or Quorum."
+  }
+}
+
+run "intent_private_pool" {
+  command = plan
+  assert {
+    condition = (
+      azurerm_role_assignment.intent_executor["private"].principal_id == data.azurerm_user_assigned_identity.intent_host["controller"].principal_id &&
+      azurerm_role_assignment.intent_pull["private"].role_definition_name == "AcrPull" &&
+      azurerm_key_vault_key.intent["private"].curve == "P-256" &&
+      alltrue([for role, grant in azurerm_role_assignment.intent_key : grant.role_definition_name == (role == "controller" ? "Key Vault Crypto User" : "Key Vault Reader")]) &&
+      alltrue([for props in [jsondecode(azurerm_resource_group_template_deployment.intent["private"].template_content).resources[0].properties] : (
+        props.managedIdentitySettings[0].lifecycle == "None" &&
+        props.scaleConfiguration.maxConcurrentSessions == 4 && props.scaleConfiguration.readySessionInstances == 0 &&
+        props.sessionNetworkConfiguration.status == "EgressEnabled" &&
+        props.customContainerTemplate.ingress.targetPort == 8080 &&
+        strcontains(props.customContainerTemplate.containers[0].image, "/intent-worker@${var.intent_pool.worker_digest}") &&
+        { for pair in props.customContainerTemplate.containers[0].env : pair.name => pair.value } == merge(output.intent_endpoint_settings, { INTENT_SESSION_PUBLIC_KEY = "[parameters('publicKey')]" })
+      )])
+    )
+    error_message = "Only the controller can sign and execute. Pin the image, expose only public inputs and suppress runtime identity."
+  }
+  assert {
+    condition = (
+      length(azurerm_subnet_route_table_association.intent) == 1 &&
+      length(azurerm_subnet_network_security_group_association.intent) == 1 &&
+      !azurerm_route_table.quorum["private"].bgp_route_propagation_enabled &&
+      one(azurerm_route_table.quorum["private"].route).next_hop_type == "VirtualAppliance" &&
+      length(azurerm_network_security_group.quorum["intent"].security_rule) == 6 &&
+      alltrue([for rule in azurerm_network_security_group.quorum["intent"].security_rule : rule.direction == "Outbound" && (
+        rule.name == "private-intent" ? rule.protocol == "Tcp" && rule.destination_port_range == "443" && toset(rule.destination_address_prefixes) == toset(["10.240.0.6", "10.240.0.7"]) :
+        rule.name == "private-registry" ? toset(rule.destination_address_prefixes) == toset(["10.240.0.8", "10.240.0.9"]) :
+        rule.name == "environment" ? rule.destination_address_prefix == "10.240.14.0/23" :
+        rule.name == "routed-https" ? rule.destination_address_prefix == "Internet" && rule.destination_port_range == "443" :
+        rule.name == "deny-imds" ? rule.access == "Deny" && rule.destination_address_prefix == "AzurePlatformIMDS" :
+        rule.access == "Deny" && rule.destination_address_prefix == "*"
+      )])
+    )
+    error_message = "Require filtered HTTPS and block access to metadata, unrelated services and other private networks."
+  }
+}
+
+run "separate_plans_on_one_firewall" {
+  command = plan
+  variables {
+    quorum = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+  }
+  assert {
+    condition = (
+      length(azurerm_firewall.quorum) == 1 && length(azurerm_network_security_group.quorum) == 2 &&
+      alltrue([for group in azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection : group.action == "Deny" ? one(one(group.rule).destination_fqdns) == "*" :
+        length(group.rule) == 4 && alltrue([for rule in group.rule :
+          one(rule.protocols).port == 443 && one(rule.protocols).type == "Https" &&
+          one(rule.source_addresses) == (startswith(rule.name, "intent-") ? "10.240.14.0/23" : "10.240.4.0/23") &&
+          toset(rule.destination_fqdns) == toset(endswith(rule.name, "infrastructure") ? local.quorum_platform_hosts :
+          ["api.github.com", rule.name == "copilot" ? "api.enterprise.githubcopilot.com" : "api.business.githubcopilot.com"])
+        ])
+      ])
+    )
+    error_message = "Intent workers must never inherit Quorum destinations or share their subnet."
+  }
+}
+
+run "reject_unpinned_intent" {
+  command = plan
+  variables { intent_pool = { worker_digest = "latest", runtime_version = sha256("runtime"), max_sessions = 1 } }
+  expect_failures = [var.intent_pool]
+}
+run "reject_open_intent_egress" {
+  command = plan
+  variables { intent_pool = { worker_digest = "sha256:${sha256("intent")}", runtime_version = sha256("runtime"), max_sessions = 1, copilot_egress = "*" } }
+  expect_failures = [var.intent_pool]
+}
+run "require_private_sites" {
+  command = plan
+  variables { intent_private_endpoints = null }
+  expect_failures = [var.intent_pool]
+}

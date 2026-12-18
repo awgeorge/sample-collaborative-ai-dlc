@@ -51,8 +51,6 @@ resource "azurerm_private_endpoint" "intent" {
 
 output "intent_endpoint_settings" {
   description = "Private worker routes for the intent controller, gateway, broker and isolated session pool."
-  value = var.intent_private_endpoints == null ? null : {
-    for role, host in var.intent_private_endpoints : "INTENT_${upper(role)}_ORIGIN" => "https://${host}"
-  }
-  depends_on = [azurerm_private_endpoint.intent, azurerm_private_dns_zone_virtual_network_link.quorum_host]
+  value       = var.intent_private_endpoints == null ? null : local.intent_origins
+  depends_on  = [azurerm_private_endpoint.intent, azurerm_private_dns_zone_virtual_network_link.quorum_host]
 }
