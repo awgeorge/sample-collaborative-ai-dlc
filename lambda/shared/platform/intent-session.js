@@ -1,5 +1,6 @@
 import { isCodeGenerationStage } from '../stage-loopback.js';
 import { createHash } from 'node:crypto';
+import { checkProfile } from './intent-checks.js';
 import { checkpointLimit } from './intent-checkpoint.js';
 
 export const intentSessionLimit = checkpointLimit + 1024 * 1024;
@@ -60,26 +61,31 @@ export const governedTools = Object.freeze(['ask_question', 'create_artifact', '
 // The hosted author may request an input by ID. This never enables the
 // CLI's built-in reader or changes the shared AWS tool catalog.
 export const issueTool = 'read_attachment';
-export const workspaceTools = Object.freeze([
+const fileTools = Object.freeze([
   'list_workspace',
   'read_workspace_file',
   'write_workspace_file',
   'delete_workspace_file',
 ]);
+export const checksTool = 'run_workspace_checks';
+export const workspaceTools = Object.freeze([...fileTools, checksTool]);
 export const planTool = 'request_plan_approval';
 
 // Only newly pinned GitHub plans can confer workspace authority. Derive
 // this independently at dispatch and for every private gateway request.
 export function intentWorkspaceMode(plan, stage) {
   if (plan.githubWorkspace !== 1 || !plan.github?.length || !isCodeGenerationStage(stage)) return;
-  return stage.policy?.planApproval === 'required' ? 'approval' : 'edit';
+  const mode = stage.policy?.planApproval === 'required' ? 'approval' : 'edit';
+  return plan.github.every((binding) => binding.checks === checkProfile) ? 'checked-' + mode : mode;
 }
 
+export const requiresPlan = (mode) => mode === 'approval' || mode === 'checked-approval';
 export const governedStageTools = (hasFiles, mode) => [
   ...governedTools,
   ...(hasFiles ? [issueTool] : []),
-  ...(mode === 'approval' ? [planTool] : []),
-  ...(mode === 'edit' || mode === 'approval' ? workspaceTools : []),
+  ...(requiresPlan(mode) ? [planTool] : []),
+  ...(mode === 'edit' || mode === 'approval' ? fileTools : []),
+  ...(mode === 'checked-edit' || mode === 'checked-approval' ? workspaceTools : []),
 ];
 export const issueToolSchema = (z) => ({
   attachmentId: z.string().uuid(),

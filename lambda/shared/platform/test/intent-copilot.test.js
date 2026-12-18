@@ -289,6 +289,10 @@ it('requires pinned workspace access and a consumed plan approval for each mutat
   expect(await call('list_workspace')).toBe(403);
   run.plan.githubWorkspace = 1;
   await save();
+  expect(await call('run_workspace_checks')).toBe(403);
+  run.plan.github[0].checks = 'typescript-v1';
+  await save();
+  expect(await call('run_workspace_checks')).toBe(403);
   expect(await call('list_workspace')).toBe(200);
   for (const bad of [
     { role: 'reader' },
@@ -329,6 +333,9 @@ it('requires pinned workspace access and a consumed plan approval for each mutat
   const humanTaskId = await answerPlan(0);
   expect(await call('write_workspace_file')).toBe(200);
   expect(await call('delete_workspace_file')).toBe(200);
+  expect(await call('run_workspace_checks')).toBe(200);
+  expect(await call('run_workspace_checks', { role: 'reviewer' })).toBe(403);
+  expect(await call('run_workspace_checks', {}, { command: 'other' })).toBe(403);
   expect(await f.execution.listReceipts(executionId)).toMatchObject([
     { kind: 'plan-approval', humanTaskId },
   ]);
@@ -337,6 +344,7 @@ it('requires pinned workspace access and a consumed plan approval for each mutat
     await call('request_plan_approval', {}, { plan: 'Replace file', testInstructions: 'Retest' }),
   ).toBe(200);
   await answerPlan(1);
+  expect(await call('run_workspace_checks')).toBe(403);
   expect(await call('write_workspace_file')).toBe(403);
   expect(await call('read_workspace_file')).toBe(200);
   await f.role('viewer');

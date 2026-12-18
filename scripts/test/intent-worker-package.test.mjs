@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { packageIntentWorker } from '../package-intent-worker.mjs';
@@ -57,7 +58,8 @@ test('the isolated worker starts from a reproducible standalone context with pin
     timeout: 15000,
   });
   t.after(() => child.kill());
-  const result = once(child, 'message');
+  const reports = [];
+  child.on('message', (result) => reports.push(result));
   child.send([
     ['src/example.ts', 'export const value: number = 42;'],
     [
@@ -67,7 +69,47 @@ test('the isolated worker starts from a reproducible standalone context with pin
   ]);
   const [code] = await once(child, 'exit');
   assert.equal(code, 0);
-  assert.equal((await result)[0].status, 'passed');
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].status, 'passed');
+  // The proxy is bundled one level below the worker. Exercise its real
+  // runner lookup and verify only the operation goes to the gateway.
+  const { createGatewayProxyServer } = await import(
+    pathToFileURL(path.join(dir, 'mcp/gateway-proxy.js'))
+  );
+  const workspace = path.join(root, 'workspace');
+  for (const folder of ['src', 'test'])
+    await mkdir(path.join(workspace, folder), { recursive: true });
+  await writeFile(path.join(workspace, 'src/value.ts'), 'export const value=1;');
+  await writeFile(
+    path.join(workspace, 'test/value.test.ts'),
+    'import {value} from "../src/value.js";export function testValue(){return value===1;}',
+  );
+  const calls = [];
+  const { server: proxy } = createGatewayProxyServer({
+    client: {
+      callTool: async (input) => {
+        calls.push(input);
+        return { workspace: 'run_workspace_checks' };
+      },
+    },
+    role: 'author',
+    target: 'aidlc',
+    scope: { checkpointOwner: true, policy: {} },
+    env: {
+      AIDLC_INTENT_GATEWAY: 'copilot',
+      AIDLC_INTENT_WORKSPACE_MODE: 'checked-edit',
+      AIDLC_INTENT_REPOS: '["org/repo"]',
+      AIDLC_INTENT_WORKSPACE_DIR: workspace,
+    },
+  });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  const author = new Client({ name: 'author', version: '1' });
+  t.after(() => author.close());
+  await proxy.connect(remote);
+  await author.connect(local);
+  const preview = await author.callTool({ name: 'run_workspace_checks', arguments: {} });
+  assert.deepEqual(JSON.parse(preview.content[0].text), { status: 'passed', tests: 1 });
+  assert.deepEqual(calls, [{ name: 'aidlc___run_workspace_checks', arguments: {} }]);
   const { loadIntentWorker } = await import(pathToFileURL(path.join(dir, 'index.js')));
   const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const env = {
@@ -143,6 +185,9 @@ test('the isolated worker starts from a reproducible standalone context with pin
     'create_artifact',
     'send_output',
   ]);
+  await rm(path.join(dir, runner));
+  await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+  await writeFile(path.join(dir, runner), await readFile(path.join(root, 'other', runner)));
   await rm(path.join(dir, 'prompts', 'mcp-execution-annex.md'));
   await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
 });

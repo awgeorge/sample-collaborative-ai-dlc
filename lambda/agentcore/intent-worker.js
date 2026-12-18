@@ -408,6 +408,7 @@ export function createIntentWorker({
         if (
           input.runtimeVersion !== runtimeVersion ||
           input.profile !== checkProfile ||
+          typeof input.dispatchId !== 'string' ||
           !/^[a-f0-9]{64}$/.test(input.dispatchId) ||
           !Number.isSafeInteger(input.deadline) ||
           input.deadline <= Date.now() ||

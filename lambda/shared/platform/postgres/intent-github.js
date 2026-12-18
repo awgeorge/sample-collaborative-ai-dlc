@@ -112,13 +112,13 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
 
   // A gate and its subsequent publication read the same immutable receipt.
   // A different callback, unit or merged checkpoint requires a fresh check.
-  async function verifyChecks(context, review) {
+  async function verifyChecks(context, gate) {
     const { db, run } = context;
     const { scope, github } = run;
     const { prepared = [], published = 0 } = github.pending ?? {};
     const bindings = run.plan.github;
     const checks = [];
-    for (const target of checkTargets(run, review)) {
+    for (const target of checkTargets(run, gate)) {
       const receipt = await read(scope.intentId, 'INTENT_CHECK#' + target.checkId, db);
       if (!receipt && !prepared.length && !published)
         return {
@@ -129,7 +129,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
               kind: 'check',
               seed: github.seed,
               ...target,
-              reviewCallback: review?.callback,
+              reviewCallback: gate?.callback,
             },
             github,
           },

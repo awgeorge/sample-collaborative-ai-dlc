@@ -42,6 +42,11 @@ describe('governed TypeScript worker', () => {
     for (const [code, status] of [
       ['import "node:fs"; export function testHost(){return true}', 'build_failed'],
       ['export function other(){return true}', 'build_failed'],
+      [
+        'export function testOK(){return true} export async function testLater(){return false}',
+        'build_failed',
+      ],
+      ['export function testOK(){return true} export const testOther=()=>false;', 'build_failed'],
       ['export function testLie(){return 1}', 'test_failed'],
       ['export function testLater(){return Promise.resolve(true)}', 'test_failed'],
       ['export function testThrow(){throw new Error("private-test-text")}', 'test_failed'],

@@ -47,7 +47,7 @@ it('keeps the governed driver opt-in and uses stdin, pinned models and a scoped 
 });
 
 it('exposes plan approval and workspace tools only to the governed checkpoint author', () => {
-  const discover = (role, checkpointOwner) =>
+  const discover = (role, checkpointOwner, mode = 'checked-approval') =>
     createGatewayProxyServer({
       client: {},
       target: 'aidlc',
@@ -55,7 +55,7 @@ it('exposes plan approval and workspace tools only to the governed checkpoint au
       scope: { canAsk: true, checkpointOwner, policy: { planApproval: 'required' } },
       env: {
         AIDLC_INTENT_GATEWAY: 'copilot',
-        AIDLC_INTENT_WORKSPACE_MODE: 'approval',
+        AIDLC_INTENT_WORKSPACE_MODE: mode,
         AIDLC_INTENT_REPOS: JSON.stringify(['owner/repo']),
         AIDLC_INTENT_WORKSPACE_DIR: '/work',
       },
@@ -66,8 +66,10 @@ it('exposes plan approval and workspace tools only to the governed checkpoint au
     'read_workspace_file',
     'write_workspace_file',
     'delete_workspace_file',
+    'run_workspace_checks',
   ];
-  const { args, prompt } = adapter({ workspaceMode: 'approval' })
+  expect(discover('author', true, 'approval')).not.toContain('run_workspace_checks');
+  const { args, prompt } = adapter({ workspaceMode: 'checked-approval' })
     .deps.getDriver('copilot')
     .buildInvocation(input);
   expect(prompt).toContain('request_plan_approval');

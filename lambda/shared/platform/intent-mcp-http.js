@@ -24,6 +24,9 @@ import {
 } from './intent-issue-input.js';
 import {
   governedTools,
+  governedStageTools,
+  requiresPlan,
+  checksTool,
   issueTool,
   issueToolSchema,
   workspaceTools,
@@ -114,20 +117,21 @@ export function createIntentMcpHttp({
         if (target !== AIDLC_TARGET || context.role !== 'author' || !scope.checkpointOwner)
           return deny();
         const mode = await authorizeWorkspace(grant, scope);
+        if (!governedStageTools(false, mode).includes(tool)) return deny();
         if (workspace) {
           // The proxy sends only the operation. Paths and source bytes stay
           // in the isolated checkout, outside the gateway's request body.
           requireFields(input.arguments, []);
           if (
-            mode === 'approval' &&
-            ['write_workspace_file', 'delete_workspace_file'].includes(tool)
+            requiresPlan(mode) &&
+            ['write_workspace_file', 'delete_workspace_file', checksTool].includes(tool)
           ) {
             const bridge = createProcessBridge({ scope, store, parkGraceMs: 0 });
             if (!(await bridge.hasPlanApproval())) return deny();
           }
           return { status: 200, headers, body: JSON.stringify({ workspace: tool }) };
         }
-        if (mode !== 'approval' || !scope.canAsk) return deny();
+        if (!scope.canAsk) return deny();
       }
       if (!toolAllowedForContext(context, target, tool)) return deny();
       const args = z

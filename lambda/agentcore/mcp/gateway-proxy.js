@@ -223,6 +223,7 @@ export const createGatewayProxyServer = ({ client, target, role, scope, env = pr
       grant: env.AIDLC_MCP_GATEWAY_GRANT,
     });
     for (const tool of workspaceTools) {
+      if (!allowedTools.includes(tool)) continue;
       const { description, shape } = workspaceSchema[tool];
       server.tool(tool, description, shape, async (args) => {
         try {

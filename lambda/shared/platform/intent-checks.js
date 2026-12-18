@@ -2,18 +2,22 @@ import { createHash } from 'node:crypto';
 import { requireFields } from './contracts.js';
 
 export const checkProfile = 'typescript-v1';
+export const checkFileLimit = 100;
 export const checkInputLimit = 1024 * 1024;
 export const checkTimeout = 12000;
 export const digest = (value) => createHash('sha256').update(value).digest('hex');
 
 export class UnsupportedCheck extends Error {}
 
+export const checkDocumentation = (name) =>
+  /(?:^|\/)(?:readme|license|notice)$|\.(?:md|txt)$/i.test(name);
+
 // A closed, source-only project. No build configuration, scripts, plugins,
 // package resolution, ambient declarations or generated files from the host.
 export function checkSources(sources) {
   if (
     !Array.isArray(sources) ||
-    sources.length > 100 ||
+    sources.length > checkFileLimit ||
     Buffer.byteLength(JSON.stringify(sources)) > checkInputLimit
   )
     throw new UnsupportedCheck();

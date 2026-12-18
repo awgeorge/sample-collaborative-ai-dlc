@@ -3,9 +3,14 @@ import { checkTimeout, verifyCheckResult } from '../shared/platform/intent-check
 
 // An independent process bounds compiler memory and wall time, including
 // parsing time outside the guest's own instruction interrupt handler.
-export function runIntentChecks(sources) {
+// The packaged worker and MCP proxy live in different directories. Resolve
+// the fixed entry point from each bundle, never from tool arguments.
+export function runIntentChecks(
+  sources,
+  runner = new URL('./checks/intent-check-runner.js', import.meta.url),
+) {
   return new Promise((resolve) => {
-    const child = fork(new URL('./checks/intent-check-runner.js', import.meta.url), {
+    const child = fork(runner, {
       env: {},
       execArgv: ['--max-old-space-size=192'],
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],

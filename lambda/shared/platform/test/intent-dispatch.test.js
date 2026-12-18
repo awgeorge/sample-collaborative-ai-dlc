@@ -402,7 +402,7 @@ it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
       expect(new Set(ids).size).toBe(3);
       const remote = deliveryFixture(github);
       const { reconcileDelivery } = f.make({ githubAccess: remote.access });
-      for (const _repo of repos) expect(await reconcileDelivery()).toBe('done');
+      for (let i = 0; i < repos.length; i++) expect(await reconcileDelivery()).toBe('done');
       expect(remote.pulls).toHaveLength(2);
       for (const pull of remote.pulls) remote.merge(pull);
       await deliveryDue(f);
@@ -422,8 +422,8 @@ it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
       );
       expect(JSON.stringify(rows)).not.toContain('private-code');
       if (failure.endsWith('_failed'))
-        expect(rows.map(({ data }) => data.report.result.status).sort()).toEqual(
-          [failure, 'passed'].sort(),
+        expect(rows.map(({ data }) => data.report.result.status).toSorted()).toEqual(
+          [failure, 'passed'].toSorted(),
         );
     }
   },

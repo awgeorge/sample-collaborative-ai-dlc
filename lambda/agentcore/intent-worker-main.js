@@ -39,6 +39,8 @@ export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}
   await access(copilotCommand, constants.X_OK);
   await access(asset('.markitdown/bin/python'), constants.X_OK);
   for (const name of [
+    'checks/intent-check-runner.js',
+    'checks/lib.es2022.d.ts',
     'mcp/gateway-proxy.js',
     'mcp/stdio-relay.js',
     'mcp/intent-document.py',

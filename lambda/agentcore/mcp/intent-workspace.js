@@ -3,6 +3,14 @@ import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { z } from 'zod';
+import { runIntentChecks } from '../intent-check.js';
+import {
+  checkDocumentation,
+  checkFileLimit,
+  checkInputLimit,
+  checkSources,
+  UnsupportedCheck,
+} from '../../shared/platform/intent-checks.js';
 import { readCheckpointFile } from '../checkpoint-file.js';
 import { repoTargetDirs } from '../repo-paths.js';
 import {
@@ -38,6 +46,11 @@ export const workspaceSchema = {
     description:
       'Create or replace a UTF-8 repository file up to 256 KiB. Supply the full content. Parent directories are created if needed.',
     shape: { ...file, content: z.string().max(maxBytes) },
+  },
+  run_workspace_checks: {
+    description:
+      'Preview the fixed TypeScript build and tests for one repository. Returns status and the number of passing tests. Up to five previews per tool session. Publication requires independent verification.',
+    shape: { repo: file.repo },
   },
   delete_workspace_file: {
     description: 'Delete one regular repository file from this stage workspace.',
@@ -81,9 +94,52 @@ async function inDirectory(base, parts, create, work) {
   }
 }
 
+// Read through the same path, link and content checks as an author. A
+// preview is advisory and can never create an orchestrator receipt.
+async function preview(run, repo) {
+  const sources = [];
+  const dirs = [''];
+  let bytes = 0,
+    remaining = checkpointEntries;
+  while (dirs.length) {
+    const dir = dirs.pop();
+    let offset = 0;
+    do {
+      const { entries, nextOffset } = await run('list_workspace', {
+        repo,
+        path: dir || undefined,
+        offset,
+      });
+      remaining -= entries.length;
+      if (remaining < 0) throw new UnsupportedCheck();
+      for (const entry of entries) {
+        const path = dir ? dir + '/' + entry : entry;
+        if (entry.endsWith('/')) dirs.push(path.slice(0, -1));
+        else if (!checkDocumentation(path)) {
+          if (!path.endsWith('.ts') || sources.length >= checkFileLimit)
+            throw new UnsupportedCheck();
+          const { untrustedText } = await run('read_workspace_file', { repo, path });
+          bytes += Buffer.byteLength(untrustedText);
+          if (bytes > checkInputLimit) throw new UnsupportedCheck();
+          sources.push([path, untrustedText]);
+        }
+      }
+      offset = nextOffset;
+    } while (offset !== null);
+  }
+  checkSources(sources);
+  const { status, tests } = await runIntentChecks(
+    sources,
+    new URL('../checks/intent-check-runner.js', import.meta.url),
+  );
+  return { status, tests };
+}
+
 export function createIntentWorkspace({ workspaceDir, repos, grant }) {
   const targets = repoTargetDirs({ workspaceDir, repos });
   let remaining = checkpointLimit;
+  let previews = 0;
+  let checking = false;
   return async function run(tool, input) {
     const {
       repo,
@@ -95,6 +151,16 @@ export function createIntentWorkspace({ workspaceDir, repos, grant }) {
       return { repositories: targets.map((t) => t.url) };
     const target = repo ? targets.find((t) => t.url === repo) : targets.length === 1 && targets[0];
     if (!target) throw new Error('Invalid workspace repository');
+    if (tool === 'run_workspace_checks') {
+      if (checking || previews >= 5) throw new UnsupportedCheck();
+      checking = true;
+      previews++;
+      try {
+        return await preview(run, repo);
+      } finally {
+        checking = false;
+      }
+    }
     const prefix = relative(workspaceDir, target.targetDir);
     if (path && !allowed(path, prefix, grant)) throw new Error('Invalid workspace path');
     const parts = [prefix, path].filter(Boolean).join('/').split('/').filter(Boolean);

@@ -45,21 +45,33 @@ function build(sources) {
     },
   );
   if (program.emit().emitSkipped || modules.size !== roots.length) return;
+  const checker = program.getTypeChecker();
   for (const name of roots.filter((n) => n.startsWith('test/'))) {
-    const functions = program
-      .getSourceFile(name)
-      .statements.filter(
-        (node) =>
-          ts.isFunctionDeclaration(node) &&
-          /^test[A-Z_]\w*$/.test(node.name?.text) &&
-          node.body &&
-          !node.asteriskToken &&
-          !node.parameters.length &&
-          node.modifiers?.length === 1 &&
-          node.modifiers[0].kind === ts.SyntaxKind.ExportKeyword,
-      );
+    const source = program.getSourceFile(name);
+    const module = checker.getSymbolAtLocation(source);
+    if (!module) return;
+    // Reject unsupported test exports even if another test is runnable.
+    // Filtering out async tests or aliases would silently shrink coverage.
+    const functions = checker
+      .getExportsOfModule(module)
+      .filter((fn) => /^test[A-Z_]\w*$/.test(fn.name));
     if (!functions.length) return;
-    for (const fn of functions) tests.push([name.replace(/\.ts$/, '.js'), fn.name.text]);
+    for (const fn of functions) {
+      const node = fn.valueDeclaration;
+      if (
+        !node ||
+        !ts.isFunctionDeclaration(node) ||
+        node.getSourceFile() !== source ||
+        node.name?.text !== fn.name ||
+        !node.body ||
+        node.asteriskToken ||
+        node.parameters.length ||
+        node.modifiers?.length !== 1 ||
+        node.modifiers[0].kind !== ts.SyntaxKind.ExportKeyword
+      )
+        return;
+      tests.push([name.replace(/\.ts$/, '.js'), fn.name]);
+    }
   }
   if (tests.length > 200) return;
   return { modules, tests };

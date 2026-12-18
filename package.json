@@ -4,6 +4,7 @@
   "private": true,
   "workspaces": [
     "lambda/agentcore",
+    "lambda/agentcore/checks",
     "lambda/agents",
     "lambda/building-blocks",
     "lambda/code-files",

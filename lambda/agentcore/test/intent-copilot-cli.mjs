@@ -32,7 +32,7 @@ if (
   relay.env.AIDLC_INTENT_WORKSPACE_DIR ||
   process.env.AIDLC_INTENT_WORKSPACE_DIR ||
   relay.tools.length !==
-    (existsSync('.aidlc/references/manifest.json') ? 4 : 3) + (workspace ? 4 : 0) ||
+    (existsSync('.aidlc/references/manifest.json') ? 4 : 3) + (workspace ? 5 : 0) ||
   !relay.tools.includes('ask_question') ||
   JSON.stringify(config).includes(token)
 )
@@ -128,6 +128,8 @@ try {
         path,
         content: 'export const response: string = "answered on main";',
       });
+      const preview = JSON.parse(await tool('run_workspace_checks', {}));
+      if (preview.status !== 'passed' || preview.tests !== 1) throw Error('check preview failed');
     } else {
       await tool('write_workspace_file', { path, content: 'parked' });
       await tool('write_workspace_file', { path: 'scratch.txt', content: 'temporary' });

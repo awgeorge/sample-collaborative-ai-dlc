@@ -44,6 +44,32 @@ const stageInstanceId = 'plan-0';
 const repos = ['owner/sample'];
 const session = { cli: 'copilot', cliSessionId: randomUUID() };
 
+it('bounds previews to one selected checkout and refuses commands, links and concurrent runs', async () => {
+  const workspaceDir = await fresh(),
+    repo = 'owner/ui',
+    other = 'owner/api';
+  const run = createIntentWorkspace({ workspaceDir, repos: [repo, other] });
+  const preview = (args) => run('run_workspace_checks', args);
+  for (const args of [{}, { repo: 'other' }, { repo, command: 'node' }, { repo, path: 'src' }])
+    await expect(preview(args)).rejects.toThrow();
+  await run('write_workspace_file', { repo, path: 'src/n.ts', content: 'export const n=12;' });
+  await run('write_workspace_file', {
+    repo,
+    path: 'test/math/n.test.ts',
+    content: 'import {n} from "../../src/n.js";export function testNumber(){return n===12;}',
+  });
+  await run('write_workspace_file', { repo: other, path: 'package.json', content: '{}' });
+  const first = preview({ repo });
+  await expect(preview({ repo })).rejects.toThrow();
+  expect(await first).toEqual({ status: 'passed', tests: 1 });
+  const name = join(workspaceDir, repo, 'src/n.ts');
+  await link(name, join(workspaceDir, other, 'copy.ts'));
+  await expect(preview({ repo })).rejects.toThrow();
+  for (let i = 0; i < 3; i++) await expect(preview({ repo: other })).rejects.toThrow();
+  await rm(join(workspaceDir, other, 'copy.ts'));
+  await expect(preview({ repo })).rejects.toThrow();
+});
+
 it('scopes text operations to the selected repository and preserves executable modes', async () => {
   const workspaceDir = await fresh();
   const repo = 'owner/api',

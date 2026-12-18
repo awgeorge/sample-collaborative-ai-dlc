@@ -13,6 +13,7 @@ const source = path.join(root, 'lambda/agentcore');
 // and include the prompt assets read when run-stage is first loaded.
 export async function packageIntentWorker(directory) {
   await mkdir(path.join(directory, 'prompts'), { recursive: true });
+  const compiler = createRequire(path.join(source, 'checks/package.json')).resolve('typescript');
   const entries = {
     index: 'intent-worker-main.js',
     'checks/intent-check-runner': 'checks/intent-check-runner.js',
@@ -31,9 +32,7 @@ export async function packageIntentWorker(directory) {
         name: 'no-compiler-debugger',
         setup(builder) {
           builder.onResolve({ filter: /^source-map-support$/ }, ({ importer }) =>
-            importer === createRequire(import.meta.url).resolve('typescript')
-              ? { path: 'debugger', namespace: 'disabled' }
-              : undefined,
+            importer === compiler ? { path: 'debugger', namespace: 'disabled' } : undefined,
           );
           builder.onLoad({ filter: /^debugger$/, namespace: 'disabled' }, () => ({
             contents: 'export function install() {}',
@@ -65,10 +64,10 @@ export async function packageIntentWorker(directory) {
     throw new Error('Unexpected intent worker dependency');
   await writeCopilotRuntime(directory, 'aidlc-intent-worker');
   // Bundled TypeScript locates its standard library beside its entry point.
-  const lib = path.dirname(createRequire(import.meta.url).resolve('typescript'));
+  const lib = path.dirname(compiler);
   const declarations = (await readdir(lib))
     .filter((file) => /^lib\.(?:es|decorators)[\w.]+\.d\.ts$/.test(file))
-    .sort();
+    .toSorted();
   for (const file of declarations)
     await copyFile(path.join(lib, file), path.join(directory, 'checks', file));
   const assets = [

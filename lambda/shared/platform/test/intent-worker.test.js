@@ -203,10 +203,13 @@ it('consumes a signed check in a fresh session with no author, claim, workspace 
   };
   expect((await f.send('check', request, 'start')).status).toBe(403);
   expect((await f.send('check', { ...request, deadline: 0 })).status).toBe(403);
+  expect((await f.send('check', { ...request, dispatchId: [request.dispatchId] })).status).toBe(
+    403,
+  );
   expect((await f.send('check', { ...request, runtimeVersion: 'old' })).status).toBe(403);
   expect((await f.send('check', { ...request, grant: f.start.grant })).status).toBe(400);
   const responses = await Promise.all([f.send('check', request), f.send('check', request)]);
-  expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+  expect(responses.map((r) => r.status).toSorted()).toEqual([200, 409]);
   expect(await responses.find((r) => r.ok).json()).toEqual({
     dispatchId: request.dispatchId,
     runtimeVersion,

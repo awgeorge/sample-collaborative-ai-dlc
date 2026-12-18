@@ -9,7 +9,12 @@ import {
   checkContent,
   validateEntry,
 } from './intent-checkpoint.js';
-import { checkProfile, checkSources, UnsupportedCheck } from './intent-checks.js';
+import {
+  checkDocumentation,
+  checkProfile,
+  checkSources,
+  UnsupportedCheck,
+} from './intent-checks.js';
 import { UnsupportedGitHubSnapshot } from './intent-github.js';
 
 function sha(value) {
@@ -95,11 +100,7 @@ export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
     const before = original.get(name);
     if (!before) diff.added++;
     else if (before.sha !== file.sha || before.mode !== file.mode) diff.modified++;
-    if (
-      protectedGitHubWorkflow(name) ||
-      /(?:^|\/)(?:readme|license|notice)$|\.(?:md|txt)$/i.test(name)
-    )
-      continue;
+    if (protectedGitHubWorkflow(name) || checkDocumentation(name)) continue;
     if (!name.endsWith('.ts') || file.mode !== '100644') throw new UnsupportedCheck();
     try {
       sources.push([name, decoder.decode(Buffer.from(file.content, 'base64'))]);
