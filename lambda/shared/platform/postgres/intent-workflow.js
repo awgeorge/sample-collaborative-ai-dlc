@@ -1,4 +1,3 @@
-import { createIntentDrafts } from './intent-drafts.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
 import {
@@ -8,6 +7,9 @@ import {
   requireIdentifier,
 } from '../contracts.js';
 import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../intent-workflow.js';
+import { requireSpaceAccess } from './access.js';
+import { requireActiveIntentRelease } from './intent-drain.js';
+import { createIntentDrafts } from './intent-drafts.js';
 import { captureIntentCopilot } from './intent-copilot.js';
 import { createIntentJobs, dispatchFor } from './intent-jobs.js';
 import { transaction } from './database.js';
@@ -37,6 +39,7 @@ async function signal(db, scope, name, callback) {
 export function createIntentWorkflowRepository({
   binding,
   insertExecution,
+  inventory,
   intentLaunch,
   pool,
   library,
@@ -79,33 +82,127 @@ export function createIntentWorkflowRepository({
       if (meta.orchestratorRunId !== scope.orchestratorRunId) throw conditionalFailure();
       if (run) return scope;
       if (!isDeepStrictEqual(meta, before)) throw conditionalFailure();
-      await checkEditWindow(db, meta);
-      const existing = await db.query(
-        "SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%' LIMIT 1",
-        [scope.intentId],
-      );
-      if (existing.rowCount) throw conditionalFailure('Only new intents can start');
-      const copilot =
-        meta.agentCli === 'copilot'
-          ? await captureIntentCopilot(db, meta, Date.parse(clock()))
-          : undefined;
-      try {
-        await put(
-          db,
-          { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
-          true,
-        );
-      } catch (error) {
-        if (error.code === 'AI503')
-          throw new PlatformError(
-            'INTENT_DRAINING',
-            'Intent admission is closed for maintenance',
-            503,
-          );
-        throw error;
-      }
-      await signal(db, scope, 'intent-start');
+      await enqueue(db, scope, meta, plan);
       return scope;
+    });
+  }
+
+  async function enqueue(db, scope, meta, plan, launchClientId) {
+    await checkEditWindow(db, meta);
+    const existing = await db.query(
+      "SELECT 1 FROM process_records WHERE execution_id=$1 AND record_key LIKE 'STAGE#%' LIMIT 1",
+      [scope.intentId],
+    );
+    if (existing.rowCount) throw conditionalFailure('Only new intents can start');
+    const copilot =
+      meta.agentCli === 'copilot'
+        ? await captureIntentCopilot(db, meta, Date.parse(clock()), { launchClientId })
+        : undefined;
+    try {
+      await put(
+        db,
+        { executionId: scope.intentId, sk: key(scope), scope, plan, index: 0, round: 0, copilot },
+        true,
+      );
+    } catch (error) {
+      if (error.code === 'AI503')
+        throw new PlatformError(
+          'INTENT_DRAINING',
+          'Intent admission is closed for maintenance',
+          503,
+        );
+      throw error;
+    }
+    await signal(db, scope, 'intent-start');
+    return copilot;
+  }
+
+  // Only a fresh, configured draft can acquire a run. Never let the
+  // request select a run ID, task hub, connection, model or starter.
+  async function start({ projectId, intentId, userId, input }) {
+    requireFields(input, ['agentCli', 'ifDraftRevision']);
+    if (input.agentCli !== 'copilot')
+      throw new PlatformError('agent_cli_required', 'Select Copilot to start a hosted intent');
+    const inspectDraft = async (db) => {
+      await requireSpaceAccess(db, projectId, userId, 'write');
+      const meta = await lock(db, intentId);
+      if (
+        meta.projectId !== projectId ||
+        meta.intentId !== intentId ||
+        meta.executionId !== intentId
+      )
+        throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found in this space', 404);
+      if (
+        meta.configurationPending ||
+        !meta.methodologyRelease ||
+        meta.methodologyReleaseTest ||
+        meta.intentRoute !== intentLaunch.route ||
+        meta.intentOAuthClientId !== intentLaunch.oauthClientId
+      )
+        throw new PlatformError(
+          'intent_configuration_required',
+          'Configure this intent for the current host',
+          409,
+        );
+      if (input.ifDraftRevision !== undefined && input.ifDraftRevision !== meta.draftRevision)
+        throw conditionalFailure('Draft changed before start');
+      if (meta.status !== 'DRAFT') {
+        if (
+          ['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
+          meta.startedBy === userId &&
+          meta.orchestratorRunId &&
+          meta.agentCli === 'copilot'
+        ) {
+          const scope = intentScope({
+            projectId,
+            intentId,
+            orchestratorRunId: meta.orchestratorRunId,
+            route: intentLaunch.route,
+          });
+          const run = await read(intentId, key(scope), db);
+          if (isDeepStrictEqual(run?.scope, scope)) return { existing: meta };
+        }
+        throw conditionalFailure('Intent has already started');
+      }
+      if (
+        meta.orchestratorRunId ||
+        meta.pendingHumanTaskId ||
+        meta.credentialBinding ||
+        meta.pendingAttachmentUploads?.length
+      )
+        throw conditionalFailure();
+      if (!meta.prompt?.trim())
+        throw new PlatformError('INTENT_PROMPT_REQUIRED', 'Provide a prompt before starting');
+      return { draft: meta };
+    };
+    const before = await transaction(pool, inspectDraft);
+    if (before.existing) return before.existing;
+    const plan = await loadIntentPlan(library, before.draft);
+    const scope = intentScope({
+      projectId,
+      intentId,
+      orchestratorRunId: ids(),
+      route: intentLaunch.route,
+    });
+    return transaction(pool, async (db) => {
+      const { draft, existing } = await inspectDraft(db);
+      if (existing) return existing;
+      if (!isDeepStrictEqual(draft, before.draft))
+        throw conditionalFailure('Draft changed before start');
+      await requireActiveIntentRelease(db, intentLaunch.releaseSha256);
+      const meta = {
+        ...draft,
+        status: 'CREATED',
+        draftCreatorId: draft.startedBy,
+        startedBy: userId,
+        orchestratorRunId: scope.orchestratorRunId,
+        agentCli: 'copilot',
+        intentReleaseSha256: intentLaunch.releaseSha256,
+      };
+      const copilot = await enqueue(db, scope, meta, plan, intentLaunch.oauthClientId);
+      meta.credentialBinding = copilot.binding;
+      await inventory(db, meta);
+      return saveMeta(db, meta);
     });
   }
 
@@ -457,6 +554,7 @@ export function createIntentWorkflowRepository({
         insertExecution,
         saveMeta,
       }),
+    start: intentLaunch && start,
     workers,
     schedule,
     cancel,

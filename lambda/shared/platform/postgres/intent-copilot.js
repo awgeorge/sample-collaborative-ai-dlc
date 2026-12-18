@@ -29,7 +29,7 @@ const finishPark = new Set([
 
 // The execution starter owns the credential. Neither an answering reviewer
 // nor a worker can select a different connection or project membership.
-export async function captureIntentCopilot(db, meta, now, revision) {
+export async function captureIntentCopilot(db, meta, now, { revision, launchClientId } = {}) {
   const userId = requireIdentifier(meta.startedBy, 'startedBy');
   const { member } = await requireIntentAccess(db, meta, userId, 'write');
   const connection = (
@@ -48,7 +48,9 @@ export async function captureIntentCopilot(db, meta, now, revision) {
     !binding.connectionId ||
     !binding.oauthClientId ||
     !Number.isSafeInteger(binding.revision) ||
-    !isDeepStrictEqual(binding, meta.credentialBinding) ||
+    (launchClientId === undefined
+      ? !isDeepStrictEqual(binding, meta.credentialBinding)
+      : meta.credentialBinding != null || binding.oauthClientId !== launchClientId) ||
     (revision !== undefined && connection.revision !== revision)
   )
     throw denied();
@@ -157,7 +159,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
       ) {
         throw denied();
       }
-      const current = await captureIntentCopilot(db, meta, now(), revision);
+      const current = await captureIntentCopilot(db, meta, now(), { revision });
       const expiresAt = Math.min(scope.expiresAt * 1000, Date.parse(job.deadline));
       if (
         current.binding.oauthClientId !== oauthClientId ||

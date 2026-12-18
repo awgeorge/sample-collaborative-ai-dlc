@@ -5,6 +5,8 @@ import { filesFromCompatibilityFixture } from '../../aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../aidlc-release.js';
 import { createDatabase, migrateDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
+import { withIntentDrain } from '../postgres/intent-drain.js';
+import { createCopilotAuthorizationRepository } from '../postgres/copilot-authorizations.js';
 import { projectInput } from '../project-input.js';
 import { loadIntentPlan } from '../intent-workflow.js';
 
@@ -25,6 +27,10 @@ beforeAll(async () => {
   url.pathname = '/' + database;
   pool = createDatabase({ provider: 'local', connectionString: url.href });
   await migrateDatabase(pool);
+  await pool.query(
+    await readFile(new URL('../../../../infra/azure/intent-drain.sql', import.meta.url), 'utf8'),
+  );
+  await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
   const objects = new Map();
   platform = await createPostgresPlatform({
     intentLaunch,
@@ -271,4 +277,128 @@ it('configures the saved business draft once at its current revision and refuses
     (await pool.query('SELECT 1 FROM workflow_outbox WHERE execution_id=$1', [draft.intentId]))
       .rowCount,
   ).toBe(0);
+});
+
+async function connect(userId, oauthClientId = intentLaunch.oauthClientId) {
+  return createCopilotAuthorizationRepository(pool).connect({
+    userId,
+    expectedRevision: 0,
+    connection: {
+      status: 'connected',
+      oauthClientId,
+      githubUserId: randomUUID(),
+      connectionId: randomUUID(),
+      secretReference: { name: 'test', version: randomUUID().replaceAll('-', '') },
+    },
+  });
+}
+async function prepared() {
+  const { scope } = await fork();
+  const draft = await controller.drafts.save({ ...scope, input: { prompt: 'Run this' } });
+  const userId = await user();
+  await platform.membership.change({
+    spaceId: scope.projectId,
+    userId,
+    actorId: owner,
+    role: 'member',
+    action: 'member-added',
+  });
+  const request = {
+    ...scope,
+    userId,
+    intentId: draft.intentId,
+    input: { agentCli: 'copilot', ifDraftRevision: 0 },
+  };
+  const signals = async () =>
+    (
+      await pool.query('SELECT run_id,signal_name FROM workflow_outbox WHERE execution_id=$1', [
+        draft.intentId,
+      ])
+    ).rows;
+  return { draft, request, signals };
+}
+
+it('admits one run and one start signal under concurrent retries, using the starter’s connection', async () => {
+  const { request, draft, signals } = await prepared();
+  const { userId, intentId, projectId } = request;
+  await expect(controller.start(request)).rejects.toMatchObject({
+    code: 'COPILOT_RECONNECT_REQUIRED',
+  });
+  expect(await platform.execution.getExecution(intentId)).toEqual(draft);
+  const connection = await connect(userId);
+  const [started, retried] = await Promise.all([
+    controller.start(request),
+    controller.start(request),
+  ]);
+  expect(started).toEqual(retried);
+  expect(started).toMatchObject({
+    status: 'CREATED',
+    startedBy: userId,
+    draftCreatorId: owner,
+    agentCli: 'copilot',
+    credentialBinding: { userId, connectionId: connection.connectionId },
+  });
+  expect(started.credentialBinding).not.toHaveProperty('secretReference');
+  const { orchestratorRunId } = started;
+  expect(await signals()).toEqual([{ run_id: orchestratorRunId, signal_name: 'intent-start' }]);
+  const scope = { projectId, intentId, orchestratorRunId, route: intentLaunch.route };
+  await expect(controller.status(scope)).resolves.toEqual({ state: 'CREATED' });
+  await expect(controller.status({ ...scope, route: 'wrong' })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+  await expect(controller.start({ ...request, userId: owner })).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
+  });
+});
+
+it('rejects stale edits, request-owned authority, a different OAuth app and disabled admission', async () => {
+  const { request, draft, signals } = await prepared();
+  const start = (patch) => controller.start({ ...request, input: { ...request.input, ...patch } });
+  for (const key of [
+    'route',
+    'orchestratorRunId',
+    'startedBy',
+    'model',
+    'credentialBinding',
+    'workflowVersion',
+  ])
+    await expect(start({ [key]: 'forged' })).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
+  await expect(start({ agentCli: 'codex' })).rejects.toMatchObject({ code: 'agent_cli_required' });
+  await expect(start({ ifDraftRevision: 2 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await expect(controller.start({ ...request, userId: other })).rejects.toMatchObject({
+    code: 'SPACE_FORBIDDEN',
+  });
+  await connect(request.userId, randomUUID());
+  await expect(start()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await withIntentDrain(pool, async (_, setActive) => {
+    await expect(start()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
+    await setActive(intentLaunch.releaseSha256, null);
+  });
+  try {
+    await expect(start()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
+  } finally {
+    await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
+  }
+  expect(await platform.execution.getExecution(draft.intentId)).toEqual(draft);
+  expect(await signals()).toEqual([]);
+});
+
+it('rolls back the run and starter claim when the outbox insert fails', async () => {
+  const { draft, request, signals } = await prepared();
+  await connect(request.userId);
+  await pool.query(
+    "ALTER TABLE workflow_outbox ADD CONSTRAINT fail_test_start CHECK(signal_name<>'intent-start') NOT VALID",
+  );
+  try {
+    await expect(controller.start(request)).rejects.toMatchObject({ code: '23514' });
+    expect(await signals()).toEqual([]);
+    expect(await platform.execution.getExecution(draft.intentId)).toEqual(draft);
+    expect(
+      (await pool.query('SELECT 1 FROM process_records WHERE execution_id=$1', [draft.intentId]))
+        .rowCount,
+    ).toBe(0);
+  } finally {
+    await pool.query('ALTER TABLE workflow_outbox DROP CONSTRAINT fail_test_start');
+  }
+  await expect(controller.start(request)).resolves.toMatchObject({ status: 'CREATED' });
 });

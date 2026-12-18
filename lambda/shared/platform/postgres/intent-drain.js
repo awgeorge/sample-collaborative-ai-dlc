@@ -1,3 +1,4 @@
+import { PlatformError } from '../contracts.js';
 import { verifyDatabase } from './database.js';
 
 // One session owns maintenance. Closing admission survives a crash or a
@@ -45,4 +46,20 @@ export async function withIntentDrain(pool, work) {
   } finally {
     db.release(true);
   }
+}
+
+// The API has read access to the release identity only. Keep the shared
+// fence through the run, credential inventory and outbox transaction.
+export async function requireActiveIntentRelease(db, releaseSha256) {
+  const fence = await db.query(
+    "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('aidlc.intent.drain',0)) AS acquired",
+  );
+  if (fence.rows[0].acquired) {
+    const result = await db.query(`SELECT active_sha256 FROM public.intent_admission
+      WHERE EXISTS (SELECT FROM pg_catalog.pg_trigger WHERE tgrelid='public.process_records'::regclass
+      AND tgname='intent_admission_guard' AND tgenabled IN ('O','A')
+      AND tgfoid='public.check_intent_admission()'::regprocedure)`);
+    if (result.rowCount === 1 && result.rows[0].active_sha256 === releaseSha256) return;
+  }
+  throw new PlatformError('INTENT_DRAINING', 'No matching intent release is admitting work', 503);
 }
