@@ -133,6 +133,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   rules; bounded projections and inactive historical transfer.
 - Catalog authoring, immutable pins, release registry/channels/custom-fork
   decisions and loopback-only reviewed-bundle publication tooling.
+- Opt-in dashboard configuration and startup of sequential Copilot intents.
+  Configured drafts capture an immutable methodology release and project
+  settings. Only trusted controller activities can admit a new run.
 - Single-tenant Entra verifier/MSAL facade; separate per-user Copilot consent,
   binding/revocation code; Key Vault signing and grant retirement adapters.
 - Production Yjs protocol with PostgreSQL leases/Blob checkpoints and local
@@ -157,10 +160,9 @@ not delete an Entra identity; stored PR history is not live delivery integration
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, new-intent pin capture, parallel
-  scheduling, rewind and autonomous stage approvals.
-- Execution-integrated release selection, upstream import/build orchestration
-  and hosted release publication.
+- Remaining gate kinds and drafts, parallel scheduling, rewind, public
+  cancellation and autonomous stage approvals.
+- Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
   delivery/recovery and associated operational controls.
@@ -191,7 +193,10 @@ dispatching a new worker for a parked stage.
 
 The [sequential intent host](docs/development/azure-platform.md#durable-functions-intent-orchestration)
 uses a separate task hub from Quorum. Its entry point is trusted controller
-code with a dedicated dispatcher. The packaged API keeps it disabled.
+code with a dedicated dispatcher. The [dashboard startup profile](docs/development/azure-platform.md#creating-and-starting-hosted-intents)
+defaults to disabled. It requires a registered methodology, matching
+controller settings, read access to the admission hash and a separately
+activated application release. Keep the API hash in sync after rollback.
 Keep the same route and run across retries. The
 [isolated dispatch guide](docs/development/azure-platform.md#isolated-intent-workers)
 covers the job lease, signed pool protocol and recovery after worker loss.
@@ -309,6 +314,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted intent startup through `d454dcee` passed 143 focused platform tests
+on local PostgreSQL and Azurite, 299 dashboard tests and 25 packaging and
+publication tests on 2026-12-18. The dashboard type check and build passed.
+The hosted startup test used a simulated Durable client and dispatcher.
+Live identity, consent, listener delivery and worker execution remain
+unqualified.
 
 Managed intent maintenance through `95d00be9` passed 126 focused release
 and packaging tests, 50 mocked Azure Terraform plans and 32 intent tests

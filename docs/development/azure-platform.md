@@ -4,7 +4,7 @@
 
     The repository contains working, locally tested adapter foundations.
     The complete application has **not** been ported or cloud-qualified.
-    Azure workflow execution remains disabled. Missing routes and operations
+    Azure workflow execution defaults to disabled. Missing routes and operations
     return explicit errors; they do not call AWS or return synthetic success.
 
 AWS remains the default deployment. The existing local Copilot workflow and
@@ -20,7 +20,8 @@ Azure Boards are integrations, not Azure hosting adapters.
 `lambda/shared/platform/index.js` loads only the selected provider. Callers
 declare required capabilities; an unavailable capability fails rather than
 selecting another cloud or credential. The Azure HTTP host reports
-`release: foundation`, `executionEnabled: false` and `cloudQualified: false`.
+`release: foundation` and `cloudQualified: false`. Execution defaults to disabled.
+Only the [hosted intent profile](#creating-and-starting-hosted-intents) enables startup.
 
 New execution records capture a versioned `platform` binding. Older records
 without it retain the legacy AWS interpretation. Existing AWS runtime-target
@@ -34,19 +35,19 @@ The existing AWS durable host and its step names/order remain in place.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | Composition and binding | Lazy provider loading, capability checks, immutable creation-time bindings, legacy AWS interpretation                                                                                       | Capabilities describe implemented contracts, not full feature parity                                                  |
 | Execution persistence   | PostgreSQL execution/stage rows, ownership fences, human answers with outbox signals, outputs, metrics, receipts, conversation-state resume and unit scheduling records                     | Not every existing process-store operation has been ported                                                            |
-| Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool and private hosts. Hosted execution remains disabled                                   |
+| Intent orchestration    | Opt-in Durable Functions host, isolated sequential dispatch and recovery from scoped Blob checkpoints                                                                                       | Requires a dedicated hub, pool, private hosts and explicit API opt-in                                                 |
 | Worker data access      | Shared signed store/graph/catalog contracts, AWS compatibility exports, bounded HTTP transport, scoped knowledge/library reads and fenced stage/file/influence writes                       | Remaining graph operations, blob/realtime namespaces and live worker routing need integration                         |
 | Membership              | Signed-in directory, audited member/role/removal APIs, discoverable spaces, owner-decided access requests, last-owner/deletion fences and persisted stage-role policy                       | Live tenant directory and outbound notifications remain unported                                                      |
 | User administration     | Existing administrator directory/membership-preview routes, resumable application-access retirement, consent/claim fences and historical tombstones                                         | Entra identity creation/deletion and app-role assignment remain externally managed; managed disconnect is unqualified |
 | Knowledge               | Canonical artifact history/edits, deterministic projections/coverage, project corpus, stored discussions/decisions/delivery, revision-pinned file traceability and recorded input influence | Hosted Quorum planning and rewriting, remaining graph mutations and runtime enrichment remain unported                |
 | Stored history          | Existing detail, transcript, audit and composer-history contracts; shared DTO allowlists, captured completion/delivery evidence and session-scoped UI caches                                | Native workspace export and live Git/tracker status refresh remain unported; execution controls stay disabled         |
-| Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Execution-integrated selection remains unported                                                                       |
-| Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration, hosted publication and new-intent auto-pinning remain unimplemented                    |
+| Catalog                 | Shared validators/DTOs/resolver; administrator-only block/workflow and release-backed rule authoring, immutable publication and pins, versioned reads and release-aware previews            | Hosted startup requires a registered, selectable release                                                              |
+| Release registry        | Reviewed-bundle local publication, release registration, shared fidelity gates, versioned support/channel decisions, closure upgrades and immutable contents                                | Upstream import orchestration and hosted publication remain unimplemented                                             |
 | Blobs                   | Immutable scoped references, checksum/ETag checks, bounded authenticated discussion uploads/downloads, message claims and abandoned-file cleanup                                            | Intent/gate uploads, event processing and full object retention lifecycle remain unported                             |
 | Identity                | Explicit single-tenant Entra API access-token validation and production-dashboard MSAL facade                                                                                               | No real Entra tenant or browser sign-in has been exercised                                                            |
 | Copilot authorization   | Per-user OAuth consent/state/PKCE, pinned secret references, revisioned bindings, revocation, consent HTTP routes, opt-in account settings and invocation-local credential sessions         | Governed sequential Copilot stages are opt-in. Live OAuth and entitlement validation remain unfinished                |
 | Signing and retirement  | Version-pinned Key Vault ES256 signing adapter and PostgreSQL grant/conditional execution retirement                                                                                        | Cloud Key Vault behavior and complete broker integration remain unqualified                                           |
-| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only. Hosted dispatch remains disabled                                              |
+| Collaboration storage   | Production Yjs protocol with PostgreSQL leases, Blob checkpoints, application-user tokens, draft/discussion/artifact editing and local two-identity restart/revocation exercises            | Gate/answer documents remain read-only                                                                                |
 | Realtime                | Receive-only Web PubSub negotiation, opt-in browser transport, persisted application-event refresh hints and leased retry delivery                                                          | Managed service delivery, deployed reconnect/revocation and routing are not cloud-qualified                           |
 | Infrastructure          | Separate private PostgreSQL/Blob/Key Vault/ACR foundation, service identities, telemetry resources and Terraform lockfile                                                                   | No Functions, Yjs, dynamic-session, gateway or full web-delivery rollout is enabled                                   |
 
@@ -59,8 +60,8 @@ the production application.
 
 The Azure API now serves the existing space list/create/read/settings,
 business-draft create/read/edit, intent-list pagination, artifact read/history, and discussion
-contracts. Draft edits compare the current revision atomically; a draft never
-resolves a runtime or starts work. Discussions retain scoped anchors, append
+contracts. Draft edits compare the current revision atomically. Configuration
+captures the execution settings. A separate request starts work. Discussions retain scoped anchors, append
 idempotency, per-user unread cursors, owner-only redaction and changed-message
 pagination. Membership and deletion checks run inside mutation transactions.
 Platform administration does not bypass space membership.
@@ -623,8 +624,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-execution-integrated release selection, parallel
-scheduling, rewind and hosted Codex credential integration,
+parallel scheduling, rewind and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -941,12 +941,65 @@ attempt or dispatch changes invalidate stale calls. A failed write leaves the ap
 intact. The intent host retries the same receipt and learning before it
 advances the stage.
 
+### Creating and starting hosted intents
+
+The authenticated dashboard API can create and start sequential, gated
+Copilot intents. It needs a configured [private controller](#durable-functions-intent-orchestration),
+the reviewed methodology bundle in the registry, and a starter who has
+connected their own account through [Copilot consent](#per-user-copilot-consent).
+Keep startup off until the isolated worker and private endpoints have been
+qualified. The profile defaults to off and is independent of Quorum.
+
+Configure the dashboard API with the same PostgreSQL database, catalog,
+`AZURE_WORKFLOW_VERSION` and `AZURE_RUNTIME_PROFILE` as the controller.
+Install the [admission guard](#hosted-intent-drain-activation-and-rollback)
+and grant its API role column-level SELECT on
+`public.intent_admission.active_sha256`. Keep admission writes with the drain
+verifier. The API needs no task hub credentials, pool access or OAuth tokens.
+
+| API setting                                 | Value                                                                                                                   |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `AZURE_INTENT_START_ENABLED`                | Explicit `true` after coordinated deployment. Absent or `false` keeps startup disabled.                                 |
+| `INTENT_HUB_NAME`, `INTENT_STORAGE_ACCOUNT` | Exact hub and storage account names from the approved private controller. Use the intent account, separate from Quorum. |
+| `INTENT_COPILOT_MODEL`                      | Approved model identifier captured at configuration.                                                                    |
+| `COPILOT_OAUTH_CLIENT_ID`                   | Application client ID shared with consent and the private intent broker.                                                |
+| `INTENT_RELEASE_SHA256`                     | Lowercase SHA-256 of the activated intent application release manifest. Update with every activation or rollback.       |
+
+Use these requests under `/projects/{projectId}/intents` with space write
+access. Platform administrators also need membership.
+
+1. POST with `draftOnly: true` and a title or prompt saves an unconfigured
+   business draft. PATCH `/{intentId}` with the current `ifDraftRevision`
+   and `configuration` containing `kind: aidlc`, `initial: true` and an optional
+   `methodologyReleaseId`. A direct POST with a title or prompt and optional
+   `methodologyReleaseId` and `scope` creates a configured draft in one step.
+2. The wizard submits the displayed release ID. Omitting it resolves the
+   eligible stable channel. The server verifies the published bytes and
+   checks the registry revisions again before committing. It captures the
+   workflow version, release digest and importer revision, versioned fork
+   blocks, project settings, model and controller route. Later edits use
+   those pins. To change releases, create a new intent.
+3. PATCH the configured draft with `ifDraftRevision` to change text, language
+   or stage selection. Send AI-DLC settings with the scope or composed grid.
+   Read `/{intentId}?editState=draft` for the saved revision. A prompt and a
+   supported sequential plan are required to start.
+4. POST `/{intentId}/start` with `agentCli: copilot` and `ifDraftRevision`.
+   The API rechecks membership and the draft after loading the plan. It
+   requires matching active admission and the starter's live Copilot
+   connection. One transaction records the run, credential reference,
+   plan, `CREATED` state and start signal. Concurrent retries by the same
+   starter return the active run. A failed write leaves the draft intact.
+5. The private controller delivers queued starts and gate answers. Retain
+   the matching API profile for in-flight answers. Closing admission blocks
+   new starts while existing work drains. An unmatched release hash also
+   blocks new starts. Cancellation, native execution, hidden test releases,
+   autonomous gates and parallel scheduling are unavailable on this path.
+
 ### Durable Functions intent orchestration
 
 The opt-in `intent-run-v1` host in `lambda/azure-api` runs sequential
-platform intents. The public API entry point supplies no intent dispatcher.
-There is no public start or cancellation endpoint. The existing dashboard
-continues to report `executionEnabled: false`.
+platform intents. The dashboard submits work through the PostgreSQL outbox.
+Only the private controller owns dispatch.
 
 **Schedule a pinned run.** Trusted code passes either `intentWorker` or
 a custom `dispatchIntent` and a dedicated `taskHub` with `name` and storage
@@ -1074,7 +1127,7 @@ before upload can leave no recoverable result. Never manually reset a sent
 job to queued.
 
 The local tests use PostgreSQL, Azurite, a loopback worker and a simulated
-pool. The shipped API keeps this host disabled. The hosted profile below
+pool. The API keeps startup disabled by default. The hosted profile below
 uses a dedicated pool and private Functions sites, with optional Terraform
 provisioning for both.
 
@@ -1323,8 +1376,9 @@ in protected environments. The workflow never applies Terraform.
    schema usage, SELECT on `aidlc_schema`, `intent_admission` and
    `intent_drain_status`, and UPDATE on only `intent_admission.active_sha256`
    and `intent_admission.initialized`. Keep application table access and
-   trigger ownership away from this role. Runtime roles need no admission
-   privileges. The guard covers all new intent runs in this database.
+   trigger ownership away from this role. The opt-in dashboard API needs
+   SELECT on the active hash as described in [hosted startup](#creating-and-starting-hosted-intents).
+   Workers need no admission privileges. The guard covers all new runs in this database.
 3. Give the private runner connectivity to PostgreSQL, hub storage and both
    pools in addition to the publication endpoints. Terraform grants the
    verifier table read, queue service Reader and Session Executor on retained
@@ -1516,14 +1570,15 @@ A batch decision never creates a stage receipt or updates a unit to merged.
 
 ### Local gate and Quorum HTTP contracts
 
-The API factory accepts an injected `workflow.signal` listener. Without it
-the three POST routes below return 501 and create no pending work. The
+The API factory accepts an injected `workflow.signal` listener. Without a
+listener or hosted startup profile, the three POST routes below return 501
+and create no pending work. The
 [Quorum listener](#durable-functions-listener-for-quorum) enables only the two
 edit routes. The [intent listener](#durable-functions-intent-orchestration)
 accepts the current run's worker questions and sequential validations.
 Question responses carry no authority to override or grant autonomy.
-The packaged entry point enables neither listener by default. The dashboard still reports
-`executionEnabled: false`. Tests exercise the existing authenticated routes
+The hosted startup profile also accepts gate answers for its route and
+commits the wake to the private controller’s outbox. Tests exercise the authenticated routes
 under `/projects/{projectId}/intents/{intentId}` with an in-process listener.
 
 - `gates/{humanTaskId}/answer` accepts evaluated validations, solo reviews,
@@ -2452,10 +2507,11 @@ reads refuse more than 10,000 records or 32 MiB. Detail, audit and composer
 responses are bounded to 4 MiB; use `artifactContent=separate` to page document
 bodies without substituting empty content.
 
-Intent creation/list/update/detail responses explicitly report
-`executionEnabled: false`. Imported or foreign-host records additionally
-report `readOnly: true`. The existing dashboard disables execution, recovery,
-gate decisions and Quorum controls, including owner-only overrides.
+Intent creation, list, update and detail responses report `executionEnabled`
+for the individual record. The hosted API marks eligible drafts and active
+runs with `hostedCopilot.model`. Imported or foreign-host records report
+`readOnly: true` and `executionEnabled: false`. The dashboard keeps recovery
+and Quorum controls disabled for hosted Copilot runs.
 Ordinary current-platform draft/document collaboration remains separate;
 reading history does not approve, resume or start work. The graph cache is
 cleared on authenticated-session end, and the audit uses the application's
@@ -2467,7 +2523,7 @@ session-scoped query cache.
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, sequential intent and Quorum SDK replay, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
 | Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                             |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, parallel scheduling, runtime derivation/enrichment and remaining graph mutations/assist operations; other worker namespaces, hosted release import/publication and new-intent auto-pinning; remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                         |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, parallel scheduling, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, public cancellation, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                   |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
@@ -2576,11 +2632,10 @@ reading release bytes. A new workflow version stores only the rule reference,
 not copied rule definitions; existing workflow versions and captured intent pins
 remain unchanged.
 
-The channels response reports `executionEnabled: false`,
-`pinningEnabled: false` and `publicationMode: operator-bundle`. The existing
-dashboard keeps hosted test actions disabled and shows provider-appropriate
-publication guidance instead of AWS Lambda commands. Stored channel changes
-do not activate new-intent auto-pinning or hosted execution.
+The channels response reports `publicationMode: operator-bundle`. Its
+`pinningEnabled` and `executionEnabled` flags follow the hosted startup
+profile. Changing a channel alone never enables execution. The release list
+keeps hosted test actions disabled.
 
 Upstream fetching, bundle construction and hosted seeding are not automated by
 this provider. The storage boundary
