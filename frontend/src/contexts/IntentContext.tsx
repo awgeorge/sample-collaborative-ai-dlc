@@ -301,8 +301,9 @@ const ARTIFACT_CONTENT_RETRY_MS = 500;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Polling cadence (ARCH §D): live runs and deliveries every 8 s, a run parked
-// on a human every 30 s (websocket events still reload at once), none when
-// terminal. Paused while the tab is hidden.
+// on a human or GitHub review every 30 s. Stop after delivery settles.
+const trackingDelivery = (data?: IntentDetail) =>
+  Boolean(data?.delivery?.githubPhase && data.delivery.githubPhase !== 'complete');
 const LIVE_POLL_MS = 8_000;
 const WAITING_POLL_MS = 30_000;
 const OUTPUT_CATCH_UP_MS = 8_000;
@@ -557,13 +558,14 @@ export function IntentProvider({
     enabled: Boolean(projectId && intentId),
     refetchOnWindowFocus: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
+      trackingDelivery(data) ||
       ['RUNNING', 'CREATED', 'WAITING'].includes(data?.intent.status ?? ''),
     refetchInterval: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
       data?.intent.status === 'RUNNING' ||
       data?.intent.status === 'CREATED'
         ? LIVE_POLL_MS
-        : data?.intent.status === 'WAITING'
+        : data?.intent.status === 'WAITING' || trackingDelivery(data)
           ? WAITING_POLL_MS
           : false,
   });

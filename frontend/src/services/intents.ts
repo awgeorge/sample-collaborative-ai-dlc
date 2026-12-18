@@ -1001,6 +1001,7 @@ export interface IntentDetail {
 }
 
 export interface IntentDelivery {
+  githubPhase?: 'publishing' | 'tracking' | 'cleanup' | 'complete';
   status: 'unknown' | 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'partial' | 'no_change';
   message?: string | null;
   leaseUntil?: string;
@@ -1013,6 +1014,8 @@ export interface IntentDelivery {
     reason?: string;
     retryable?: boolean;
     prState?: string;
+    draft?: boolean;
+    cleanup?: 'retry' | 'retained' | 'removed';
     conflictingPrUrls?: string[];
     pr?: { prUrl: string; prNumber: string | number; branch: string; baseBranch: string | null };
   }[];

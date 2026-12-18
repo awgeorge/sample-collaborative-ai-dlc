@@ -59,7 +59,8 @@ export function DeliveryStatus({
       alive.current = false;
     };
   }, []);
-  const shown = preview?.delivery ?? delivery;
+  const managed = delivery?.githubPhase;
+  const shown = managed ? delivery : (preview?.delivery ?? delivery);
   const status = shown?.status ?? 'unknown';
   const check = async () => {
     setBusy('check');
@@ -124,7 +125,7 @@ export function DeliveryStatus({
           r.status === 'no_change' ||
           (r.pr && ['closed', 'merged'].includes(r.prState ?? '')),
       ));
-  const recovering = !settled && status !== 'in_progress';
+  const recovering = !managed && !settled && status !== 'in_progress';
   const retryableRows = status === 'unknown' ? [] : rows.filter((repo) => repo.retryable);
   const openAction = retryableRows.every((r) => r.status === 'pending') ? 'Open' : 'Retry opening';
   const retryButton = canRetry && recovering && retryableRows.length > 0 && (
@@ -178,6 +179,14 @@ export function DeliveryStatus({
                 : labels[status]}
             </p>
           )}
+        {managed === 'tracking' && (
+          <p role="status">
+            {rows.some((r) => r.prState === 'closed')
+              ? 'Reopen the closed pull request in GitHub to continue.'
+              : 'Waiting for all pull requests to merge in GitHub.'}
+          </p>
+        )}
+        {managed === 'cleanup' && <p role="status">Checking generated branches for cleanup…</p>}
         {rows.map((repo) => {
           const terminalPr = repo.pr && ['closed', 'merged'].includes(repo.prState ?? '');
           return (
@@ -191,7 +200,9 @@ export function DeliveryStatus({
                     ? 'was closed without merging'
                     : repo.prState === 'merged'
                       ? 'was merged'
-                      : 'was created'}{' '}
+                      : repo.draft
+                        ? 'is a draft'
+                        : 'was created'}{' '}
                   in {repo.repoId}.
                 </p>
               )}
@@ -200,7 +211,7 @@ export function DeliveryStatus({
                   <p>
                     {repo.repoId} · {labels[repo.status] ?? 'Check the pull request'}
                   </p>
-                  {recovering && (
+                  {(recovering || managed) && (
                     <>
                       {repo.branch && (
                         <p>
@@ -223,6 +234,9 @@ export function DeliveryStatus({
                   )}
                 </>
               )}
+              {repo.cleanup === 'retry' && <p>Branch cleanup will retry automatically.</p>}
+              {repo.cleanup === 'retained' && <p>Generated branches kept for safety.</p>}
+              {repo.cleanup === 'removed' && <p>Generated branches removed.</p>}
               {repo.retryable && retryableRows.length === 1 && retryButton}
             </div>
           );

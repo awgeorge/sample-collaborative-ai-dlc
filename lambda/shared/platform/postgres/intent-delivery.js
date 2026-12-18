@@ -204,6 +204,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
     return owned(ticket, async ({ db, record, row }) => {
       if (!cleaning) {
         delete row.prState;
+        delete row.draft;
         delete row.reason;
       }
       Object.assign(row, outcome);

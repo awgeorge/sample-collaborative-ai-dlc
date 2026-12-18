@@ -1562,6 +1562,29 @@ describe('IntentContext', () => {
       expect(get.mock.calls.length).toBe(base + 1);
     });
 
+    it('refreshes hosted GitHub reviews after workflow success and stops after cleanup', async () => {
+      const completed = detail({ status: 'SUCCEEDED' });
+      get.mockResolvedValue({
+        ...completed,
+        delivery: { status: 'succeeded', githubPhase: 'tracking', repositories: [] },
+      });
+      renderLiveProbe();
+      await flush();
+      const base = get.mock.calls.length;
+      get.mockResolvedValue({
+        ...completed,
+        delivery: { status: 'succeeded', githubPhase: 'complete', repositories: [] },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_100);
+      });
+      expect(get.mock.calls.length).toBe(base + 1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90_000);
+      });
+      expect(get.mock.calls.length).toBe(base + 1);
+    });
+
     it('does not poll a terminal intent', async () => {
       get.mockResolvedValue(detail({ status: 'FAILED' }));
       renderLiveProbe();

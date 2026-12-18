@@ -89,6 +89,7 @@ async function inspect(client, binding, row, number, marker) {
   return {
     status: 'succeeded',
     prState: pull.merged ? 'merged' : pull.state,
+    draft: pull.state === 'open' && pull.draft === true,
     pr: {
       repoId: row.repoId,
       provider: 'github',

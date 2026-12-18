@@ -1258,6 +1258,15 @@ it.for(['rewind', 'revoke'])(
     expect(JSON.stringify(saved)).not.toContain('private provider details');
     if (mode === 'rewind') {
       expect(concurrent.status).toBe(409);
+      const { body } = await f.call(f.resource, 'GET');
+      expect(body.delivery).toMatchObject({
+        githubPhase: 'publishing',
+        repositories: [{ repoId: repo, status: 'uncertain' }],
+      });
+      expect(saved.repositories[0].deliveryMarker).toBeTruthy();
+      expect(JSON.stringify(body)).not.toContain(saved.repositories[0].deliveryMarker);
+      expect(body.delivery.repositories[0]).not.toHaveProperty('headSha');
+      expect(body.delivery).not.toHaveProperty('scope');
       expect((await again()).status).toBe(202);
       expect((await records()).deliveries).toEqual([saved]);
     }
