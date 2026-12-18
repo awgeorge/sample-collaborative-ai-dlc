@@ -12,7 +12,10 @@ export function temporaryRelease(t) {
   return path.join(temp, 'candidate');
 }
 
-export function fixtureImage(directory, { platform, user, external, source = revision } = {}) {
+export function fixtureImage(
+  directory,
+  { platform, user, external, source = revision, runtimeVersion } = {},
+) {
   const worker = path.join(directory, 'worker');
   const blobs = path.join(worker, 'blobs/sha256');
   mkdirSync(blobs, { recursive: true });
@@ -31,8 +34,12 @@ export function fixtureImage(directory, { platform, user, external, source = rev
     architecture: platform ?? 'amd64',
     config: {
       User: user ?? 'node',
-      Entrypoint: ['node', '/opt/quorum/index.js'],
-      Labels: { 'org.opencontainers.image.revision': source },
+      Entrypoint: ['node', runtimeVersion ? '/opt/intent/index.js' : '/opt/quorum/index.js'],
+      ...(runtimeVersion ? { Env: ['RUNTIME_MCP_CREDENTIALS=gateway_only'] } : {}),
+      Labels: {
+        'org.opencontainers.image.revision': source,
+        ...(runtimeVersion ? { 'io.aidlc.intent.runtime-version': runtimeVersion } : {}),
+      },
     },
   });
   const layer = blob('layer.v1.tar+gzip', 'fixture');
@@ -47,9 +54,12 @@ export function fixtureImage(directory, { platform, user, external, source = rev
   return { manifest, layer: path.join(blobs, layer.digest.slice(7)) };
 }
 
-export function fixturePackages(directory) {
+export function fixturePackages(
+  directory,
+  targets = ['azure-quorum', 'azure-broker', 'azure-api'],
+) {
   const digests = {};
-  for (const target of ['azure-quorum', 'azure-broker', 'azure-api']) {
+  for (const target of targets) {
     mkdirSync(path.join(directory, target));
     writeFileSync(path.join(directory, target, 'released-package.zip'), target);
     digests[target] = hash(target);

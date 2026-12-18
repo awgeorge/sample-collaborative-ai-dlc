@@ -10,6 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { packageAzure } from './package-azure.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+// Publish both private destinations before their controller.
+export const intentFunctionTargets = [
+  'azure-intent-broker',
+  'azure-intent-gateway',
+  'azure-intent-controller',
+];
 export const functionTargets = ['azure-quorum', 'azure-broker', 'azure-api'];
 export const releaseDirectory = path.join(root, 'lambda/dist/quorum');
 
@@ -93,11 +99,7 @@ export const packageAzureFunctions = (output = releaseDirectory) =>
 export const packageIntentBroker = (output = path.join(root, 'lambda/dist/intent-broker')) =>
   packageTargets(output, ['azure-intent-broker']);
 export const packageIntentFunctions = (output = path.join(root, 'lambda/dist/intent')) =>
-  packageTargets(output, [
-    'azure-intent-controller',
-    'azure-intent-gateway',
-    'azure-intent-broker',
-  ]);
+  packageTargets(output, intentFunctionTargets);
 
 async function packageTargets(output, targets) {
   const digests = {};
