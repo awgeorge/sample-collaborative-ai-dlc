@@ -101,6 +101,7 @@ test('Azure PR validation runs both isolated suites without cloud access', () =>
   const { doc } = workflows.find(({ name }) => name === 'azure-validation.yml');
   assert.ok(Object.hasOwn(doc.on, 'pull_request'));
   assert.deepEqual(doc.permissions, { contents: 'read' });
+  assert.ok(doc.jobs.platform.steps.some((step) => step.run === 'npm run intent:npm -- verify'));
   for (const [job, command] of [
     [doc.jobs.platform, 'npm run test:platform'],
     [doc.jobs.infrastructure, 'npm run test:azure-infra -- --build-dashboard'],

@@ -1,6 +1,9 @@
 name: Intent Release
 
 on:
+  push:
+    paths:
+      - lambda/shared/platform/intent-npm-approval.json
   workflow_dispatch:
     inputs:
       stage:
@@ -19,7 +22,9 @@ permissions:
 
 jobs:
   prepare:
-    if: inputs.stage == 'prepare' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      (github.event_name == 'push' || inputs.stage == 'prepare') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -31,6 +36,11 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm run intent:npm -- verify
+      - name: Test the reviewed catalog and standalone worker
+        run: >-
+          node scripts/run-tooling-tests.mjs
+          scripts/test/intent-npm.test.mjs scripts/test/intent-worker-package.test.mjs
       - name: Build and scan the candidate without publication credentials
         shell: bash
         run: |
@@ -44,7 +54,7 @@ jobs:
             echo '### Intent release candidate'
             echo "Prepare run $GITHUB_RUN_ID"
             echo '~~~'
-            (cd "$destination" && sha256sum release.json && cat release.json)
+            (cd "$destination" && sha256sum release.json npm-approval.json && cat release.json npm-approval.json)
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -57,6 +67,7 @@ jobs:
 
   publish:
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       vars.INTENT_RELEASES_ENABLED == 'true' &&
       (inputs.stage == 'worker' || inputs.stage == 'applications' ||
        inputs.stage == 'readiness' || inputs.stage == 'drain' ||

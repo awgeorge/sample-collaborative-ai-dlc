@@ -162,6 +162,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
   for (const change of [
     { path: 'untrusted.yml' },
     { event: 'pull_request' },
+    { event: 'push' },
     { conclusion: 'cancelled' },
     { head_repository: { id: 222 } },
     { head_branch: 'feature' },

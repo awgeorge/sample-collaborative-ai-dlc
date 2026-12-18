@@ -18,7 +18,10 @@ const workflow = yaml.load(
 );
 
 test('only manual protected publication can request OIDC and the build only produces a candidate', () => {
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
+  assert.deepEqual(workflow.on.push, {
+    paths: ['lambda/shared/platform/intent-npm-approval.json'],
+  });
   assert.equal(workflow.on.workflow_dispatch.inputs.stage.default, 'prepare');
   assert.equal(workflow.on.workflow_dispatch.inputs.approved_sha256, undefined);
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.stage.options, [
@@ -38,6 +41,17 @@ test('only manual protected publication can request OIDC and the build only prod
   const { prepare, publish } = workflow.jobs;
   assert.equal(prepare.permissions, undefined);
   assert.equal(prepare.environment, undefined);
+  assert.match(
+    prepare.if,
+    /\(github.event_name == 'push' \|\| inputs.stage == 'prepare'\) && github.ref == format/,
+  );
+  assert.match(publish.if, /^github.event_name == 'workflow_dispatch' && /);
+  const build = prepare.steps.map((step) => step.run).join('\n');
+  assert.match(
+    build,
+    /npm ci --ignore-scripts.*npm run intent:npm -- verify.*intent-npm\.test\.mjs.*intent-worker-package\.test\.mjs.*npm run package:intent-release.*sha256sum release\.json npm-approval\.json/s,
+  );
+  assert.doesNotMatch(JSON.stringify(prepare), /INTENT_APPROVED|secrets\.|getIDToken|id-token/);
   assert.deepEqual(publish.permissions, { contents: 'read', actions: 'read', 'id-token': 'write' });
   assert.ok(publish['runs-on'].includes('intent-release'));
   assert.equal(publish.concurrency['cancel-in-progress'], false);
@@ -112,6 +126,15 @@ test('accepts the same-revision intent candidate from the successful default bra
       runId,
     );
   assert.deepEqual(await check({}), { name: 'intent-123-2', revision });
+  assert.deepEqual(await check({ event: 'push' }), { name: 'intent-123-2', revision });
+  for (const change of [
+    { head_sha: 'b'.repeat(40) },
+    { head_repository: { id: 222 } },
+    { head_branch: 'feature' },
+    { conclusion: 'failure' },
+    { path: '.github/workflows/other.yml' },
+  ])
+    await assert.rejects(check({ event: 'push', ...change }), /successful Intent/);
   for (const stage of ['prepare', 'recover', 'restore'])
     await assert.rejects(check({}, '123', stage), /Unknown/);
   for (const stage of ['worker', 'applications', 'readiness', 'drain', 'activate', 'rollback']) {
@@ -142,6 +165,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
     RUNNER_TEMP: '/runner-temp',
     INTENT_CANDIDATE_REVISION: revision,
     INTENT_APPROVED_SHA256: 'b'.repeat(64),
+    INTENT_APPROVED_NPM_SHA256: 'c'.repeat(64),
     INTENT_RELEASE_BINDING: JSON.stringify({ prefix: 'aidlctest' }),
   };
   const failures = [],
@@ -168,6 +192,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
   await publishFromActions(core, context, env, async (options) => {
     assert.deepEqual(audiences, []);
     assert.equal(options.approvedHash, env.INTENT_APPROVED_SHA256);
+    assert.equal(options.env.INTENT_APPROVED_NPM_SHA256, env.INTENT_APPROVED_NPM_SHA256);
     assert.equal(options.revision, revision);
     assert.equal(options.directory, '/runner-temp/intent-candidate');
     assert.equal(options.stage, 'worker');
@@ -183,6 +208,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
     attempts++;
     throw new Error('sensitive response');
   };
+  await publishFromActions(core, { ...context, eventName: 'push' }, env, fail);
   await publishFromActions(core, { ...context, ref: 'refs/heads/topic' }, env, fail);
   await publishFromActions(core, context, { ...env, INTENT_APPROVED_SHA256: '' }, fail);
   await publishFromActions(
@@ -193,7 +219,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
   );
   await publishFromActions(core, context, env, fail);
   assert.equal(attempts, 1);
-  assert.equal(failures.length, 4);
+  assert.equal(failures.length, 5);
   for (const stage of ['readiness', 'drain', 'activate', 'rollback']) {
     const maintenance = { ...context, payload: { ...context.payload, inputs: { stage } } };
     await publishFromActions(
@@ -205,7 +231,7 @@ test('requests the Entra assertion lazily and reports only the verified release 
     await publishFromActions(core, { ...maintenance, ref: 'refs/heads/topic' }, env, fail);
   }
   assert.equal(attempts, 5);
-  assert.equal(failures.length, 12);
+  assert.equal(failures.length, 13);
   assert.doesNotMatch(failures.join(' '), /sensitive response|fixture-assertion/);
   assert.deepEqual(summaries, [receipt]);
 });

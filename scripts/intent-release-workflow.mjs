@@ -8,6 +8,7 @@ import {
 const profile = {
   name: 'intent',
   label: 'Intent',
+  prepareOnPush: true,
   publicationStages: intentStages,
   historicalStage: intentMaintenance,
 };
@@ -33,7 +34,7 @@ export async function publishFromActions(
       return;
     }
     core.setFailed(
-      'Intent publication halted. Verify the approved candidate, binding, stopped sites and recorded operations before retrying.',
+      'Intent publication halted. Verify both release and npm approvals, binding, stopped sites and recorded operations before retrying.',
     );
   }
 }

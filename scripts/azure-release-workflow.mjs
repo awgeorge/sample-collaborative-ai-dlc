@@ -13,7 +13,7 @@ export async function findCandidate(profile, github, context, runId) {
   });
   if (
     data.path !== '.github/workflows/' + profile.name + '-release.yml' ||
-    data.event !== 'workflow_dispatch' ||
+    (data.event !== 'workflow_dispatch' && !(profile.prepareOnPush && data.event === 'push')) ||
     data.conclusion !== 'success' ||
     data.head_repository?.id !== context.payload.repository.id ||
     data.head_branch !== context.payload.repository.default_branch ||
