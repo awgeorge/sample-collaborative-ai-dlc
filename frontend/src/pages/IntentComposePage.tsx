@@ -476,6 +476,11 @@ function IntentComposePageContent() {
       replace: true,
       state,
     });
+    if (hosted) {
+      setAttachmentError('Hosted intents accept files imported from GitHub issues only.');
+      setWizardStep(1);
+      return;
+    }
     void handleAttachmentPick(files);
     // The handler uses the current draft and attachment revision at the first ready render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -764,6 +769,7 @@ function IntentComposePageContent() {
             <AttachmentPicker
               files={attachments.map((attachment) => ({
                 ...attachment,
+                previewSupported: !hosted || attachment.mimeType !== 'image/svg+xml',
                 description: attachment.source ? 'From source issue' : undefined,
               }))}
               disabled={configurationDisabled || trackerImportBusy}
@@ -771,13 +777,19 @@ function IntentComposePageContent() {
               progress={uploadProgress}
               removingId={removingAttachmentId}
               error={attachmentError}
-              onPick={handleAttachmentPick}
+              onPick={hosted ? undefined : handleAttachmentPick}
               getFileUrl={(attachmentId, preview) =>
                 intentsService.attachmentDownload(projectId!, intentId!, attachmentId, preview)
               }
               onRemove={removeAttachment}
             >
-              {!hosted && intent?.source && projectId && intentId && (
+              {hosted && (intent?.source || attachments.length > 0) && (
+                <p className="text-xs text-muted-foreground">
+                  Review imported files before starting. Copilot can read UTF-8 text and PNG, JPEG
+                  or WebP images up to 1 MB. Other files are stored in the workspace only.
+                </p>
+              )}
+              {intent?.source && intent.id === intentId && projectId && intentId && (
                 <TrackerAttachmentImport
                   key={`${intentId}:${intent.source.bindingId}:${intent.source.resourceId}`}
                   projectId={projectId}
@@ -789,7 +801,13 @@ function IntentComposePageContent() {
                       } | null
                     )?.importTrackerAttachments,
                   )}
-                  disabled={readOnly || starting || uploadProgress !== null}
+                  disabled={
+                    readOnly ||
+                    starting ||
+                    uploadProgress !== null ||
+                    removingAttachmentId !== null ||
+                    Boolean(executionReason)
+                  }
                   onAutoImportStarted={() => {
                     const state = { ...location.state };
                     delete state.importTrackerAttachments;

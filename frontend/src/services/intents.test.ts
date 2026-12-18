@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const get = vi.fn();
+const getBlob = vi.fn();
 const post = vi.fn();
 const del = vi.fn();
 vi.mock('./api', () => ({
   api: {
     get: (...a: unknown[]) => get(...a),
+    getBlob: (...a: unknown[]) => getBlob(...a),
     post: (...a: unknown[]) => post(...a),
     delete: (...a: unknown[]) => del(...a),
   },
@@ -33,6 +35,26 @@ describe('intentsService request paths', () => {
     await intentsService.deleteAttachment('p1', 'i1', 'a/b', 3);
     expect(del).toHaveBeenCalledWith(
       '/projects/p1/intents/i1/attachments/a%2Fb?attachmentRevision=3',
+    );
+  });
+
+  it('only previews authenticated raster files and preserves legacy download links', async () => {
+    const read = () => intentsService.attachmentDownload('p1', 'i1', 'asset', true);
+    get.mockResolvedValueOnce({ url: 'https://legacy.example/file' });
+    expect(await read()).toEqual({ url: 'https://legacy.example/file' });
+    const file = {
+      transport: 'application',
+      url: '/projects/p1/intents/i1/attachments/asset/content',
+    };
+    get.mockResolvedValueOnce({ ...file, previewSupported: false });
+    await expect(read()).rejects.toThrow(/download only/);
+    expect(getBlob).not.toHaveBeenCalled();
+    get.mockResolvedValue({ ...file, previewSupported: true });
+    getBlob.mockResolvedValue(new Blob(['markup'], { type: 'image/svg+xml' }));
+    await expect(read()).rejects.toThrow(/previewed safely/);
+    expect(getBlob).toHaveBeenCalledWith(file.url);
+    expect(get).toHaveBeenLastCalledWith(
+      '/projects/p1/intents/i1/attachments?download=asset&preview=true',
     );
   });
 

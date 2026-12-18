@@ -1,3 +1,4 @@
+import { downloadAttachment } from './attachment-download';
 import type { AidlcSettingValue } from '../lib/aidlcSettings';
 import { api, type ApiGetOptions } from './api';
 import { refreshAfterWrite } from '../lib/afterWrite';
@@ -229,8 +230,8 @@ export interface IntentAttachment {
   filename: string;
   mimeType: string;
   size: number;
-  s3Key: string;
-  s3VersionId: string;
+  s3Key?: string;
+  s3VersionId?: string;
   uploadedBy: string;
   uploadedByName?: string | null;
   uploadedAt: string;
@@ -244,7 +245,7 @@ export interface IntentAttachment {
 export interface TrackerAttachmentCandidate {
   id: string;
   filename: string;
-  url: string;
+  url?: string;
   skipReason?: string;
 }
 
@@ -1484,9 +1485,10 @@ export const intentsService = {
     intentId: string,
     attachmentId: string,
     preview = false,
-  ) =>
-    api.get<{ url: string }>(
+  ): Promise<{ url: string; expiresIn?: number }> =>
+    downloadAttachment(
       `/projects/${projectId}/intents/${intentId}/attachments?download=${encodeURIComponent(attachmentId)}${preview ? '&preview=true' : ''}`,
+      preview,
     ),
   trackerAttachments: (projectId: string, intentId: string) =>
     api.get<{ attachments?: TrackerAttachmentCandidate[]; reason?: string }>(

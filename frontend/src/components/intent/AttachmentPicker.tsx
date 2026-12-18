@@ -20,18 +20,22 @@ interface AttachmentItem {
   mimeType: string;
   size: number;
   description?: ReactNode;
+  previewSupported?: boolean;
 }
 
 interface AttachmentFilesProps {
   files: AttachmentItem[];
-  getFileUrl: (attachmentId: string, preview: boolean) => Promise<{ url: string }>;
+  getFileUrl: (
+    attachmentId: string,
+    preview: boolean,
+  ) => Promise<{ url: string; expiresIn?: number }>;
   onRemove: (attachmentId: string) => void | Promise<void>;
   disabled?: boolean;
   removingId?: string | null;
 }
 
 interface AttachmentPickerProps extends AttachmentFilesProps {
-  onPick: (files: File[]) => void | Promise<void>;
+  onPick?: (files: File[]) => void | Promise<void>;
   busy?: boolean;
   progress?: number | null;
   error?: string | null;
@@ -54,41 +58,43 @@ export function AttachmentPicker({
   const cannotPick = disabled || busy || files.length >= MAX_ATTACHMENTS;
   return (
     <div className="space-y-2">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 space-y-1">
-          <Label className="block text-sm font-medium">Attachments (optional)</Label>
-          <p className="text-xs text-muted-foreground">
-            PDF, DOCX, XLSX, text, Markdown, CSV, HTML, or images (PNG, JPEG, WebP, SVG). Up to 50
-            files, 5 MB each, 25 MB total.
-          </p>
+      {onPick && (
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <Label className="block text-sm font-medium">Attachments (optional)</Label>
+            <p className="text-xs text-muted-foreground">
+              PDF, DOCX, XLSX, text, Markdown, CSV, HTML, or images (PNG, JPEG, WebP, SVG). Up to 50
+              files, 5 MB each, 25 MB total.
+            </p>
+          </div>
+          <input
+            ref={input}
+            type="file"
+            className="hidden"
+            data-testid="attachment-picker"
+            aria-label="Choose attachment files"
+            accept={ATTACHMENT_ACCEPT}
+            multiple
+            disabled={cannotPick}
+            onChange={(event) => {
+              const selected = Array.from(event.target.files ?? []);
+              event.target.value = '';
+              if (selected.length) void onPick(selected);
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            disabled={cannotPick}
+            onClick={() => input.current?.click()}
+          >
+            <Paperclip className="mr-1.5 h-3.5 w-3.5" />
+            Attach files
+          </Button>
         </div>
-        <input
-          ref={input}
-          type="file"
-          className="hidden"
-          data-testid="attachment-picker"
-          aria-label="Choose attachment files"
-          accept={ATTACHMENT_ACCEPT}
-          multiple
-          disabled={cannotPick}
-          onChange={(event) => {
-            const selected = Array.from(event.target.files ?? []);
-            event.target.value = '';
-            if (selected.length) void onPick(selected);
-          }}
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          disabled={cannotPick}
-          onClick={() => input.current?.click()}
-        >
-          <Paperclip className="mr-1.5 h-3.5 w-3.5" />
-          Attach files
-        </Button>
-      </div>
+      )}
       {(busy || progress !== null) && <AttachmentUploadProgress value={progress} />}
       {error && (
         <p role="alert" className="text-xs text-destructive">
@@ -141,7 +147,7 @@ function AttachmentFile({
   file: AttachmentItem;
   removing: boolean;
 }) {
-  const [preview, setPreview] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ url: string; local: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -152,21 +158,34 @@ function AttachmentFile({
       mounted.current = false;
     };
   }, []);
-  const image = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(file.mimeType);
+  useEffect(
+    () => () => {
+      if (preview?.local) URL.revokeObjectURL(preview.url);
+    },
+    [preview],
+  );
+  const image =
+    file.previewSupported !== false &&
+    ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(file.mimeType);
   const openFile = async (inline: boolean) => {
     setBusy(true);
     setError(null);
     try {
-      const { url } = await getFileUrl(file.attachmentId, inline);
-      if (!mounted.current) return;
+      const { url, expiresIn } = await getFileUrl(file.attachmentId, inline);
+      const local = expiresIn === 0 && url.startsWith('blob:');
+      if (!mounted.current) {
+        if (local) URL.revokeObjectURL(url);
+        return;
+      }
       if (inline) {
-        setPreview(url);
+        setPreview({ url, local });
       } else {
         const link = document.createElement('a');
         link.href = url;
         link.download = file.filename;
         link.rel = 'noopener noreferrer';
         link.click();
+        if (local) window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
     } catch (reason) {
       if (mounted.current)
@@ -236,7 +255,7 @@ function AttachmentFile({
           </DialogHeader>
           {preview && (
             <img
-              src={preview}
+              src={preview.url}
               alt={file.filename}
               className="max-w-full"
               onError={() =>

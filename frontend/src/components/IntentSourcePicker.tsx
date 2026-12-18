@@ -278,7 +278,8 @@ export function IntentSourcePicker({ project, selected, disabled = false, onSele
     <div className="flex min-h-0 flex-1 flex-col space-y-2">
       {binding.managed && (
         <p className="text-xs text-muted-foreground">
-          Select an open issue in {binding.externalProjectKey}. GitHub will receive links to the
+          Select an open issue in {binding.externalProjectKey}. Supported files from the issue and
+          its comments will be copied to the draft for review. GitHub will receive links to the
           intent and its pull requests. The issue closes after all requests merge.
         </p>
       )}

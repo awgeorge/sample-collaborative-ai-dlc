@@ -72,6 +72,8 @@ export interface TrackerBinding {
 export type ProjectKind = 'v1' | 'v2';
 
 export interface Project {
+  /** False when only provider imports are supported for intent files. */
+  intentAttachmentUploads?: boolean;
   id: string;
   name: string;
   gitProvider: GitProvider;

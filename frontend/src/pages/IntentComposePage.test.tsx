@@ -397,8 +397,24 @@ describe('IntentComposePage', () => {
     expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
   });
 
-  it('shows a hosted GitHub source without requesting unsupported attachment imports', async () => {
-    trackerAttachments.mockClear();
+  it('imports hosted GitHub attachments by ID and offers retry and removal without manual uploads', async () => {
+    trackerAttachments
+      .mockReset()
+      .mockResolvedValue({ attachments: [{ id: 'asset', filename: 'notes.txt' }] });
+    const file = {
+      attachmentId: 'id',
+      filename: 'notes.txt',
+      size: 12,
+      mimeType: 'text/plain',
+      source: { attachmentId: 'asset' },
+    };
+    importTrackerAttachment
+      .mockReset()
+      .mockResolvedValueOnce({ status: 'failed', reason: 'Temporary failure' })
+      .mockImplementation(async () => {
+        attachments.mockResolvedValue({ attachments: [file], attachmentRevision: 1 });
+        return { status: 'imported', attachment: file };
+      });
     get.mockResolvedValue(
       draftIntent({
         hostedCopilot: { model: 'approved-model' },
@@ -415,7 +431,14 @@ describe('IntentComposePage', () => {
     );
     renderPage(undefined, { wizardStep: 1, importTrackerAttachments: true });
     expect(await screen.findByText('Start from an issue')).toBeInTheDocument();
-    expect(trackerAttachments).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Temporary failure/)).toBeInTheDocument();
+    expect(screen.queryByTestId('attachment-picker')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry import' }));
+    expect(await screen.findByText('From source issue')).toBeInTheDocument();
+    expect(importTrackerAttachment).toHaveBeenCalledWith('p1', 'i1', 'asset');
+    attachments.mockResolvedValue({ attachments: [], attachmentRevision: 2 });
+    await userEvent.click(screen.getByRole('button', { name: 'Remove notes.txt' }));
+    await waitFor(() => expect(deleteAttachment).toHaveBeenCalledWith('p1', 'i1', 'id', 1));
   });
 
   it('starts a hosted draft with its approved model and the saved revision without selecting an AWS CLI', async () => {

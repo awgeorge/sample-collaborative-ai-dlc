@@ -48,6 +48,7 @@ export function createApplicationHttp({
   const issues = platform.controllerActivities?.intentWorkflow?.issues;
   const projectDto = (project, member) => ({
     ...project,
+    intentAttachmentUploads: false,
     ...(issues && { trackers: issues.trackers(project) }),
     userRole: member.membershipRole,
     permissions: spacePermissions(member.membershipRole),
