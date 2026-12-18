@@ -38,7 +38,7 @@ const operations = new Set([
   'copilot.redeem',
   'worker.engine',
   'worker.mcp',
-  'yjs.connect',
+  'yjs.authenticate',
   'yjs.save',
   'yjs.load',
   'events.publish',
@@ -162,7 +162,18 @@ export function createTelemetry(service, env = process.env) {
   });
   const usage = meter.createCounter('aidlc_model_usage');
   const labels = { aidlc_service: service, aidlc_environment: environment };
+  const connections = meter.createGauge('aidlc_yjs_connections');
+  const documents = meter.createGauge('aidlc_yjs_documents');
+  const capacity = meter.createGauge('aidlc_yjs_capacity_percent');
+  const events = meter.createCounter('aidlc_yjs_events');
   const telemetry = {
+    collaboration(values) {
+      connections.record(values.Connections, labels);
+      documents.record(values.Documents, labels);
+      capacity.record(values.CapacityUtilization, labels);
+      for (const event of ['Updates', 'PersistenceErrors', 'RejectedConnections'])
+        events.add(values[event], { ...labels, event });
+    },
     async run(operation, execute, { parent, kind = SpanKind.INTERNAL } = {}) {
       if (!operations.has(operation)) return execute();
       const startTime = Date.now();

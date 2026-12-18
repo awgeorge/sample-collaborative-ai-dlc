@@ -1,3 +1,4 @@
+import { unobserved } from '../shared/platform/telemetry.js';
 import { createCollaborationAccess } from '../shared/platform/collaboration.js';
 import { createCollaborationServer, validateOwnerAddress } from './service.js';
 import { ClusterCoordinator } from './cluster.js';
@@ -11,6 +12,7 @@ export function createPlatformCollaborationServer({
   id,
   address,
   logger = console,
+  telemetry = unobserved,
   allowLoopback = false,
 }) {
   if (!platform.identity || !store || !config.clusterEnabled)
@@ -25,10 +27,12 @@ export function createPlatformCollaborationServer({
     allowLoopback,
     secret,
     enforceScope: true,
-    verifyJwt: async (token) => {
-      const user = await platform.identity.validateAccessToken(token);
-      return { sub: user.userId, exp: user.expiresAt };
-    },
+    onMetrics: telemetry.collaboration,
+    verifyJwt: (token) =>
+      telemetry.run('yjs.authenticate', async () => {
+        const user = await platform.identity.validateAccessToken(token);
+        return { sub: user.userId, exp: user.expiresAt };
+      }),
     authorize: access.lookup,
     authorizeMessage: access.lookup,
     // Direct database authorization must observe canonical run/role changes on

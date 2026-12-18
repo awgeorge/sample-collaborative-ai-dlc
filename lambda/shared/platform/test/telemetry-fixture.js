@@ -2,13 +2,13 @@ import { createServer } from 'node:http';
 import { createTelemetry } from '../azure/telemetry.js';
 
 // Capture the real OTLP/HTTP JSON wire format without a hosted collector.
-export async function localCollector(onTestFinished, sample = '1') {
+export async function localCollector(onTestFinished, sample = '1', status = 200) {
   const batches = [];
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     batches.push({ path: request.url, body: JSON.parse(body) });
-    response.writeHead(200, { 'content-type': 'application/json' });
+    response.writeHead(status, { 'content-type': 'application/json' });
     response.end('{}');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

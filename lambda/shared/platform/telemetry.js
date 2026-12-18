@@ -7,6 +7,7 @@ const current = new AsyncLocalStorage();
 export const unobserved = Object.freeze({
   run: (_name, execute) => execute(),
   http: (_name, handler) => handler,
+  collaboration: () => {},
   shutdown: async () => {},
 });
 

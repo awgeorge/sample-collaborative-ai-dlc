@@ -129,3 +129,40 @@ it('keeps counters and failure logs with root sampling at zero', async ({ onTest
   expect(c.logs()).toHaveLength(1);
   expect(c.metrics().some((m) => m.name === 'aidlc_operations')).toBe(true);
 });
+
+it('limits collaboration metrics to server totals and bounded events', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished);
+  const yjs = c.host('aidlc-yjs');
+  const values = {
+    Connections: 2,
+    Documents: 1,
+    CapacityUtilization: 30,
+    Updates: 3,
+    PersistenceErrors: 0,
+    RejectedConnections: 1,
+    private: 123,
+  };
+  yjs.collaboration(values);
+  yjs.collaboration({ ...values, Connections: 4, Updates: 2 });
+  await c.shutdown();
+  const metric = (name) => c.metrics().find((m) => m.name === name);
+  expect(metric('aidlc_yjs_connections').gauge.dataPoints[0].asDouble).toBe(4);
+  expect(metric('aidlc_yjs_events').sum.dataPoints.map((p) => p.asDouble)).toEqual([5, 0, 2]);
+  expect(JSON.stringify(c.batches)).not.toContain('private');
+});
+
+it('preserves application results when the collector refuses all signals', async ({
+  onTestFinished,
+}) => {
+  const c = await localCollector(onTestFinished, '1', 403);
+  const api = c.host('aidlc-api');
+  const value = { status: 403, body: 'private' };
+  expect(await api.http('api.request', async () => value)({})).toBe(value);
+  expect(await api.http('worker.engine', async () => ({ status: 200 }))({})).toEqual({
+    status: 200,
+  });
+  await c.shutdown();
+  expect(new Set(c.batches.map((b) => b.path)).size).toBe(3);
+});

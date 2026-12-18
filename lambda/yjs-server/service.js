@@ -45,6 +45,7 @@ export const createCollaborationServer = ({
   enforceScope = true,
   cluster = null,
   logger = console,
+  onMetrics,
   allowLoopback = false,
   authorize = null,
   authorizeMessage = authorize,
@@ -342,6 +343,7 @@ export const createCollaborationServer = ({
     heartbeat.unref?.();
     metricTimer = setInterval(() => {
       const values = metrics();
+      onMetrics?.(values);
       logger.log(
         JSON.stringify({
           _aws: {
