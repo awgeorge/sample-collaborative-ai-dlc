@@ -158,6 +158,7 @@ export const mapHumanTask = (task) => ({
   ...('loopBackNote' in task ? { loopBackNote: task.loopBackNote ?? null } : {}),
   ...('nextStageId' in task ? { nextStageId: task.nextStageId ?? null } : {}),
   questions: task.questions ?? null,
+  ...('message' in task ? { message: task.message ?? null } : {}),
   draftAnswer: task.status === 'pending' ? (task.draftAnswer ?? null) : null,
   answer: task.answer ?? null,
   attachments: task.attachments ?? [],

@@ -20,6 +20,7 @@ import {
   normalizeRequestMessage,
   publicAccessRequest as publicRequest,
 } from '../shared/access-request-contract.js';
+import { notifySpaceMemberAdded } from './member-notifications.js';
 
 const logger = new Logger({ persistentKeys: { component: 'access-requests' } });
 
@@ -176,13 +177,19 @@ export const handleAccessRequests = async ({
         .property('email', request.email || '')
         .next();
     try {
-      await membershipStore.change({
+      const member = await membershipStore.change({
         spaceId: projectId,
         userId: targetUserId,
         actorId,
         role,
         action: 'access-request-approved',
         accessRequest: 'approve',
+      });
+      await notifySpaceMemberAdded({
+        g,
+        projectId,
+        userId: targetUserId,
+        revision: member.revision,
       });
     } catch (error) {
       // Deletion may have started since the check above; the transaction's

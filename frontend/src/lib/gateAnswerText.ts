@@ -1,6 +1,9 @@
+import { nativeChoiceText } from './nativeIntent';
+
 export function formatGateAnswer(
   answer: unknown,
-  questions: { text?: string; options?: { label: string }[] }[],
+  questions: { text?: string; options?: { label: string; description?: string }[] }[],
+  native = false,
 ): string {
   if (answer == null) return '';
   if (typeof answer === 'string') return answer;
@@ -16,11 +19,14 @@ export function formatGateAnswer(
             ? entry.selectedOptions
                 .map((option: unknown) => {
                   const optionIndex = typeof option === 'number' ? option : Number(option);
-                  return Number.isInteger(optionIndex)
-                    ? (questions[index]?.options?.[optionIndex]?.label ?? String(option))
-                    : String(option);
+                  const choice = Number.isInteger(optionIndex)
+                    ? questions[index]?.options?.[optionIndex]
+                    : undefined;
+                  return (
+                    (native && choice ? nativeChoiceText(choice) : choice?.label) ?? String(option)
+                  );
                 })
-                .join(', ')
+                .join(native ? '; ' : ', ')
             : '';
         const free =
           'freeText' in entry && typeof entry.freeText === 'string' ? entry.freeText.trim() : '';

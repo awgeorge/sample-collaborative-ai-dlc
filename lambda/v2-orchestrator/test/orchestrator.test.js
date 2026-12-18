@@ -3813,6 +3813,66 @@ describe('WP5 — engine-gate decisions', () => {
     };
     const events = () => deps.store.appendEvent.mock.calls.map(([event]) => event);
 
+    // The failed stage's row, and what the store does when asked to move it on.
+    const stageRow = (row) => {
+      deps.store.getStage = vi.fn(async () => row);
+      deps.store.advanceStageAttempt = vi.fn(async ({ fromAttempt }) => fromAttempt + 1);
+    };
+
+    it('moves the failed stage to a new attempt before retrying it', async () => {
+      stageRow({ state: 'FAILED', attempt: 2 });
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      expect(deps.store.getStage).toHaveBeenCalledWith('i1', expect.any(String), {
+        consistentRead: true,
+      });
+      expect(deps.store.advanceStageAttempt).toHaveBeenCalledTimes(1);
+      expect(deps.store.advanceStageAttempt).toHaveBeenCalledWith(
+        expect.objectContaining({ executionId: 'i1', fromAttempt: 2 }),
+      );
+    });
+
+    it('moves the failed stage to a new attempt on request-changes too', async () => {
+      stageRow({ state: 'FAILED' });
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': {
+          answer: { decision: 'request-changes', feedback: 'Use the fixture helper instead' },
+        },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      expect(deps.store.advanceStageAttempt).toHaveBeenCalledTimes(1);
+      expect(deps.store.advanceStageAttempt).toHaveBeenCalledWith(
+        expect.objectContaining({ fromAttempt: 0 }),
+      );
+    });
+
+    it('does not move the stage when the retry is declined', async () => {
+      stageRow({ state: 'FAILED', attempt: 2 });
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'leave-failed' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      await start();
+      expect(deps.store.advanceStageAttempt).not.toHaveBeenCalled();
+    });
+
+    it('does not move a stage that is no longer FAILED', async () => {
+      stageRow({ state: 'RUNNING', attempt: 2 });
+      deps.store.getHumanTask = answers({
+        'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
+      });
+      deps.invokeRuntime = failingBilling(1);
+      const res = await start();
+      expect(res.ok).toBe(true);
+      expect(deps.store.advanceStageAttempt).not.toHaveBeenCalled();
+    });
+
     it('asks on a gate owned by the unit and retries the stage without halt-and-ask', async () => {
       deps.store.getHumanTask = answers({
         'eg-lane-retry-s1-billing-cg-a0': { answer: { decision: 'retry' } },
@@ -4663,6 +4723,43 @@ describe('WP6 — PR opened on SUCCEEDED (intent-pr)', () => {
     await start();
     expect(deps.openPr.mock.calls[0][0].title).toBe(title);
   });
+  it.each([
+    [true, 'feat(api): add the export endpoint [ABC-12]'],
+    [false, 'feat(api): add the export endpoint'],
+  ])(
+    'with a described commit and prTitleTrackerKey %s, titles the PR %s',
+    async (prTitleTrackerKey, title) => {
+      deps.store.getExecution = vi.fn(async () => ({
+        ...META,
+        title: 'Bookstore API',
+        prStrategy: 'intent-pr',
+        repos: ['o/r'],
+        source: {
+          bindingId: 'b1',
+          provider: 'jira-cloud',
+          resourceType: 'issue',
+          resourceId: 'ABC-12',
+        },
+      }));
+      deps.store.listStages = vi.fn(async () => [
+        {
+          sk: 'STAGE#si-code',
+          commitDescription: {
+            descriptionId: 'd1',
+            type: 'feat',
+            scope: 'api',
+            summary: 'add the export endpoint',
+            breaking: false,
+            committedRepos: ['o/r'],
+          },
+        },
+      ]);
+      deps.prTitleTrackerKey = prTitleTrackerKey;
+      deps.openPr = vi.fn(async () => ({ prUrl: 'https://example.test/pr/1', prNumber: 1 }));
+      await start();
+      expect(deps.openPr.mock.calls[0][0].title).toBe(title);
+    },
+  );
 
   it('a relaunch of the same intent is a new PR creation attempt', async () => {
     // Rewind/repair relaunch the SAME execution id under a new run id. The PR

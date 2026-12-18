@@ -132,12 +132,7 @@ export default function NewIntentPage() {
     seed = { title, prompt, source },
     warning = importWarning,
   ) => {
-    if (
-      !projectId ||
-      creatingRef.current ||
-      readOnly ||
-      (!seed.title.trim() && !seed.prompt.trim())
-    )
+    if (!projectId || creatingRef.current || readOnly || !seed.title.trim() || !seed.prompt.trim())
       return;
     creatingRef.current = true;
     setBusy(true);
@@ -358,7 +353,7 @@ export default function NewIntentPage() {
           Cancel
         </Button>
         <Button
-          disabled={busy || readOnly || (!title.trim() && !prompt.trim())}
+          disabled={busy || readOnly || !title.trim() || !prompt.trim()}
           onClick={() => create(2)}
         >
           {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Next

@@ -9,16 +9,6 @@ locals {
   realtime_partition  = data.aws_partition.realtime.partition
   realtime_dns_suffix = data.aws_partition.realtime.dns_suffix
   all_lambdas_in_vpc  = var.lambda_vpc_scope == "all"
-  # ws-connection bundles lambda/shared/** via esbuild, but the lambda module
-  # only hashes its own source_path. Fold the shared tree into hash_extra so a
-  # shared-file change rebuilds the package (same as modules/api/lambda).
-  # Every bundle also embeds dependencies resolved from the root lockfile.
-  shared_dir         = "${path.module}/../../../lambda/shared"
-  root_lockfile_hash = filesha256("${path.module}/../../../package-lock.json")
-  shared_sources_hash = sha256(join("", concat([
-    for f in sort(fileset(local.shared_dir, "**/*.{js,mjs,cjs,json}")) :
-    filesha256("${local.shared_dir}/${f}")
-  ], [local.root_lockfile_hash])))
 }
 
 # IAM Role for Lambda functions
@@ -93,23 +83,14 @@ module "dynamodb_kms_runtime_access" {
 # Connection Lambda (handles $connect and $disconnect)
 module "connection_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-ws-connection-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
 
-  source_path = [
-    {
-      path = "${path.module}/../../../lambda/ws-connection"
-      commands = [
-        "cd ../.. && npm run build -w ws-connection",
-        ":zip lambda/ws-connection/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = var.lambda_packages["ws-connection"]
 
   create_role = false
   lambda_role = aws_iam_role.lambda.arn
@@ -126,7 +107,6 @@ module "connection_lambda" {
     CONNECTIONS_TABLE       = var.connections_table_name
     WEBSOCKET_ENDPOINT      = "https://${aws_apigatewayv2_api.websocket.id}.execute-api.${data.aws_region.current.region}.${local.realtime_dns_suffix}/${var.websocket_stage_name}"
     REALTIME_SECRET_PARAM   = aws_ssm_parameter.realtime_doc_secret.name
-    DOC_TOKEN_ENFORCE       = var.doc_token_enforce ? "true" : "false"
   }
 
   depends_on = [aws_iam_role_policy_attachment.lambda_vpc]
@@ -137,22 +117,14 @@ module "connection_lambda" {
 # Message Lambda (handles $default)
 module "message_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-ws-message-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
 
-  source_path = [
-    {
-      path = "${path.module}/../../../lambda/ws-message"
-      commands = [
-        "cd ../.. && npm run build -w ws-message",
-        ":zip lambda/ws-message/.build",
-      ]
-    }
-  ]
-  hash_extra = local.root_lockfile_hash
+  create_package         = false
+  local_existing_package = var.lambda_packages["ws-message"]
 
   create_role = false
   lambda_role = aws_iam_role.lambda.arn
@@ -178,22 +150,14 @@ module "message_lambda" {
 # Authorizer Lambda (validates Cognito token)
 module "authorizer_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-ws-authorizer-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
 
-  source_path = [
-    {
-      path = "${path.module}/../../../lambda/ws-authorizer"
-      commands = [
-        "cd ../.. && npm run build -w ws-authorizer",
-        ":zip lambda/ws-authorizer/.build",
-      ]
-    }
-  ]
-  hash_extra = local.root_lockfile_hash
+  create_package         = false
+  local_existing_package = var.lambda_packages["ws-authorizer"]
 
   create_role = false
   lambda_role = aws_iam_role.lambda.arn

@@ -6,6 +6,124 @@ separate from the managed installation documentation.
 For collaboration transport, DynamoDB ownership transactions, and deployed
 workload measurements, see [Yjs operations](yjs-operations.md#reproducible-validation).
 
+## Slack connection
+
+Use a separate workspace to test the admin connection without changing your
+team's app. A free Slack workspace
+([create one](https://slack.com/help/articles/206845317-Create-a-Slack-workspace))
+supports this test; the free plan allows ten custom or third-party apps. Its
+creator becomes the Workspace Primary Owner.
+
+1. Create the workspace and a Slack app for it, then follow
+   [Slack setup](../getting-started/setup.md#configure-slack-notifications).
+   No Marketplace publication is needed for the app's own workspace.
+2. Use the development platform's HTTPS URL for the callback. A local frontend
+   needs an HTTPS development endpoint with the platform origin, sign-in
+   callbacks and API CORS configured consistently. Plain `http://localhost`
+   is not a valid Slack callback.
+3. Save the Client ID and Client Secret. Confirm the app credentials are stored
+   but the workspace is still **Not configured**.
+4. Select **Add to Slack**, approve the test workspace, and confirm its name
+   appears with **Configured**. Reload, then select **Check connection**.
+5. Select **Reconnect** and cancel in Slack. The existing connection must remain.
+   Test that a signed-in non-admin cannot configure the app or authorize a
+   workspace installation.
+6. Disconnect, then reconnect. App credentials must remain, while the workspace
+   disappears until the new authorization succeeds.
+7. Uninstall the app in Slack, then check the connection. The platform must
+   show the credential failure and offer reconnection.
+8. To test rotating tokens, enable token rotation on the disposable app before
+   installation. After the access token's twelve-hour expiry, check again and
+   verify automatic refresh. An immediate successful check does not test refresh.
+
+Automated tests use DynamoDB Local, mocked Secrets Manager and an injected Slack
+client/clock. They cover authorization, single-use OAuth state, failed exchanges,
+secret publication, concurrent refresh, recovery and disconnect. They make no
+real Slack calls.
+
+To check space settings with the same connection:
+
+1. Before connecting Slack, open a space's **Settings → Notifications** as an
+   Owner. Gates, Questions and New space members must all be off and disabled.
+   Slack must not appear.
+2. Connect Slack in Platform Admin, then return to the space. The switches must
+   be enabled and the Slack destination card must appear.
+3. Create `#aidlc-test`. Open **Channel information → Agents and applications → Add**
+   in Slack and add the connected app. Save the channel ID in the space.
+   Turn on Gates and select Slack, then save notifications. Reload and verify
+   both cards retain their saved values.
+4. As a Member or Viewer, verify that the settings are visible but cannot be
+   changed. Platform Admin access without space membership must not grant access.
+5. Disconnect Slack and return to the space. Gates must remain checked but
+   disabled; the Slack option and destination card must disappear. Reconnect
+   and confirm that both the channel ID and choices return.
+6. Confirm that saving a space destination does not link a member's personal
+   Slack account or change their notification choices.
+
+These checks cover connection management and saved space choices. Test actual
+delivery after linking a personal account, as described below.
+
+To check personal account linking and settings:
+
+1. Register `https://<your-platform-host>/slack/account/callback` in the same
+   Slack app's Redirect URLs. Keep the admin callback registered too.
+2. With the platform connected, sign in as an ordinary member and open
+   **Account settings**. The Slack card must offer **Sign in with Slack**;
+   the notification kinds must not yet offer Slack checkboxes.
+3. Sign in to the connected Slack workspace and approve access. Confirm that
+   the card shows your Slack name and **Linked**, and that Slack checkboxes
+   appear under Mentions, Replies, Questions and Gates. Change a choice, save and reload.
+4. Cancel a new authorization, then try choosing a different workspace.
+   Neither attempt must replace a valid link. A different workspace must be
+   rejected; no form should let you type another person's Slack user ID.
+5. Unlink your account. The Slack checkboxes must disappear, and the space
+   destination must remain unchanged. Link again and verify your saved
+   personal choices return.
+6. Disconnect Slack in Platform Admin. Personal Slack choices become
+   unavailable. Reconnect the same app/workspace and verify they return.
+   A different app or workspace must require a new personal sign-in.
+7. Sign out and use a different platform account. It must not see the previous
+   person's Slack identity or choices.
+
+Account-link tests use real signature
+verification with generated signing keys, DynamoDB Local and mocked Slack HTTP
+responses. They cover invalid signatures and claims, wrong workspace, replay,
+expiry, unlink/deletion during exchange, and preservation of preferences.
+
+To test delivery in the deployed environment:
+
+1. Link two platform members to their Slack accounts. Enable Slack for Mentions,
+   Replies, Questions and Gates. From another account, mention one of them in
+   an intent discussion, then reply. Verify the selected personal messages and
+   links, and that clearing a Slack checkbox stops only that channel.
+2. Enable Gates, Questions and New space members for `#aidlc-test`. Run an
+   intent until it asks a question or reaches an approval. Expect one channel
+   post and personal messages only for the people who can answer. Repeat with
+   business roles enforced and disabled. Turning off the space type must leave
+   personal delivery working, and turning off a personal type must leave the
+   space post working.
+3. Add a member directly, then approve another person's request to join. Each
+   action must post once. Changing an existing member's role must not post a
+   new-member notification.
+4. Unlink a personal account and produce another event. It must get no Slack
+   message. Disconnect the platform and confirm both personal and shared Slack
+   delivery stop. Reconnect and verify the saved choices resume.
+5. Remove the app from the destination channel, then produce an event. Verify
+   a `NotificationSlackFailed` log with `not_in_channel` or `channel_not_found`,
+   with no token or message content. Other channels must continue working.
+6. With token rotation enabled, produce a notification after the bot token
+   expires. Delivery must refresh it without an administrator clicking
+   **Check connection**. Test links from the resulting messages while signed out.
+
+Automated delivery tests use DynamoDB Local for settings, notification records
+and conditional attempt writes, and injected Slack HTTP responses. They cover
+all selected event kinds, replay and concurrent claims, changed destinations,
+opt-outs, unlinking, redaction, rate limits, token refresh and refused messages.
+They do not prove delivery to a real Slack workspace.
+
+After testing, disconnect the platform and uninstall the test app. Do not put
+credentials or authorization codes in test reports.
+
 ## Local Git tests
 
 Run `npm run test:git` for verbose Git tests (requires Docker), or
@@ -197,7 +315,21 @@ A bare `terraform destroy` remains blocked by those protections.
 
 ## WAF origin verification
 
-Run the credential-free Terraform configuration tests with `terraform -chdir=terraform test -filter=tests/waf.tftest.hcl`. They check the API path scope, blocking rule, managed-rule preservation, disabled sampling, WAF-disabled configuration, and the building-block exemption (the counted body-content rules, the labelling and blocking rules, and which methods and paths the exemption matches). These tests inspect planned configuration; they do not execute the AWS WAF engine.
+Run the credential-free Terraform configuration tests from the module directory:
+
+```sh
+cp terraform/.terraform.lock.hcl terraform/modules/security/waf/.terraform.lock.hcl
+terraform -chdir=terraform/modules/security/waf init -backend=false
+terraform -chdir=terraform/modules/security/waf test
+```
+
+The copied lock file pins the module tests to the provider versions of `terraform/.terraform.lock.hcl`. Git ignores it, so copy it again after the root lock file changes. This works with or without a Terraform plugin cache (`TF_PLUGIN_CACHE_DIR` or `plugin_cache_dir`).
+
+CI instead points the module init at the root's providers with `-plugin-dir`, because its runners have no plugin cache. Do not use `-plugin-dir` locally when a plugin cache is configured: the init fails and replaces the cached provider with a symlink into your checkout, and later inits that use the cache fail. If that happened, delete the provider version directory from the cache (for example `<cache>/registry.terraform.io/hashicorp/aws/<version>`) and run the root init again.
+
+The tests live in `terraform/modules/security/waf/tests/` because the module needs an `aws.us_east_1` provider from its caller, and `terraform validate` cannot pass one to a test run that plans the module on its own ([hashicorp/terraform#28490](https://github.com/hashicorp/terraform/issues/28490)). A test for another module that declares `configuration_aliases` goes in that module's `tests/` directory too, with its own step in `.github/workflows/terraform.yml`. For the same reason, `terraform validate` inside the module directory fails; validate from `terraform/`. A plain `terraform -chdir=terraform test` does not run the WAF tests; run them from the module directory as above.
+
+The tests check the API path scope, blocking rule, managed-rule preservation, disabled sampling, WAF-disabled configuration, and the building-block exemption (the counted body-content rules, the labelling and blocking rules, and which methods and paths the exemption matches), and the optional CloudFront IP allowlist (no IP set and no rule by default; with allowed CIDRs, an IP set in CloudFront scope, a blocking rule at priority 0, and nothing on the regional web ACL). These tests inspect planned configuration; they do not execute the AWS WAF engine.
 
 For a deployed non-production environment, verify both `enable_waf` settings after Terraform apply and WAF propagation. Use a current Cognito JWT and an authenticated REST route such as `/api/projects`:
 
@@ -1044,6 +1176,35 @@ when diagnosing deployed infrastructure or routing behavior.
 The credentialed E2E is intentionally local and manual; it is not a GitHub
 Actions workflow.
 
+## Native intent loop
+
+A native intent (`engine: "native"`) is run by its own loop in the orchestrator
+(`lambda/v2-orchestrator/native.js`): it prepares the workspace, runs turns of
+the coding CLI, and opens a gate when a turn waits for a member. Two suites
+drive it, both with the production process store on DynamoDB Local
+(`test/fixtures/native-world.js`), the runtime and the member scripted:
+
+- `test/native-loop.test.js` runs the control flow with a durable context that
+  never replays, and scripted results of every kind: a wait, work left,
+  completion, a failure, and an end that could not be read. It also covers the
+  flag switched off, a cancel at a gate and during a turn, the mark of a long
+  turn, and the grants of a job.
+- `test/native-loop-replay.test.js` runs the same handler on the local durable
+  runner, where each job reports after the execution has suspended, so every
+  step forward is a new invocation that replays the earlier ones.
+
+```bash
+npx vitest run --project=v2-orchestrator test/native-loop.test.js test/native-loop-replay.test.js
+```
+
+On the local runner, complete a callback either before the handler starts to
+wait or once the execution has suspended. A callback that is raced against a
+timer and completed in the moment of the suspension is not picked up before
+the timer fires; the replay suite says how it stays clear of that moment.
+
+The first run of a real native intent in a deployment, with a model, is the dev
+journey of PR 11 in `docs/development/native-execution-plan.md`.
+
 ## Question and gate attachments
 
 The deterministic suites cover upload validation and promotion, answer/file
@@ -1150,3 +1311,17 @@ converts the colors to sRGB, and checks WCAG contrast ratios:
 
 A failing case names the token and the theme. Fix the token value in
 `index.css`; do not relax the threshold.
+
+## Progressive repository discovery
+
+Run `npx vitest run --project=shared lambda/shared/test/repository-discovery.test.js`
+for deterministic coverage of large inventories, bounded requests, access
+filtering, continuation, retries, timeouts and token refresh.
+
+Before release, measure deployed discovery with more than 5,000 repositories
+across multiple workspaces, organizations or installations. Use the configured
+Lambda memory (current defaults: GitLab 512 MB; other connectors 128 MB).
+Record provider, inventory size, memory, date, cold/warm duration, peak memory,
+first-page time and total request count. Include slow and throttled responses;
+verify pages return before the API Gateway deadline and retries preserve
+completeness. Mock timing does not replace live measurements.

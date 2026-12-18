@@ -39,9 +39,12 @@ stage that asked the questions, for example **Requirement's questions**. If
 the stage is unavailable, the title is **Stage questions**. You can continue
 those conversations there or open them from their existing links.
 
-Threads open **non-modally** in the activity panel's Discuss tab on the right,
-so the rest of the app stays fully usable while a discussion is open. The back
-arrow in the thread header returns to the thread list.
+Threads open in the activity panel's Discuss tab on the right. On large
+screens the panel is docked beside the page, so the rest of the app stays fully
+usable while a discussion is open. On narrow screens the panel is a
+[drawer](intent-observability.md#the-activity-panel) over the page: close the
+drawer to get back to the page, and the thread is still open when you bring the
+drawer back. The back arrow in the thread header returns to the thread list.
 
 ## Messages
 
@@ -54,10 +57,17 @@ arrow in the thread header returns to the thread list.
   OpenCode, Quorum answers the asks of one thread one at a time. When engine
   data is enabled, an ask that waits too long to leave time for a response
   is marked failed as busy and can be retried.
-- `@` opens a mention picker over the space members. Mentioned users who are
-  **currently online** get an in-app notification with a jump-to-thread link.
-  Offline users see the unread badge on their next visit — there is no email
-  or push delivery yet.
+- `@` opens a mention picker over the space members. A mentioned member gets
+  a notification. With the application open, it also appears as a toast that
+  opens the thread, on whatever page that member is, unless they switched this
+  off in their notification settings. There is no email or push delivery yet.
+- Every message of an intent thread is also kept as a notification record,
+  whether or not its recipients are online: one for each mentioned member, and
+  one per member and thread that shows the latest reply, Quorum answers
+  included. The bell in the header shows them; see
+  [Notifications](notifications.md). A member who is removed from the space
+  keeps none of its records. See
+  [Discussion notification records](../concepts/data-model.md#discussion-notification-records).
 - Messages are persisted first, then delivered: even if your tab crashes right
   after sending, the message reaches everyone.
 - Quorum gives the conversation, its anchor, and the intent overview priority
@@ -90,7 +100,8 @@ threads but not post, resolve, or reopen them.
 Space **Owners** can redact any message from the message context
 menu. Redaction **replaces** the content with `[redacted by {name}]` — the
 original text is purged from the database while the audit trail (who redacted,
-when) is preserved.
+when) is preserved. The excerpt of the message in its notification records is
+removed as well.
 
 Known limitation: copies of the original text may persist in the memory of
 clients that already rendered it.

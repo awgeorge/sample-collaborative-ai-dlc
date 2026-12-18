@@ -255,6 +255,7 @@ export function IntentInitialConfiguration({
                 </span>
               </div>
               <Select
+                required
                 value={selected ?? (hosted ? '' : '__default__')}
                 disabled={loading || disabled || saving}
                 onValueChange={(value) => {

@@ -38,6 +38,7 @@ import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { EmptyState, ErrorState } from '@/components/ui/empty-state';
 import { IntentNotFoundState } from '@/components/intent/IntentNotFoundState';
+import { NativeFailureDetails } from '@/components/intent/NativeFailureDetails';
 import { isNativeIntent } from '@/lib/nativeIntent';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -273,7 +274,7 @@ function IntentOverview() {
   if (loading && !detail) {
     const cached = getCachedIntentSummary(projectId, intentId);
     return (
-      <div className="h-full overflow-y-auto">
+      <div className="relative h-full overflow-y-auto">
         <div className="flex flex-col gap-6">
           {cached ? (
             <IntentPageHeader intent={cached} />
@@ -383,7 +384,7 @@ function IntentOverview() {
   };
 
   return (
-    <div className="h-full overflow-y-auto">
+    <div className="relative h-full overflow-y-auto">
       <div className="flex flex-col gap-6">
         {error && (
           <Alert
@@ -461,6 +462,10 @@ function IntentOverview() {
           canAnswer={(gate) => !readOnly && gateAccess(gate).access?.decide === true}
           actions={outcomeActions}
         />
+
+        {/* The stage list holds the recorded reason of a failed stage. A native
+            intent has no stage list, so its reason goes below the line above. */}
+        <NativeFailureDetails intent={intent} />
 
         {!native && (
           <Card>

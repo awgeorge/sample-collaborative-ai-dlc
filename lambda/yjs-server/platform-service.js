@@ -26,7 +26,6 @@ export function createPlatformCollaborationServer({
     logger,
     allowLoopback,
     secret,
-    enforceScope: true,
     onMetrics: telemetry.collaboration,
     observeAuthentication: (authenticate) => telemetry.run('yjs.authenticate', authenticate),
     verifyJwt: async (token) => {

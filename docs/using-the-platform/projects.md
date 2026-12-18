@@ -15,7 +15,7 @@ A space is the workspace where intents run. It represents a product, service, or
 
 ## Finding your way
 
-You land on the **Spaces** dashboard after signing in. Each card shows what needs someone and puts the activity date beside the expandable list of active intents. Switch to the table to see repositories. The dashboard remembers your chosen view. Space owners delete a space from the card's menu.
+You land on the **Spaces** dashboard after signing in. Each card shows what needs someone and puts the activity date beside the expandable list of active intents. A space you own also shows how many people asked to join it, for example **2 access requests**, with a link to the space's Members settings. Switch to the table to see repositories. The dashboard remembers your chosen view. Space owners delete a space from the card's menu.
 
 On large screens the sidebar has a **My work** entry and two sections:
 
@@ -23,7 +23,9 @@ On large screens the sidebar has a **My work** entry and two sections:
 - **Pinned** appears once you **Pin** a space from its row; the pin is remembered for your account in this browser.
 - **Spaces** lists the rest of your spaces. Its label opens the Spaces dashboard; click it again there to fold or unfold the list. The chevron next to the label folds or unfolds the list without leaving the page you are on. The right end of the row holds the sort menu and **New space**. Expand a space to see its active intents and its failed runs, most recent first, five at a time with **Show more**; completed and cancelled intents stay on the space page. Hover a space for its work status counts.
 
-On narrow screens the drawer offers **My work**, **Spaces**, and the intents that need you or are running.
+To hide the sidebar, click the grip next to its right edge, or press **⌘B** (**Ctrl+B** on Windows and Linux). A slim strip stays on the screen edge: click it or the grip to bring the sidebar back. To resize the sidebar, drag the grip or the divider line it sits on, or press **←** and **→** while the grip has keyboard focus. Double-click the line to return to the default width.
+
+On narrow screens the sidebar is a drawer that offers **My work**, **Spaces**, and the intents that need you or are running. Tap the grip on the left screen edge, or swipe it towards the page, to open the drawer. The grip on the drawer's edge, a tap outside the drawer, or **Esc** closes it.
 
 Open a space to see its intents in one list ordered by what to do next: failures come first, then decisions and runs that need resuming, then running work, then finished intents. The list shows 20 at a time. Select anywhere on an intent row to open it; **New intent** sits by the list. Use the filters or the search for a narrower list; the filter, the search and the page are kept in the address, so Back returns to them and a link shares them. An intent in an automatic wait does not ask for your input. **Activity & cost** counts the intents and the average time to completion from the list; owners can compute the total and average tokens and cost, a read of every run that can take up to a minute.
 
@@ -92,6 +94,57 @@ The first platform admin is bootstrapped via the CLI during [setup](../getting-s
   - **PR strategy** — **Platform default**, **Intent PR**, or **PR per unit**. Existing spaces remain on explicit Intent PR until changed; new spaces inherit the platform default.
   - **Lane sync** — **Platform default**, **At merge-back only**, or **Before each stage**. With **Before each stage**, the engine merges the intent branch into a unit lane before each fresh stage, so the lane sees work that reached the intent branch after it started. See [Execution → Engine-owned git](../concepts/execution.md).
 
+### Notifications
+
+The **Notifications** tab shows shared-channel settings for **Gates**,
+**Questions** and **New space members**. All three start off. These choices are
+separate from [personal notification settings](notifications.md#notification-settings)
+and do not depend on whether business roles are assigned.
+
+Each kind has an on/off switch and a choice of delivery channels, like personal
+notification settings. Only providers configured by a platform administrator
+appear as choices and destination cards. The page reads the provider list and
+destination fields from the API. Slack is the first supported provider; its
+channel ID belongs to the space.
+
+First, a Platform Admin connects a workspace in
+[Platform Admin → Notifications → Slack](platform-settings.md#notifications).
+Saving app credentials alone does not enable space settings: the administrator
+must complete **Add to Slack**. Until a provider is connected, all three kinds
+stay visible with their switches and **Save notifications** disabled. No
+provider option or destination card is shown.
+
+Once Slack is configured, a Space Owner can turn on notification kinds, select
+Slack for each kind and select **Save notifications**. In the separate Slack
+card, they enter the channel ID from its details in Slack and select
+**Save Slack channel**. Delivery needs a saved destination. Each card saves
+independently.
+
+Add the Slack app to each destination channel, whether public or private:
+
+1. Open the channel in Slack and click its name to open **Channel information**.
+2. Select **Agents and applications → Add**.
+3. Find the app connected by your Platform Admin and add it to the channel.
+
+Connecting the workspace does not add the app to individual channels. Without
+this step, personal messages can work while channel messages fail with
+`channel_not_found` or `not_in_channel`. After adding the app, trigger a new
+question or gate to test delivery; failed messages are not sent again automatically.
+
+Other members can view the settings; Platform Admin access alone does not grant
+permission to change a space's choices.
+
+Disconnecting Slack or detecting a revoked token hides the Slack choices and
+destination card. Saved choices and channel IDs remain, and return when the
+administrator reconnects Slack. The page refreshes after admin connection
+changes and when you return to it.
+
+Selected gates, questions and new members post a short summary and a link to
+the saved channel. The channel receives one post per event, independently of
+assigned roles and personal notification choices. New members include people
+added directly and people whose access request is approved. The app must be a
+member of the Slack channel.
+
 ### Members
 
 Add or remove members and assign their space access (Owner / Member / Viewer).
@@ -107,6 +160,11 @@ delegated integration access.
 Owners see an **Access requests** card above the member list while anyone is
 waiting. Pick the role (Member by default) and choose **Approve** to add the
 person, or **Decline**. Adding someone directly also settles their request.
+The Spaces dashboard and the space page also show Owners how many requests are
+waiting, for example **2 access requests** next to the space name. Both
+link to this tab, and **Needs attention first** sorts such a space with the
+spaces that wait for a decision. The number is read with the list of spaces,
+which is refreshed every 30 seconds.
 
 #### Business roles
 
@@ -210,8 +268,10 @@ stay members-only. Spaces you belong to are marked **Joined**.
 
 Choose **Request access** to ask the Owners to add you, with an optional
 message of up to 500 characters. They see your email address and message in
-**Space Settings → Members**. You can have one open request per space, and you
-can withdraw it while it is pending. If it is declined, you can ask again.
+**Space Settings → Members**, and the Spaces dashboard and the space page show
+them how many requests are waiting. You can have one open request per space,
+and you can withdraw it while it is pending. If it is declined, you can ask
+again.
 
 With [notification events](notification-events.md) on, a request publishes
 `space.access.requested` and a decision publishes `space.access.decided`.

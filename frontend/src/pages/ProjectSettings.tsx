@@ -14,6 +14,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   ArrowLeft,
+  Bell,
   Bot,
   Boxes,
   ClipboardList,
@@ -28,6 +29,7 @@ import { AgentTab } from '@/components/project-settings/AgentTab';
 import { RepositoriesTab } from '@/components/project-settings/RepositoriesTab';
 import { TrackersTab } from '@/components/project-settings/TrackersTab';
 import { EnvironmentTab } from '@/components/project-settings/EnvironmentTab';
+import { NotificationsTab } from '@/components/project-settings/NotificationsTab';
 
 const TAB_IDS = [
   'general',
@@ -36,6 +38,7 @@ const TAB_IDS = [
   'environment',
   'source-control',
   'trackers',
+  'notifications',
 ] as const;
 type TabId = (typeof TAB_IDS)[number];
 const DEFAULT_TAB: TabId = 'general';
@@ -132,7 +135,7 @@ export default function ProjectSettings() {
   if (!projectId) return <div className="p-6">Space not found</div>;
 
   return (
-    <div className="h-full overflow-y-auto">
+    <div className="relative h-full overflow-y-auto">
       <div className="space-y-6">
         {/* Header */}
         <div className="flex items-center gap-3">
@@ -199,6 +202,9 @@ export default function ProjectSettings() {
               <TabsTrigger value="trackers" className="gap-1.5 px-3.5">
                 <ClipboardList className="h-3.5 w-3.5" /> Trackers
               </TabsTrigger>
+              <TabsTrigger value="notifications" className="gap-1.5 px-3.5">
+                <Bell className="h-3.5 w-3.5" /> Notifications
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="general" className="mt-5">
@@ -235,6 +241,9 @@ export default function ProjectSettings() {
 
             <TabsContent value="trackers" className="mt-5">
               <TrackersTab project={project} canEdit={canEdit} reload={loadProject} />
+            </TabsContent>
+            <TabsContent value="notifications" className="mt-5">
+              <NotificationsTab projectId={projectId} canEdit={canEdit} />
             </TabsContent>
           </Tabs>
         ) : null}

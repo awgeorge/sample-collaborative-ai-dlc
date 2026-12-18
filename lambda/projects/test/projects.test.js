@@ -16,7 +16,12 @@ import {
   DeleteCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBClient, GetItemCommand, PutItemCommand } from '@aws-sdk/client-dynamodb';
+import {
+  cleanup as cleanupNotificationTables,
+  createNotificationSettingsTable,
+  client as notificationClient,
+} from '../../shared/test/helpers/notification-table.js';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore';
 import {
@@ -141,6 +146,7 @@ beforeAll(async () => {
   vi.stubEnv('ARTIFACTS_BUCKET', 'test-artifacts-bucket');
   vi.stubEnv('MCP_SECRETS_SSM_PREFIX', '/collab/dev');
   vi.stubEnv('AGENT_SETTINGS_SSM_PREFIX', '/collab/dev');
+  vi.stubEnv('NOTIFICATION_SETTINGS_TABLE', await createNotificationSettingsTable());
   ({ handler } = await import('../index.js'));
   // Direct gremlin connection for seeding non-owner member edges. Uses the
   // same partition so writes are visible to the handler under test.
@@ -158,6 +164,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await cleanupNotificationTables();
   vi.unstubAllEnvs();
   await conn?.close();
 });
@@ -1444,12 +1451,30 @@ describe('DELETE /projects/:id', () => {
   it('returns 204 for the owner and removes the project', async () => {
     const sub = `u-${randomUUID()}`;
     const { id } = await createProject(sub);
+    const notificationKey = { pk: { S: `space#${id}` }, sk: { S: 'settings' } };
+    await notificationClient.send(
+      new PutItemCommand({
+        TableName: process.env.NOTIFICATION_SETTINGS_TABLE,
+        Item: { ...notificationKey, recordVersion: { N: '1' } },
+      }),
+    );
     const res = await handler({
       httpMethod: 'DELETE',
       pathParameters: { projectId: id },
       ...claims(sub),
     });
     expect(res.statusCode).toBe(204);
+    expect(
+      (
+        await notificationClient.send(
+          new GetItemCommand({
+            TableName: process.env.NOTIFICATION_SETTINGS_TABLE,
+            Key: notificationKey,
+            ConsistentRead: true,
+          }),
+        )
+      ).Item,
+    ).toBeUndefined();
 
     const fetched = await handler({
       httpMethod: 'GET',
@@ -4971,5 +4996,73 @@ describe('space directory', () => {
     });
     expect(deleted.statusCode).toBe(204);
     expect(await membershipStore.getRequest(id, requester)).toBeNull();
+  });
+
+  describe('pending requests in the space list', () => {
+    const listed = async (sub, id) => {
+      const res = await handler({
+        httpMethod: 'GET',
+        queryStringParameters: { paged: '1' },
+        ...claims(sub),
+      });
+      expect(res.statusCode).toBe(200);
+      return JSON.parse(res.body).items.find((space) => space.id === id);
+    };
+    const ask = (id) =>
+      membershipStore.createRequest({ spaceId: id, requesterId: `u-${randomUUID()}` });
+
+    it('tells Owners how many requests wait, and nobody else', async () => {
+      const owner = `u-${randomUUID()}`;
+      const member = `u-${randomUUID()}`;
+      const { id } = await createProject(owner, { name: 'Asked for' });
+      await addMember(id, member, 'member');
+      await put(owner, id, { discoverable: true });
+      expect(await listed(owner, id)).toMatchObject({ pendingAccessRequests: 0 });
+
+      await ask(id);
+      await ask(id);
+      expect(await listed(owner, id)).toMatchObject({ pendingAccessRequests: 2 });
+      expect(await listed(member, id)).not.toHaveProperty('pendingAccessRequests');
+
+      // Hiding the space drops its requests, and the count with them.
+      await put(owner, id, { discoverable: false });
+      expect(await listed(owner, id)).not.toHaveProperty('pendingAccessRequests');
+    });
+
+    it('counts only where requests can exist and an Owner can decide them', async () => {
+      const owner = `u-${randomUUID()}`;
+      const member = `u-${randomUUID()}`;
+      const { id: hidden } = await createProject(owner, { name: 'Private' });
+      const { id: open } = await createProject(owner, { name: 'Open' });
+      await addMember(open, member, 'member');
+      await put(owner, open, { discoverable: true });
+      const count = vi.spyOn(membershipStore, 'countRequests');
+      try {
+        await listed(owner, hidden);
+        expect(count.mock.calls).toEqual([[open]]);
+        count.mockClear();
+        await listed(member, open);
+        expect(count).not.toHaveBeenCalled();
+      } finally {
+        count.mockRestore();
+      }
+    });
+
+    it('lists the space without a number when the count fails', async () => {
+      const owner = `u-${randomUUID()}`;
+      const { id } = await createProject(owner, { name: 'Throttled' });
+      await put(owner, id, { discoverable: true });
+      await ask(id);
+      const count = vi
+        .spyOn(membershipStore, 'countRequests')
+        .mockRejectedValue(new Error('throttled'));
+      try {
+        const space = await listed(owner, id);
+        expect(space).toMatchObject({ id, name: 'Throttled', userRole: 'owner' });
+        expect(space).not.toHaveProperty('pendingAccessRequests');
+      } finally {
+        count.mockRestore();
+      }
+    });
   });
 });

@@ -44,6 +44,19 @@ resource "aws_iam_role_policy" "user_deletion" {
         Resource = [var.source_control_bindings_table_arn]
       },
       {
+        # What the notification settings table holds for a deleted person,
+        # their settings and their devices of browser push, is removed with
+        # their access: the items of that person are found and deleted.
+        # Neither path reads their content or writes a setting, and the item
+        # of the platform is out of reach.
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = [var.notification_settings_table_arn]
+        Condition = {
+          "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["user#*"] }
+        }
+      },
+      {
         Effect   = "Allow"
         Action   = ["cognito-idp:ListUsers"]
         Resource = var.cognito_user_pool_arn
@@ -52,24 +65,23 @@ resource "aws_iam_role_policy" "user_deletion" {
   })
 }
 
+module "user_access_cleanup_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/user-access-cleanup"
+}
+
 module "user_access_cleanup_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
-  function_name                  = "${var.project_name}-user-access-cleanup-${var.environment}"
-  description                    = "Hourly removal of access for users deleted outside the platform"
-  handler                        = "index.handler"
-  runtime                        = "nodejs24.x"
-  timeout                        = 900
-  reserved_concurrent_executions = 1
-  source_path = [{
-    path = "${path.module}/../../../../lambda/user-access-cleanup"
-    commands = [
-      "cd ../.. && npm run build -w user-access-cleanup-lambda",
-      ":zip lambda/user-access-cleanup/.build",
-    ]
-  }]
-  hash_extra                        = local.shared_sources_hash
+  function_name                     = "${var.project_name}-user-access-cleanup-${var.environment}"
+  description                       = "Hourly removal of access for users deleted outside the platform"
+  handler                           = "index.handler"
+  runtime                           = "nodejs24.x"
+  timeout                           = 900
+  reserved_concurrent_executions    = 1
+  create_package                    = false
+  local_existing_package            = module.user_access_cleanup_package.filename
   create_role                       = false
   lambda_role                       = aws_iam_role.user_access_cleanup.arn
   vpc_subnet_ids                    = var.private_subnet_ids
@@ -82,6 +94,7 @@ module "user_access_cleanup_lambda" {
     ACCESS_TABLE                  = var.access_table_name
     AUDIT_TABLE                   = var.audit_table_name
     SOURCE_CONTROL_BINDINGS_TABLE = var.source_control_bindings_table_name
+    NOTIFICATION_SETTINGS_TABLE   = var.notification_settings_table_name
     COGNITO_USER_POOL_ID          = var.cognito_user_pool_id
     AWS_SDK_UA_APP_ID             = var.aws_sdk_ua_app_id
     POWERTOOLS_SERVICE_NAME       = local.powertools_service_name
@@ -140,7 +153,9 @@ resource "aws_scheduler_schedule" "user_access_cleanup" {
   target {
     arn      = module.user_access_cleanup_lambda.lambda_function_arn
     role_arn = aws_iam_role.user_access_cleanup_schedule.arn
-    input    = jsonencode({ scheduledTime = "<aws.scheduler.scheduled-time>" })
+    # A literal string, not jsonencode: jsonencode escapes < and > as \u003c and
+    # \u003e, and Scheduler only replaces the unescaped context attribute.
+    input = "{\"scheduledTime\":\"<aws.scheduler.scheduled-time>\"}"
     retry_policy {
       maximum_event_age_in_seconds = 3600
       maximum_retry_attempts       = 2
@@ -172,6 +187,8 @@ resource "aws_cloudwatch_metric_alarm" "user_cleanup_ownerless" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
 }
 
 resource "aws_cloudwatch_metric_alarm" "user_cleanup_errors" {
@@ -186,9 +203,10 @@ resource "aws_cloudwatch_metric_alarm" "user_cleanup_errors" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
 }
 
-# No delivery actions: notification delivery is tracked separately in #289.
 resource "aws_cloudwatch_metric_alarm" "user_cleanup_missed" {
   alarm_name          = "${var.project_name}-user-cleanup-missed-${var.environment}"
   alarm_description   = "No user access cleanup invocation for two hours. Check the hourly Scheduler target and permissions."
@@ -201,4 +219,6 @@ resource "aws_cloudwatch_metric_alarm" "user_cleanup_missed" {
   threshold           = 1
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
 }

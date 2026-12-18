@@ -21,18 +21,16 @@ import { projectsService } from '@/services/projects';
 import type { AgentCli, Member } from '@/services/projects';
 import { realtimeService } from '@/services/realtime';
 import { useAuth } from '@/contexts/AuthContext';
-import { MentionToasts } from './MentionToasts';
-import type { MentionToast } from './MentionToasts';
 
 // DiscussionProvider — mounted once in AppShell so both the sprint
 // pages (entry-point buttons) and the ActivityPanel-hosted thread share the
-// same state. The thread renders NON-modally inside the right ActivityPanel;
-// `onDiscussionOpen` lets the shell pop that panel open. Owns:
+// same state. The thread is no dialog of its own: it renders inside the right
+// ActivityPanel, which is docked beside the page on large screens and a modal
+// drawer below them; `onDiscussionOpen` lets the shell pop that panel open. Owns:
 //   - the single open thread (one at a time) + lazy get-or-create
 //   - the sprint's discussions list incl. per-caller unreadCounts, refreshed
 //     on discussion.message / discussion.updated fanout
 //   - project members (mention combobox + the caller's role for redaction)
-//   - mention toasts (online users, in-app only) with jump-to-thread
 
 export type { OpenDiscussionArgs } from '@/services/discussions';
 
@@ -91,7 +89,6 @@ export function useDiscussions(): DiscussionContextValue | null {
   return useContext(DiscussionContext);
 }
 
-const TOAST_TTL_MS = 8000;
 // Trailing-debounce window for fanout-triggered list refreshes (see below).
 const RELOAD_DEBOUNCE_MS = 600;
 
@@ -131,7 +128,6 @@ export function DiscussionProvider({
   const [pendingTitle, setPendingTitle] = useState('');
   const [discussions, setDiscussions] = useState<Discussion[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
-  const [toasts, setToasts] = useState<MentionToast[]>([]);
   const [assistAgentCli, setAssistAgentCli] = useState<AgentCli | null>(null);
   const activeScope = useRef(scope);
   const latestOpen = useRef(0);
@@ -170,7 +166,7 @@ export function DiscussionProvider({
     reloadDiscussions();
     return () => {
       activeScope.current = null;
-      latestOpen.current++;
+      latestOpen.current += 1;
     };
   }, [scope, reloadDiscussions]);
 
@@ -218,30 +214,6 @@ export function DiscussionProvider({
   const role = useMemo(
     () => members.find((m) => m.userId === user?.userId)?.role ?? null,
     [members, user?.userId],
-  );
-
-  // ── Mention toasts ──
-  useEffect(() => {
-    const unsub = realtimeService.on('notification', (data) => {
-      if (data.type !== 'discussion.mention') return;
-      const id = `${data.messageId}-${Date.now()}`;
-      setToasts((prev) => [
-        ...prev.slice(-2),
-        {
-          id,
-          discussionId: data.discussionId,
-          byName: data.byName || 'Someone',
-          excerpt: data.excerpt || '',
-        },
-      ]);
-      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), TOAST_TTL_MS);
-    });
-    return unsub;
-  }, []);
-
-  const dismissToast = useCallback(
-    (id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)),
-    [],
   );
 
   // ── Thread open/close ──
@@ -372,10 +344,5 @@ export function DiscussionProvider({
     ],
   );
 
-  return (
-    <DiscussionContext.Provider value={value}>
-      {children}
-      <MentionToasts toasts={toasts} onOpen={openDiscussionById} onDismiss={dismissToast} />
-    </DiscussionContext.Provider>
-  );
+  return <DiscussionContext.Provider value={value}>{children}</DiscussionContext.Provider>;
 }

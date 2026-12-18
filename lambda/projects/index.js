@@ -2,6 +2,7 @@ import { parseGithubRepo } from '../shared/github-instance.js';
 import { spacePermissions, VIEWER_DENIED } from '../shared/space-permissions.js';
 import { realtimePermissions } from '../shared/realtime-permissions.js';
 import { fetchMembershipRole, membershipStore } from '../shared/space-membership.js';
+import { spaceNotificationSettingsDelete } from '../shared/notification-settings.js';
 import {
   readSpaceStageRoleEnforcement,
   writeSpaceStageRoleOverride,
@@ -1762,7 +1763,23 @@ export const handler = async (event, context) => {
 
               if (spacePermissions(role).write)
                 await ensureLegacyRepoMigrated(g, pid, legacyGitRepo);
-              const repos = await fetchRepos(g, pid);
+              const directory = readDirectorySettings(v);
+              // Requests to join exist only in a discoverable space and only
+              // its Owners decide them, so every other space skips the count.
+              // It runs beside the repository read, and a failed count leaves
+              // the number out instead of dropping the space from the list.
+              const [repos, pendingAccessRequests] = await Promise.all([
+                fetchRepos(g, pid),
+                directory.discoverable && spacePermissions(role).manage
+                  ? membershipStore.countRequests(pid).catch((error) => {
+                      logger.warn('Access request count failed and was omitted', {
+                        projectId: pid,
+                        error: error?.name,
+                      });
+                      return undefined;
+                    })
+                  : undefined,
+              ]);
 
               return withLegacyTracker({
                 id: pid,
@@ -1781,7 +1798,8 @@ export const handler = async (event, context) => {
                 trackers: trackerMaps.map(mapBinding),
                 repos,
                 ...readV2Settings(v),
-                ...readDirectorySettings(v),
+                ...directory,
+                pendingAccessRequests,
               });
             }),
           );
@@ -2353,6 +2371,7 @@ export const handler = async (event, context) => {
         const deletingMember = await membershipStore.get(projectId, userId);
         if (deletingMember?.membershipRole !== 'owner')
           return response(403, { error: 'Only Space Owners can delete spaces' });
+        const finalWrites = [spaceNotificationSettingsDelete(projectId)];
         const beforeRemove = async (memberId) => {
           requireYjsCleanupTime(cleanupDeadline);
           await invalidateTrackerBindingsByDelegator(g, memberId, 'space_deleted', projectId);
@@ -2364,7 +2383,10 @@ export const handler = async (event, context) => {
         // the same owner can finish cleanup on retry without granting content access.
         if (!(await g.V().has('Project', 'id', projectId).hasNext())) {
           await writeSpaceStageRoleOverride(ddb, projectId, null);
-          await membershipStore.deleteSpaceMembers(projectId, userId, { beforeRemove });
+          await membershipStore.deleteSpaceMembers(projectId, userId, {
+            beforeRemove,
+            finalWrites,
+          });
           return response(204, {});
         }
 
@@ -2487,7 +2509,10 @@ export const handler = async (event, context) => {
           });
           await g.V().has('Project', 'id', projectId).drop().next();
           await writeSpaceStageRoleOverride(ddb, projectId, null);
-          await membershipStore.deleteSpaceMembers(projectId, userId, { beforeRemove });
+          await membershipStore.deleteSpaceMembers(projectId, userId, {
+            beforeRemove,
+            finalWrites,
+          });
           logger.info('Project deleted', {
             projectId,
             actor,

@@ -33,6 +33,7 @@ export function IntentDescriptionFields({
         </div>
         <Input
           id="intent-title"
+          required
           className="bg-card"
           value={title}
           disabled={disabled}
@@ -53,6 +54,7 @@ export function IntentDescriptionFields({
         </div>
         <Textarea
           id="intent-prompt"
+          required
           rows={10}
           className="min-h-24 resize-y bg-card"
           value={prompt}

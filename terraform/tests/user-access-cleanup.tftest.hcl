@@ -1,4 +1,12 @@
 # Pure plan assertions: providers and packaged Lambda modules are mocked.
+# Lambda zips come from modules/lambda-package, which builds them at plan time;
+# lambda-packaging.tftest.hcl runs the real builds.
+mock_provider "external" {
+  mock_data "external" {
+    defaults = { result = { filename = "builds/mock.zip", content_sha256 = "mock" } }
+  }
+}
+
 mock_provider "aws" {
   mock_data "aws_partition" { defaults = { partition = "aws", dns_suffix = "amazonaws.com" } }
   mock_data "aws_region" { defaults = { region = "us-east-1" } }
@@ -32,6 +40,11 @@ variables {
   agent_credential_grant_secret_param_name = "test"
   discussion_locks_table_name              = "test"
   discussion_locks_table_arn               = "test"
+  notification_store_table_name            = "test"
+  notification_store_table_arn             = "test"
+  notification_store_stream_arn            = "test"
+  notification_settings_table_name         = "test-notification-settings-name"
+  notification_settings_table_arn          = "test-notification-settings"
   discussion_read_state_table_name         = "test"
   discussion_read_state_table_arn          = "test"
   connections_table_name                   = "test"
@@ -83,8 +96,8 @@ run "hourly_cleanup_permissions_and_alarms" {
     error_message = "External user deletion must be checked hourly, without a business-hours timezone."
   }
   assert {
-    condition     = jsondecode(aws_scheduler_schedule.user_access_cleanup.target[0].input).scheduledTime == "<aws.scheduler.scheduled-time>"
-    error_message = "Retries must retain the scheduled time, so they cannot count as another hourly confirmation."
+    condition     = aws_scheduler_schedule.user_access_cleanup.target[0].input == "{\"scheduledTime\":\"<aws.scheduler.scheduled-time>\"}"
+    error_message = "Retries must retain the scheduled time, so they cannot count as another hourly confirmation. Scheduler only replaces an unescaped context attribute, so the input must not go through jsonencode."
   }
   assert {
     condition = (
@@ -102,6 +115,23 @@ run "hourly_cleanup_permissions_and_alarms" {
     error_message = "Both paths need base-table scans, audited removals, deletion fences and delegated binding invalidation."
   }
   assert {
+    condition = alltrue([for policy in aws_iam_role_policy.user_deletion :
+      join(",", flatten([
+        for s in jsondecode(policy.policy).Statement : s.Action
+        if contains(flatten([s.Resource]), var.notification_settings_table_arn)
+      ])) == "dynamodb:Query,dynamodb:DeleteItem"
+    ])
+    error_message = "Both paths find and remove what the notification settings table holds for a deleted person, and neither reads or writes settings."
+  }
+  assert {
+    condition = alltrue([for policy in aws_iam_role_policy.user_deletion : alltrue([
+      for s in jsondecode(policy.policy).Statement :
+      s.Condition["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == ["user#*"]
+      if contains(flatten([s.Resource]), var.notification_settings_table_arn)
+    ])])
+    error_message = "The deletion of a person reaches the partitions of people only: the notification settings of the platform stay out of reach."
+  }
+  assert {
     condition = (
       aws_cloudwatch_log_metric_filter.user_cleanup_ownerless.pattern == "{ $.event = \"UserCleanupOwnerlessSpace\" }" &&
       aws_cloudwatch_metric_alarm.user_cleanup_ownerless.metric_name == "OwnerlessSpaces" &&
@@ -112,6 +142,45 @@ run "hourly_cleanup_permissions_and_alarms" {
   }
   assert {
     condition     = alltrue([for alarm in [aws_cloudwatch_metric_alarm.user_cleanup_ownerless, aws_cloudwatch_metric_alarm.user_cleanup_errors, aws_cloudwatch_metric_alarm.user_cleanup_missed] : length(coalesce(alarm.alarm_actions, [])) == 0])
-    error_message = "Notification delivery is deferred; cleanup alarms must have no delivery actions."
+    error_message = "Without alarm_actions, cleanup alarms notify no one, as before the setting existed."
+  }
+}
+
+run "alarms_notify_configured_actions" {
+  command = plan
+  module { source = "./modules/api/lambda" }
+  variables {
+    alarm_actions = ["arn:aws:sns:us-east-1:123456789012:ops-alerts"]
+  }
+  override_module {
+    target = module.discussions_lambda
+    outputs = {
+      lambda_function_arn              = "arn:aws:lambda:us-east-1:123456789012:function:discussions"
+      lambda_function_name             = "discussions"
+      lambda_cloudwatch_log_group_name = "/aws/lambda/discussions"
+    }
+  }
+  plan_options {
+    target = [
+      aws_cloudwatch_metric_alarm.user_cleanup_ownerless,
+      aws_cloudwatch_metric_alarm.user_cleanup_errors,
+      aws_cloudwatch_metric_alarm.user_cleanup_missed,
+      aws_cloudwatch_metric_alarm.discussion_attachment_cleanup_errors,
+      aws_cloudwatch_metric_alarm.discussion_attachment_cleanup_missed,
+      aws_cloudwatch_metric_alarm.discussion_notification_recovery_missed,
+      aws_cloudwatch_metric_alarm.notification_ingest_dead_letters,
+    ]
+  }
+  assert {
+    condition = alltrue([for alarm in [
+      aws_cloudwatch_metric_alarm.user_cleanup_ownerless,
+      aws_cloudwatch_metric_alarm.user_cleanup_errors,
+      aws_cloudwatch_metric_alarm.user_cleanup_missed,
+      aws_cloudwatch_metric_alarm.discussion_attachment_cleanup_errors,
+      aws_cloudwatch_metric_alarm.discussion_attachment_cleanup_missed,
+      aws_cloudwatch_metric_alarm.discussion_notification_recovery_missed,
+      aws_cloudwatch_metric_alarm.notification_ingest_dead_letters,
+    ] : tolist(alarm.alarm_actions) == var.alarm_actions && tolist(alarm.ok_actions) == var.alarm_actions])
+    error_message = "Every platform alarm must notify the configured actions when it fires and when it recovers."
   }
 }

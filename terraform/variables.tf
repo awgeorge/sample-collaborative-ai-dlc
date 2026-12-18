@@ -296,7 +296,7 @@ variable "lane_sync_policy" {
   }
 }
 variable "pr_title_tracker_key" {
-  description = "Prefix the title of each intent's pull request with the Jira issue key of the tracker issue the intent was started from, for example \"[ABC-12] Fix invoice rounding\". Intents started without a Jira issue keep their title."
+  description = "Add the Jira issue key of the tracker issue the intent was started from to each intent pull request title: at the end of a Conventional Commits title, as engine commit headers do (\"fix(billing): round invoice totals [ABC-12]\"), and at the start of a title without one (\"[ABC-12] Fix invoice rounding\"). Intents started without a Jira issue have no key."
   type        = bool
   default     = false
 }
@@ -340,6 +340,26 @@ variable "enable_waf" {
   description = "Create AWS WAF web ACLs for CloudFront, API Gateway, and Cognito; require the CloudFront origin secret on REST API requests"
   type        = bool
   default     = false
+}
+
+variable "waf_allowed_ipv4_cidrs" {
+  description = <<-EOT
+    IPv4 CIDRs allowed to reach the CloudFront distribution (the app and its API).
+    Empty (the default) allows every source. When set, the CloudFront web ACL
+    blocks every other source before any other rule, so confirm every user's
+    stable egress address first (for example a VPN's). Requires enable_waf.
+    IPv6 sources are blocked while it is set.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for cidr in var.waf_allowed_ipv4_cidrs :
+      can(cidrhost(cidr, 0)) && !strcontains(cidr, ":")
+    ])
+    error_message = "Every waf_allowed_ipv4_cidrs entry must be an IPv4 CIDR, such as 203.0.113.10/32."
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -596,13 +616,13 @@ variable "enable_mcp_gateway" {
 }
 
 variable "notification_events_enabled" {
-  description = "Create an EventBridge bus and publish best-effort notification events to it (discussion.message, discussion.resolved, gate.pending, space.created) for integrations such as chat notifications. See docs/using-the-platform/notification-events.md."
+  description = "Publish best-effort notification events (discussion.message, discussion.resolved, gate.pending, space.created) to the event bus of the platform, for integrations such as chat notifications. See docs/using-the-platform/notification-events.md."
   type        = bool
   default     = false
 }
 
 variable "notification_event_bus_name" {
-  description = "With notification_events_enabled: the event bus name. Empty uses <project_name>-<environment>-events."
+  description = "Name of the event bus of the platform, which every deployment creates and notification events are published to. Empty uses <project_name>-<environment>-events."
   type        = string
   default     = ""
 
@@ -620,6 +640,11 @@ variable "notification_event_source" {
   validation {
     condition     = can(regex("^[A-Za-z0-9._-]{1,256}$", var.notification_event_source)) && !startswith(var.notification_event_source, "aws.")
     error_message = "notification_event_source must be 1-256 characters of A-Z, a-z, 0-9, ., _ and -, and must not start with aws."
+  }
+
+  validation {
+    condition     = var.notification_event_source != "collaborative-ai-dlc.internal"
+    error_message = "notification_event_source must not be collaborative-ai-dlc.internal: the platform publishes its own events to the bus with that source."
   }
 }
 
@@ -681,4 +706,11 @@ variable "mcp_gateway_custom_targets" {
   }))
   default  = {}
   nullable = false
+}
+
+variable "alarm_actions" {
+  description = "Existing CloudWatch alarm-action ARNs, typically SNS topics, that every platform alarm notifies when it fires and when it recovers. [] sends no alarm notifications. yjs_scaling.alarm_actions, when set, overrides it for the Yjs worker alarm."
+  type        = list(string)
+  default     = []
+  nullable    = false
 }

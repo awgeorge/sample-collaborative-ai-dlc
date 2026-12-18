@@ -181,6 +181,15 @@ function IntentComposePageContent() {
   const configurationDisabled = draftDisabled || starting || savingGit || Boolean(executionReason);
   const displayedTitle = draft.hydrated ? draft.title : (displayedIntent?.title ?? '');
   const displayedPrompt = draft.hydrated ? draft.prompt : (displayedIntent?.prompt ?? '');
+  const validateDefinition = () => {
+    // A collaborator can change these while a save is in flight. Read the
+    // shared text again before advancing instead of using the render snapshot.
+    const title = draft.titleText?.toString() ?? displayedTitle;
+    const prompt = draft.promptText?.toString() ?? displayedPrompt;
+    if (title.trim() && prompt.trim()) return true;
+    setError('Write a title and description to continue.');
+    return false;
+  };
   const changeSource = async (issue: TrackerIssue, binding: TrackerBinding) => {
     if (
       !projectId ||
@@ -575,6 +584,7 @@ function IntentComposePageContent() {
     }
   };
   const handleStart = async () => {
+    if (!validateDefinition()) return;
     if (validationStartBlocked || gitDirty || savingGit) return;
     if (!projectId || !intentId || !draftReady || uploadProgress !== null || trackerImportBusy)
       return;
@@ -584,6 +594,7 @@ function IntentComposePageContent() {
       // Persist the last shared edits BEFORE launching — Start reads the
       // intent row, not the Yjs doc.
       await draft.flushDraft();
+      if (!validateDefinition()) return;
       if (draft.isConversationLanguageRejected()) {
         setError('Choose the output language again: the server did not accept the last one.');
         return;
@@ -647,6 +658,7 @@ function IntentComposePageContent() {
         <IntentExecutionNotice intent={displayedIntent} />
         <IntentWizardProgress
           step={wizardStep}
+          focusOnMount={routeState?.wizardStep === 1 || routeState?.wizardStep === 2}
           onStepClick={setWizardStep}
           disabled={starting || advancing || savingGit}
         />
@@ -719,6 +731,7 @@ function IntentComposePageContent() {
             {displayedIntent?.source && (
               <IntentDraftSource
                 projectId={projectId!}
+                intentId={intentId!}
                 project={project}
                 source={displayedIntent.source}
                 selectedIssue={routeState?.sourceIssue}
@@ -745,6 +758,8 @@ function IntentComposePageContent() {
               </div>
               <CollaborativeTextarea
                 id="draft-title"
+                aria-label="Title"
+                required
                 yText={draft.hydrated ? draft.titleText : undefined}
                 awareness={draft.awareness}
                 value={displayedTitle}
@@ -776,6 +791,8 @@ function IntentComposePageContent() {
               </div>
               <CollaborativeTextarea
                 id="draft-prompt"
+                aria-label="Description"
+                required
                 yText={draft.hydrated ? draft.promptText : undefined}
                 awareness={draft.awareness}
                 value={displayedPrompt}
@@ -1052,6 +1069,7 @@ function IntentComposePageContent() {
             removingAttachment={removingAttachmentId !== null}
             draftReady={draftReady}
             draftSynced={draft.synced}
+            hasTitle={Boolean(displayedTitle.trim())}
             hasDescription={Boolean(displayedPrompt.trim())}
             configurationPending={configurationPending}
             editingVersion={editingVersion}
@@ -1079,9 +1097,11 @@ function IntentComposePageContent() {
             }}
             onPrevious={() => setWizardStep(wizardStep - 1)}
             onNext={async () => {
+              setError(null);
               setAdvancing(true);
               try {
                 await draft.flushDraft();
+                if (!validateDefinition()) return;
                 setWizardStep(wizardStep + 1);
               } catch (cause) {
                 setError(cause instanceof Error ? cause.message : 'Could not save draft');

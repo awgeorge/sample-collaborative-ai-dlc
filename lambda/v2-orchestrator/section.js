@@ -76,6 +76,7 @@ import { batchGateOptions } from '../shared/workflow-decisions.js';
 import { parseChoice } from '../shared/gate-answer.js';
 import { laneSessionIdFor } from '../shared/runtime-session-ids.js';
 import { notifyGatePending } from '../shared/notification-events.js';
+import { publishGatePendingNotice } from '../shared/gate-pending-notice.js';
 import {
   GATEWAY_GRANT_RETIREMENT_FAILURE,
   GatewayGrantRetirementExhaustedError,
@@ -291,11 +292,23 @@ export const awaitEngineGate = async (
     // A gate for one unit lane (requires unitSlug) while sibling lanes keep
     // running: it never parks META, whose RUNNING status they still need.
     laneGate = false,
+    // The structured questions of a `question` gate, as the JSON string the
+    // row holds. Only the loop of a native intent passes them; a gate without
+    // them writes and broadcasts what it did before.
+    questions = null,
+    // What the agent said when it asked, where the questions hold the
+    // questions alone. Only the loop of a native intent passes it.
+    message = null,
   },
 ) => {
   const { store, broadcast, ids, runId } = toolkit;
   const { executionId, intentId, projectId } = ids;
   const humanTaskId = `eg-${name}-${runId}`;
+  // Written to the row and broadcast with the gate, when the gate has them.
+  const questionFields = {
+    ...(questions ? { questions } : {}),
+    ...(message ? { message } : {}),
+  };
   const ownsRun = async () => {
     const meta = await store.getExecution(executionId, { consistentRead: true });
     return Boolean(meta) && (!runId || !meta.orchestratorRunId || meta.orchestratorRunId === runId);
@@ -328,6 +341,7 @@ export const awaitEngineGate = async (
         kind,
         prompt,
         options,
+        ...questionFields,
         ...(laneGate ? { laneGate: true } : {}),
         ...(skipTargets ? { skipTargets } : {}),
         ...(recomposeTargets ? { recomposeTargets } : {}),
@@ -380,6 +394,7 @@ export const awaitEngineGate = async (
         kind,
         prompt,
         options,
+        ...questionFields,
         ...(skipTargets ? { skipTargets } : {}),
         ...(recomposeTargets ? { recomposeTargets } : {}),
         ...(nextStageId !== undefined ? { nextStageId } : {}),
@@ -391,17 +406,21 @@ export const awaitEngineGate = async (
     } catch {
       /* live fan-out is best-effort */
     }
-    // Notification event: a human is needed. Inside this step, so the step
-    // sequence is unchanged and a replay doesn't publish again. Never throws;
-    // does nothing without a bus.
-    await notifyGatePending(store, {
-      projectId,
-      intentId,
-      executionId,
-      humanTaskId,
-      stage: stageLabel ?? engineGateLabel(name),
-      gate: { kind, prompt },
-    });
+    // A human is needed: the notification event of the outbound feed, and the
+    // notice that gives the people who may answer their notification. Inside
+    // this step, so the step sequence is unchanged and a replay doesn't publish
+    // again. Neither throws; each does nothing without its bus.
+    await Promise.all([
+      notifyGatePending(store, {
+        projectId,
+        intentId,
+        executionId,
+        humanTaskId,
+        stage: stageLabel ?? engineGateLabel(name),
+        gate: { kind, prompt },
+      }),
+      publishGatePendingNotice({ projectId, intentId, executionId, humanTaskId }),
+    ]);
     return true;
   });
   if (opened === false) return { superseded: true };
@@ -2490,6 +2509,21 @@ export const runParallelSection = async (segment, toolkit) => {
       if (!choice && ask < HALT_REASK_LIMIT) continue;
       const retry = choice === 'retry' || choice === 'request-changes';
       await laneCtx.step(`lane-retry-decided-${tag}`, async () => {
+        // The retry is a new attempt of the stage, so its checkpoint rounds start
+        // afresh instead of sharing the failed attempt's. Done inside the step so a
+        // replay does not advance the attempt twice.
+        if (retry) {
+          const stageInstanceId = toolkit.stageInstanceIdFor(stage.stageId, slug, segment.index);
+          const row = await store.getStage(executionId, stageInstanceId, { consistentRead: true });
+          if (row?.state === 'FAILED') {
+            await store.advanceStageAttempt({
+              executionId,
+              stageInstanceId,
+              fromAttempt: Number(row.attempt ?? 0),
+              ...(runId ? { ifOrchestratorRunId: runId } : {}),
+            });
+          }
+        }
         try {
           await store.updateUnitState({
             executionId,

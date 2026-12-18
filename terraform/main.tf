@@ -1,6 +1,10 @@
 terraform {
-  # terraform_data (used for plan-time configuration guards) requires 1.4.
-  required_version = ">= 1.4"
+  # The S3 backend uses native state locking (use_lockfile, generally
+  # available in 1.11), and the tests in tests/ use override_during (1.11), so
+  # init needs 1.11. This is the minimum to deploy: running the tests needs
+  # 1.12 or later (some asserts rely on && short-circuiting).
+  # scripts/install.sh checks the same minimum.
+  required_version = ">= 1.11"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -21,6 +25,11 @@ terraform {
     docker = {
       source  = "kreuzwerker/docker"
       version = "~> 3.0"
+    }
+    # Used by modules/lambda-package; declared so that terraform test can mock it.
+    external = {
+      source  = "hashicorp/external"
+      version = ">= 1.0"
     }
   }
   backend "s3" {}
@@ -126,6 +135,16 @@ locals {
   auth_certificate_arn = var.auth_certificate_arn != "" ? var.auth_certificate_arn : var.acm_certificate_arn
 
   sso_enabled = var.auth_mode != "local"
+
+  # Tables the agents Lambda role may read and write (module.lambda puts them
+  # in the role policy); a local so tests/agents-table-access.tftest.hcl can
+  # check the list. Only the tables the Lambda reads: QUESTIONS_TABLE and
+  # AGENT_OUTPUTS_TABLE in modules/api/agents.tf. Dropping a table from this
+  # list changes only this role: the table and its data stay.
+  agents_lambda_table_arns = [
+    module.dynamodb.agent_questions_table_arn,
+    module.dynamodb.agent_outputs_table_arn
+  ]
 
   # Infrastructure mappings and connection metadata. Business roles combine this
   # read-only baseline with UI additions stored independently in DynamoDB.
@@ -383,6 +402,18 @@ module "waf" {
   project_name             = var.project_name
   environment              = var.environment
   cloudfront_origin_secret = module.frontend.cloudfront_origin_secret
+  allowed_ipv4_cidrs       = var.waf_allowed_ipv4_cidrs
+}
+
+resource "terraform_data" "waf_preconditions" {
+  input = var.waf_allowed_ipv4_cidrs
+
+  lifecycle {
+    precondition {
+      condition     = var.enable_waf || length(var.waf_allowed_ipv4_cidrs) == 0
+      error_message = "waf_allowed_ipv4_cidrs is set but enable_waf is false. The allowlist is a rule in the CloudFront web ACL: set enable_waf = true."
+    }
+  }
 }
 
 # Auth (Cognito)
@@ -583,6 +614,8 @@ module "lambda" {
   notification_event_bus_name = var.notification_event_bus_name
   notification_event_source   = var.notification_event_source
 
+  alarm_actions = var.alarm_actions
+
   iam_role_path                = var.iam_role_path
   iam_permissions_boundary_arn = var.iam_permissions_boundary_arn
 
@@ -606,13 +639,7 @@ module "lambda" {
   aidlc_custom_source_gitlab_url              = var.aidlc_custom_source_gitlab_url
   aidlc_custom_source_gitlab_token_secret_arn = var.aidlc_custom_source_gitlab_token_secret_arn
 
-  dynamodb_table_arns = [
-    module.dynamodb.sessions_table_arn,
-    module.dynamodb.notifications_table_arn,
-    module.dynamodb.agent_questions_table_arn,
-    module.dynamodb.yjs_documents_table_arn,
-    module.dynamodb.agent_outputs_table_arn
-  ]
+  dynamodb_table_arns                      = local.agents_lambda_table_arns
   kms_key_arn                              = var.kms_key_arn
   artifacts_bucket_name                    = module.s3.artifacts_bucket_name
   artifacts_bucket_arn                     = module.s3.artifacts_bucket_arn
@@ -681,6 +708,11 @@ module "lambda" {
   # Discussions feature
   discussion_locks_table_name      = module.dynamodb.discussion_locks_table_name
   discussion_locks_table_arn       = module.dynamodb.discussion_locks_table_arn
+  notification_store_table_name    = module.dynamodb.notification_store_table_name
+  notification_store_table_arn     = module.dynamodb.notification_store_table_arn
+  notification_store_stream_arn    = module.dynamodb.notification_store_stream_arn
+  notification_settings_table_name = module.dynamodb.notification_settings_table_name
+  notification_settings_table_arn  = module.dynamodb.notification_settings_table_arn
   discussion_read_state_table_name = module.dynamodb.discussion_read_state_table_name
   discussion_read_state_table_arn  = module.dynamodb.discussion_read_state_table_arn
   connections_table_name           = module.dynamodb.connections_table_name
@@ -757,6 +789,10 @@ module "api" {
   trackers_lambda_name                     = module.lambda.trackers_lambda_name
   cognito_users_lambda_invoke_arn          = module.lambda.cognito_users_lambda_invoke_arn
   cognito_users_lambda_name                = module.lambda.cognito_users_lambda_name
+  notifications_lambda_invoke_arn          = module.lambda.notifications_lambda_invoke_arn
+  notifications_lambda_name                = module.lambda.notifications_lambda_name
+  notification_settings_lambda_invoke_arn  = module.lambda.notification_settings_lambda_invoke_arn
+  notification_settings_lambda_name        = module.lambda.notification_settings_lambda_name
   agent_questions_table_name               = module.dynamodb.agent_questions_table_name
   agent_outputs_table_name                 = module.dynamodb.agent_outputs_table_name
   agents_lambda_role_arn                   = module.lambda.agents_orchestrator_role_arn
@@ -782,8 +818,18 @@ module "api" {
 }
 
 # Real-time (WebSocket)
+# Packaged here and not inside module "realtime": that module's depends_on
+# would defer these reads to apply, and the package names to after the plan.
+module "realtime_lambda_package" {
+  source     = "./modules/lambda-package"
+  for_each   = toset(["ws-connection", "ws-message", "ws-authorizer"])
+  source_dir = "lambda/${each.key}"
+}
+
 module "realtime" {
   source = "./modules/realtime"
+
+  lambda_packages = { for name, package in module.realtime_lambda_package : name => package.filename }
 
   iam_role_path                = var.iam_role_path
   iam_permissions_boundary_arn = var.iam_permissions_boundary_arn
@@ -833,7 +879,7 @@ module "yjs_server" {
   cognito_user_pool_id          = module.auth.user_pool_id
   cognito_client_id             = module.auth.user_pool_client_id
   realtime_doc_secret_param_arn = module.realtime.realtime_doc_secret_param_arn
-  scaling                       = var.yjs_scaling
+  scaling                       = local.yjs_scaling
   documents_table_name          = module.dynamodb.yjs_documents_table_name
   documents_table_arn           = module.dynamodb.yjs_documents_table_arn
   snapshots_bucket_name         = module.s3.artifacts_bucket_name

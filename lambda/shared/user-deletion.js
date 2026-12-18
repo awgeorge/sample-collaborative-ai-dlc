@@ -14,6 +14,13 @@ const subjectOf = (user) =>
 const isAccessRequest = (item) => item.pk.startsWith('SPACE#') && item.sk.startsWith('REQUEST#');
 const subjectOfAccess = (item) =>
   item.pk.startsWith('SPACE#') ? item.userId || item.requesterId : item.pk.slice('USER#'.length);
+// The hourly schedule passes the time it was due; retries keep that time, so
+// they do not count as another hourly confirmation.
+export const requireScheduledTime = (scheduledTime) => {
+  const scheduledAt = typeof scheduledTime === 'string' ? Date.parse(scheduledTime) : NaN;
+  if (!Number.isFinite(scheduledAt)) throw new Error('A valid scheduledTime is required');
+  return scheduledAt;
+};
 const fail = (message, statusCode, code, details = {}) =>
   Object.assign(new Error(message), { statusCode, code, ...details });
 
@@ -48,12 +55,16 @@ export const readUserDirectory = async (cognito, userPoolId, Filter) => {
   return users;
 };
 
+// `notificationSettings` is the notification settings library
+// (notification-settings.js): what a person chose for their notifications is
+// removed with their access.
 export const createUserDeletionService = ({
   store,
   cognito,
   userPoolId,
   g,
   ddb,
+  notificationSettings,
   logger,
   wait = sleep,
 }) => {
@@ -183,6 +194,7 @@ export const createUserDeletionService = ({
       if (await store.withdrawRequest(request.pk.slice('SPACE#'.length), userId)) requestsRemoved++;
     }
     if (requests.length) logger.info('User access requests removed', { userId, requestsRemoved });
+    await notificationSettings.deleteUserSettings(userId);
     await store.recordUserDeletion({
       userId,
       actorId,
@@ -248,8 +260,7 @@ export const createUserDeletionService = ({
 
   const cleanup = async ({ scheduledTime } = {}) => {
     if (!userPoolId) throw new Error('COGNITO_USER_POOL_ID is required');
-    const scheduledAt = typeof scheduledTime === 'string' ? Date.parse(scheduledTime) : NaN;
-    if (!Number.isFinite(scheduledAt)) throw new Error('A valid scheduledTime is required');
+    const scheduledAt = requireScheduledTime(scheduledTime);
     // Snapshot access first, then finish the directory read. A user created
     // during the directory listing is not accidentally added as a candidate.
     const access = await store.scanUserAccess(undefined, {

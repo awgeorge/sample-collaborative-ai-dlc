@@ -1,18 +1,6 @@
 import { Link, useNavigate, useParams, useLocation } from 'react-router';
-import {
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
-  Search,
-  ChevronLeft,
-  ChevronRight,
-  Settings,
-  UserRoundCog,
-  LogOut,
-} from 'lucide-react';
+import { Search, ChevronLeft, ChevronRight, Settings, UserRoundCog, LogOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { ACTIVITY_PANEL_ID } from '@/components/layout/activityPanelId';
 import { Separator } from '@/components/ui/separator';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -26,6 +14,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAuth } from '@/contexts/AuthContext';
 import { PresenceAvatars } from '@/components/domain/PresenceAvatars';
+import { NotificationBell } from '@/components/notifications/NotificationBell';
 import { type Project } from '@/services/projects';
 import { type Sprint } from '@/services/sprints';
 import {
@@ -42,21 +31,13 @@ import { prefetchHref, preloadHref } from '@/lib/routePrefetch';
 const ACCOUNT_SETTINGS = '/account/settings';
 const ADMIN = '/admin';
 
+// The header has no panel toggles: a side panel opens and closes from the grip
+// on its own edge (PanelEdgeHandle), docked or as a drawer.
 interface AppHeaderProps {
-  onToggleSidebar: () => void;
-  onToggleActivity?: () => void;
   onOpenCommand: () => void;
-  sidebarCollapsed: boolean;
-  activityPanelOpen: boolean;
 }
 
-export function AppHeader({
-  onToggleSidebar,
-  onToggleActivity,
-  onOpenCommand,
-  sidebarCollapsed,
-  activityPanelOpen,
-}: AppHeaderProps) {
+export function AppHeader({ onOpenCommand }: AppHeaderProps) {
   const { user, logout, isPlatformAdmin } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -110,31 +91,11 @@ export function AppHeader({
     : user?.username?.slice(0, 2).toUpperCase() || '??';
 
   return (
-    <header className="flex h-12 shrink-0 items-center border-b bg-background px-2 gap-1 sm:px-3 sm:gap-2">
-      {/* Sidebar toggle */}
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7"
-            onClick={onToggleSidebar}
-            aria-label="Toggle sidebar"
-            aria-expanded={!sidebarCollapsed}
-            id="sidebar-toggle"
-          >
-            {sidebarCollapsed ? (
-              <PanelLeftOpen className="h-4 w-4" />
-            ) : (
-              <PanelLeftClose className="h-4 w-4" />
-            )}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}</TooltipContent>
-      </Tooltip>
-
-      <Separator orientation="vertical" className="h-5" />
-
+    // `sticky top-0` moves nothing: the shell around the header does not
+    // scroll. It tells Safari that the header is a pinned bar. Without it, the
+    // installed web app on iOS treats the header as content scrolling under the
+    // status bar, and blurs and fades it.
+    <header className="sticky top-0 flex h-12 shrink-0 items-center border-b bg-background px-2 gap-1 sm:px-3 sm:gap-2">
       {/* Logo: the visible wordmark text names the link, so the image is decorative */}
       <Link
         to="/dashboard"
@@ -229,31 +190,10 @@ export function AppHeader({
 
       <Separator orientation="vertical" className="h-5" />
 
-      {/* Right: theme + activity toggle + user */}
+      {/* Right: theme + notifications + user */}
       <ThemeToggle />
 
-      {onToggleActivity && (params.sprintId || params.intentId) && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7"
-              onClick={onToggleActivity}
-              aria-label="Toggle activity panel"
-              aria-expanded={activityPanelOpen}
-              aria-controls={ACTIVITY_PANEL_ID}
-            >
-              {activityPanelOpen ? (
-                <PanelRightClose className="h-4 w-4" />
-              ) : (
-                <PanelRightOpen className="h-4 w-4" />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{activityPanelOpen ? 'Hide activity' : 'Show activity'}</TooltipContent>
-        </Tooltip>
-      )}
+      <NotificationBell />
 
       {/* User menu */}
       <DropdownMenu onOpenChange={(open) => open && preloadSettingsChunks()}>
@@ -333,6 +273,10 @@ function buildBreadcrumbs(
 
   if (pathname === '/my-work') {
     return [{ label: 'My work' }];
+  }
+
+  if (pathname === '/notifications') {
+    return [{ label: 'Notifications' }];
   }
 
   // Observability is a top-level page, not a child of Spaces

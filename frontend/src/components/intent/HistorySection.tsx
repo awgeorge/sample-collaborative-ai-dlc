@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import { DiscussButton } from '@/components/discussion/DiscussButton';
 import { useIntent } from '@/contexts/IntentContext';
 import { humanizeStageId } from '@/components/intent/documentHelpers';
+import { isNativeIntent } from '@/lib/nativeIntent';
 import { formatTimelineTimestamp } from '@/lib/timeAgo';
 import { formatGateAnswer } from '@/lib/gateAnswerText';
 import { focusWorkProduct } from '@/components/intent/workProductsFocus';
@@ -156,7 +157,7 @@ function CompactQuestionRow({
 }) {
   const { detail, steering, reviseGate, gateAccess, projectId, intentId } = useIntent();
   const questions = parseGateQuestions(gate.questions);
-  const answer = formatGateAnswer(gate.answer, questions);
+  const answer = formatGateAnswer(gate.answer, questions, isNativeIntent(detail?.intent));
   const superseded = gate.status === 'superseded';
   const answered = !superseded && (gate.status !== 'pending' || Boolean(gate.answeredAt));
 
@@ -237,6 +238,15 @@ function CompactQuestionRow({
 
       {expanded && (
         <div className="ml-7 mt-1 space-y-2 rounded-md border bg-card px-3 py-2">
+          {/* What the agent said when it asked, so the answer below reads against it. */}
+          {gate.message?.trim() && (
+            <div
+              data-slot="gate-message"
+              className="overflow-x-auto border-b pb-2 text-sm prose prose-sm dark:prose-invert max-w-none"
+            >
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{gate.message}</ReactMarkdown>
+            </div>
+          )}
           {questions.map((q, idx) => (
             <div key={idx} className="flex items-start gap-2">
               <div className="min-w-0 flex-1 text-sm prose prose-sm dark:prose-invert max-w-none">
@@ -408,9 +418,9 @@ function SteeringCompact({ steering }: { steering: IntentSteering[] }) {
   );
 }
 
-function parseGateQuestions(
-  raw: string | null,
-): { text?: string; options?: { label: string }[] }[] {
+type GateQuestionChoices = { text?: string; options?: { label: string; description?: string }[] };
+
+function parseGateQuestions(raw: string | null): GateQuestionChoices[] {
   try {
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];

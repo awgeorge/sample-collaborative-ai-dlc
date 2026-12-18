@@ -3,11 +3,14 @@ data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 
 locals {
-  # Outbound notification events (shared/notification-events.js): only the
-  # Lambdas that publish get the bus and permission, and only when enabled.
-  notification_event_bus_name = var.notification_events_enabled ? (
-    var.notification_event_bus_name != "" ? var.notification_event_bus_name : "${var.project_name}-${var.environment}-events"
-  ) : ""
+  # The event bus of the platform. Every deployment has it: the producers of
+  # notifications publish their requests to it (notification-ingest.tf).
+  event_bus_name = var.notification_event_bus_name != "" ? var.notification_event_bus_name : "${var.project_name}-${var.environment}-events"
+
+  # Outbound notification events (shared/notification-events.js) go to the
+  # same bus: only the Lambdas that publish get the bus and permission, and
+  # only when enabled.
+  notification_event_bus_name = var.notification_events_enabled ? local.event_bus_name : ""
   notification_event_env = var.notification_events_enabled ? {
     NOTIFICATION_EVENT_BUS    = local.notification_event_bus_name
     NOTIFICATION_EVENT_SOURCE = var.notification_event_source
@@ -32,22 +35,6 @@ locals {
   runtime_mcp_policy_env = var.runtime_mcp_credentials == "gateway_only" ? {
     RUNTIME_MCP_CREDENTIALS = "gateway_only"
   } : {}
-
-  # Lambdas that bundle code from lambda/shared/** via esbuild are packaged by
-  # the terraform-aws-modules/lambda module,
-  # which only hashes each Lambda's OWN source_path directory. A change in a
-  # bundled shared file therefore does NOT change the package hash and the Lambda
-  # is silently NOT redeployed. To fix this, we fold a hash of the entire shared
-  # tree into each affected module's `hash_extra`, so any shared-file edit forces
-  # a rebuild. Covers nested dirs (e.g. git-providers/) via the "**" glob.
-  # The bundles also embed dependencies resolved from the root lockfile, so its
-  # hash is folded in too: a dependency-only change must rebuild every package.
-  shared_dir         = "${path.module}/../../../../lambda/shared"
-  root_lockfile_hash = filesha256("${path.module}/../../../../package-lock.json")
-  shared_sources_hash = sha256(join("", concat([
-    for f in sort(fileset(local.shared_dir, "**/*.{js,mjs,cjs,json,cedar}")) :
-    filesha256("${local.shared_dir}/${f}")
-  ], [filesha256("${path.module}/../../../../scripts/package-cedar.mjs"), local.root_lockfile_hash])))
 
   # Neptune IAM resource ARN (scoped to the specific cluster only)
   neptune_resource_arn = "arn:${local.partition}:neptune-db:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:${var.neptune_cluster_resource_id}/*"
@@ -109,6 +96,10 @@ module "dynamodb_kms_runtime_access" {
     neptune_tasks          = aws_iam_role.neptune_tasks.name
     neptune_reader         = aws_iam_role.neptune_reader.name
     membership_migration   = aws_iam_role.membership_migration.name
+    notification_delivery  = aws_iam_role.notification_delivery.name
+    notification_ingest    = aws_iam_role.notification_ingest.name
+    notification_settings  = aws_iam_role.notification_settings.name
+    notifications          = aws_iam_role.notifications.name
     seed_blocks            = aws_iam_role.seed_blocks.name
     source_control         = aws_iam_role.source_control.name
     trackers               = aws_iam_role.trackers.name
@@ -200,6 +191,11 @@ resource "aws_iam_role_policy" "users" {
       local.neptune_statement,
       {
         Effect   = "Allow"
+        Action   = ["events:PutEvents"]
+        Resource = aws_cloudwatch_event_bus.notifications.arn
+      },
+      {
+        Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:Query"]
         Resource = [var.blocks_table_arn, "${var.blocks_table_arn}/index/*", var.v2_executions_table_arn]
       },
@@ -218,6 +214,15 @@ resource "aws_iam_role_policy" "users" {
         Effect   = "Allow"
         Action   = ["dynamodb:Query", "dynamodb:UpdateItem"]
         Resource = [var.source_control_bindings_table_arn]
+      },
+      {
+        # A member who is removed from a space keeps no notification record of
+        # it: the members route reads the records of that member and deletes
+        # those of the space. Nothing else of the notification store is open to
+        # this function.
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query", "dynamodb:DeleteItem"]
+        Resource = var.notification_store_table_arn
       },
     ]
   })
@@ -1326,11 +1331,16 @@ resource "aws_iam_role_policy" "source_control" {
   })
 }
 
+module "source_control_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/source-control"
+}
+
 module "source_control_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-source-control-${var.environment}"
   handler       = "index.handler"
@@ -1341,16 +1351,8 @@ module "source_control_lambda" {
   # cost per invocation.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/source-control"
-      commands = [
-        "cd ../.. && npm run build -w source-control",
-        ":zip lambda/source-control/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.source_control_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.source_control.arn
@@ -1406,7 +1408,7 @@ module "source_control_runtime_alias" {
   count = var.enable_engine_data ? 1 : 0
 
   source  = "terraform-aws-modules/lambda/aws//modules/alias"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   name             = "runtime"
   function_name    = module.source_control_lambda.lambda_function_name
@@ -1430,7 +1432,7 @@ module "source_control_runtime_alias" {
 # data only, so the alias names `$LATEST`, on every deployment alike.
 module "source_control_methodology_alias" {
   source  = "terraform-aws-modules/lambda/aws//modules/alias"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   name             = "methodology"
   function_name    = module.source_control_lambda.lambda_function_name
@@ -1581,9 +1583,14 @@ resource "aws_iam_role_policy" "credential_broker" {
   })
 }
 
+module "credential_broker_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/credential-broker"
+}
+
 module "credential_broker_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   depends_on = [aws_iam_role_policy.credential_broker, aws_iam_role_policy_attachment.credential_broker_vpc]
 
@@ -1592,16 +1599,8 @@ module "credential_broker_lambda" {
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/credential-broker"
-      commands = [
-        "cd ../.. && npm run build -w credential-broker",
-        ":zip lambda/credential-broker/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.credential_broker_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.credential_broker.arn
@@ -1679,12 +1678,17 @@ resource "aws_iam_role_policy" "credential_broker_engine_data" {
   })
 }
 
+module "credential_metadata_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/credential-metadata"
+}
+
 # Metadata-only companion to the value-redemption broker. It runs under the
 # SAME dedicated credential_broker role (the sole IAM principal with read access
 # to agent credential paths) but exposes only set-state/effective bindings.
 module "credential_metadata_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   depends_on = [aws_iam_role_policy.credential_broker, aws_iam_role_policy_attachment.credential_broker_vpc]
 
@@ -1693,16 +1697,8 @@ module "credential_metadata_lambda" {
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/credential-metadata"
-      commands = [
-        "cd ../.. && npm run build -w credential-metadata",
-        ":zip lambda/credential-metadata/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.credential_metadata_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.credential_broker.arn
@@ -1725,12 +1721,20 @@ module "credential_metadata_lambda" {
 
 }
 
+module "projects_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/projects"
+}
+
 # Projects Lambda
 module "projects_lambda" {
-  depends_on = [aws_lambda_invocation.membership_copy]
+  depends_on = [
+    aws_lambda_invocation.membership_copy,
+    aws_iam_role_policy.space_notification_settings_cleanup,
+  ]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-projects-${var.environment}"
   handler       = "index.handler"
@@ -1746,18 +1750,8 @@ module "projects_lambda" {
   # cost per invocation.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/projects"
-      commands = [
-        "cd ../.. && npm run build -w projects",
-        ":zip lambda/projects/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.projects_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_artifacts.arn
@@ -1772,6 +1766,7 @@ module "projects_lambda" {
 
     AWS_SDK_UA_APP_ID              = var.aws_sdk_ua_app_id
     ACCESS_TABLE                   = var.access_table_name
+    NOTIFICATION_SETTINGS_TABLE    = var.notification_settings_table_name
     AUDIT_TABLE                    = var.audit_table_name
     NEPTUNE_ENDPOINT               = var.neptune_endpoint
     ENVIRONMENT                    = var.environment
@@ -1824,10 +1819,17 @@ locals {
     AUDIT_TABLE                   = var.audit_table_name
     NEPTUNE_ENDPOINT              = var.neptune_endpoint
     SOURCE_CONTROL_BINDINGS_TABLE = var.source_control_bindings_table_name
+    NOTIFICATION_REQUEST_BUS      = aws_cloudwatch_event_bus.notifications.name
+    NOTIFICATION_STORE_TABLE      = var.notification_store_table_name
     ENVIRONMENT                   = var.environment
     CORS_ALLOWED_ORIGINS          = var.cors_allowed_origins
     SSO_ROLE_CONFIG               = var.sso_role_config
   }, local.notification_event_env)
+}
+
+module "users_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/users"
 }
 
 # Users Lambda
@@ -1835,7 +1837,7 @@ module "users_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy, aws_lambda_invocation.sso_claims_backfill]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-users-${var.environment}"
   handler       = "index.handler"
@@ -1846,18 +1848,8 @@ module "users_lambda" {
   # and the 128 MB default also ran at its memory limit.
   memory_size = 1024
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/users"
-      commands = [
-        "cd ../.. && npm run build -w users",
-        ":zip lambda/users/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.users_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.users.arn
@@ -1870,29 +1862,25 @@ module "users_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "sprints_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/sprints"
+}
+
 # Sprints Lambda
 module "sprints_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-sprints-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/sprints"
-      commands = [
-        "cd ../.. && npm run build -w sprints",
-        ":zip lambda/sprints/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.sprints_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -1915,6 +1903,11 @@ module "sprints_lambda" {
   }
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
+}
+
+module "requirements_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/requirements"
 }
 
 # Requirements Lambda
@@ -1922,25 +1915,15 @@ module "requirements_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-requirements-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/requirements"
-      commands = [
-        "cd ../.. && npm run build -w requirements",
-        ":zip lambda/requirements/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.requirements_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -1963,6 +1946,11 @@ module "requirements_lambda" {
   }
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
+}
+
+module "user_stories_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/user-stories"
 }
 
 # User Stories Lambda
@@ -1970,25 +1958,15 @@ module "user_stories_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-user-stories-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/user-stories"
-      commands = [
-        "cd ../.. && npm run build -w user-stories",
-        ":zip lambda/user-stories/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.user_stories_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -2013,29 +1991,25 @@ module "user_stories_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "tasks_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/tasks"
+}
+
 # Tasks Lambda
 module "tasks_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-tasks-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/tasks"
-      commands = [
-        "cd ../.. && npm run build -w tasks",
-        ":zip lambda/tasks/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.tasks_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_tasks.arn
@@ -2060,30 +2034,25 @@ module "tasks_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "code_files_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/code-files"
+}
+
 # Code Files Lambda
 module "code_files_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-code-files-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/code-files"
-      commands = [
-        "cd ../.. && npm run build -w code-files",
-        ":zip lambda/code-files/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.code_files_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -2106,6 +2075,11 @@ module "code_files_lambda" {
   }
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
+}
+
+module "reviews_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/reviews"
 }
 
 # Reviews Lambda
@@ -2113,25 +2087,15 @@ module "reviews_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-reviews-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/reviews"
-      commands = [
-        "cd ../.. && npm run build -w reviews",
-        ":zip lambda/reviews/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.reviews_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -2156,31 +2120,25 @@ module "reviews_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "questions_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/questions"
+}
+
 # Questions Lambda
 module "questions_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-questions-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/questions"
-      commands = [
-        # Anchor on the module path (absolute) instead of a relative `cd ../..`
-        # so the build does not depend on the command's working directory.
-        "cd ${abspath("${path.module}/../../../..")} && npm run build -w questions",
-        ":zip lambda/questions/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.questions_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_questions.arn
@@ -2204,29 +2162,25 @@ module "questions_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "sprint_graph_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/sprint-graph"
+}
+
 # Sprint Graph Lambda
 module "sprint_graph_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-sprint-graph-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/sprint-graph"
-      commands = [
-        "cd ../.. && npm run build -w sprint-graph",
-        ":zip lambda/sprint-graph/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.sprint_graph_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -2249,6 +2203,11 @@ module "sprint_graph_lambda" {
   }
 
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
+}
+
+module "general_info_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/general-info"
 }
 
 # General Info Lambda
@@ -2256,25 +2215,15 @@ module "general_info_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-general-info-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/general-info"
-      commands = [
-        "cd ../.. && npm run build -w general-info",
-        ":zip lambda/general-info/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.general_info_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -2299,28 +2248,23 @@ module "general_info_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "github_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/github"
+}
+
 # GitHub Lambda
 module "github_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-github-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/github"
-      commands = [
-        "cd ../.. && npm run build -w github-lambda",
-        ":zip lambda/github/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.github_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.github_connector.arn
@@ -2412,10 +2356,15 @@ resource "aws_iam_role_policy" "gitlab_connector" {
   })
 }
 
+module "gitlab_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/gitlab"
+}
+
 # GitLab Lambda
 module "gitlab_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-gitlab-${var.environment}"
   handler       = "index.handler"
@@ -2425,18 +2374,8 @@ module "gitlab_lambda" {
   # once; the 128 MB default already peaks at ~120 MB on one page.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/gitlab"
-      commands = [
-        "cd ../.. && npm run build -w gitlab-lambda",
-        ":zip lambda/gitlab/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.gitlab_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.gitlab_connector.arn
@@ -2527,28 +2466,23 @@ resource "aws_iam_role_policy" "bitbucket_connector" {
   })
 }
 
+module "bitbucket_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/bitbucket"
+}
+
 # Bitbucket Lambda
 module "bitbucket_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-bitbucket-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/bitbucket"
-      commands = [
-        "cd ../.. && npm run build -w bitbucket-lambda",
-        ":zip lambda/bitbucket/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.bitbucket_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.bitbucket_connector.arn
@@ -2633,28 +2567,23 @@ resource "aws_iam_role_policy" "azure_devops_connector" {
   })
 }
 
+module "azure_devops_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/azure-devops"
+}
+
 # Azure Repos Lambda
 module "azure_devops_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-azure-devops-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/azure-devops"
-      commands = [
-        "cd ../.. && npm run build -w azure-devops-lambda",
-        ":zip lambda/azure-devops/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.azure_devops_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.azure_devops_connector.arn
@@ -2748,29 +2677,24 @@ locals {
   ])
 }
 
+module "codecommit_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/codecommit"
+}
+
 # CodeCommit Lambda
 module "codecommit_lambda" {
   #checkov:skip=CKV_TF_1:Terraform Registry module follows the repository-wide version constraint.
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-codecommit-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/codecommit"
-      commands = [
-        "cd ../.. && npm run build -w codecommit-lambda",
-        ":zip lambda/codecommit/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.codecommit_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.codecommit_connector.arn
@@ -2795,13 +2719,18 @@ module "codecommit_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "trackers_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/trackers"
+}
+
 # Trackers Lambda — provider-agnostic tracker integration. Git-backed providers
 # delegate issue operations to the project source-control service.
 module "trackers_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-trackers-${var.environment}"
   handler       = "index.handler"
@@ -2811,18 +2740,8 @@ module "trackers_lambda" {
   # CPU scales with memory.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/trackers"
-      commands = [
-        "cd ../.. && npm run build -w trackers",
-        ":zip lambda/trackers/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.trackers_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.trackers.arn
@@ -2889,29 +2808,25 @@ resource "aws_lambda_permission" "tracker_delivery_reconciler" {
   source_arn    = aws_cloudwatch_event_rule.tracker_delivery_reconciler.arn
 }
 
+module "timeline_events_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/timeline-events"
+}
+
 # Timeline Events Lambda
 module "timeline_events_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-timeline-events-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/timeline-events"
-      commands = [
-        "cd ../.. && npm run build -w timeline-events",
-        ":zip lambda/timeline-events/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.timeline_events_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -3006,13 +2921,31 @@ resource "aws_iam_role_policy" "discussions" {
         Resource = ["${var.discussion_read_state_table_arn}", "${var.connections_table_arn}/index/*"]
       },
       {
+        # Notifications of discussion messages are published to the event bus
+        # of the platform as notification requests. The function does not reach
+        # the notification store or the notification settings: the writer on
+        # the bus does (notification-ingest.tf).
+        Effect   = "Allow"
+        Action   = ["events:PutEvents"]
+        Resource = aws_cloudwatch_event_bus.notifications.arn
+      },
+      {
+        # The recovery pass reads the markers that are due.
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = "${var.discussion_locks_table_arn}/index/pending-notifications"
+      },
+      {
         Effect   = "Allow"
         Action   = ["execute-api:ManageConnections"]
         Resource = "${var.websocket_execution_arn}/*"
       },
       {
+        # InvokeAgentRuntime: discussion assist and its runtime qualification.
+        # StopRuntimeSession: end the qualification probe's session once it
+        # answered (shared/runtime-session.js withDisposableSession).
         Effect = "Allow"
-        Action = ["bedrock-agentcore:InvokeAgentRuntime"]
+        Action = ["bedrock-agentcore:InvokeAgentRuntime", "bedrock-agentcore:StopRuntimeSession"]
         Resource = [
           var.agentcore_runtime_arn,
           "${var.agentcore_runtime_arn}/*",
@@ -3097,12 +3030,17 @@ resource "aws_iam_role_policy" "discussion_attachment_deletion" {
   })
 }
 
+module "discussions_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/discussions"
+}
+
 # Discussions Lambda
 module "discussions_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-discussions-${var.environment}"
   handler       = "index.handler"
@@ -3112,16 +3050,8 @@ module "discussions_lambda" {
   # CPU scales with memory.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/discussions"
-      commands = [
-        "cd ../.. && npm run build -w discussions",
-        ":zip lambda/discussions/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.discussions_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.discussions.arn
@@ -3144,6 +3074,7 @@ module "discussions_lambda" {
     REALTIME_SECRET_PARAM               = var.realtime_doc_secret_param_name
     LOCKS_TABLE                         = var.discussion_locks_table_name
     READ_STATE_TABLE                    = var.discussion_read_state_table_name
+    NOTIFICATION_REQUEST_BUS            = aws_cloudwatch_event_bus.notifications.name
     ARTIFACTS_BUCKET                    = var.artifacts_bucket_name
     V2_PROCESS_TABLE                    = var.v2_executions_table_name
     CONNECTIONS_TABLE                   = var.connections_table_name
@@ -3207,6 +3138,8 @@ resource "aws_cloudwatch_metric_alarm" "discussion_attachment_cleanup_errors" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
 }
 
 resource "aws_cloudwatch_metric_alarm" "discussion_attachment_cleanup_missed" {
@@ -3220,6 +3153,63 @@ resource "aws_cloudwatch_metric_alarm" "discussion_attachment_cleanup_missed" {
   threshold           = 1
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
+}
+
+# This pass publishes the discussion notifications that no post request
+# publishes (lambda/discussions/notifications.js): those of a Quorum answer,
+# those of a post that ended before it published, and the requests that take
+# the text of a redacted message out of the notification records. A pass
+# that fails is not retried: the next one starts a minute later.
+resource "aws_cloudwatch_event_rule" "discussion_notification_recovery" {
+  name                = "${var.project_name}-discussion-notifications-${var.environment}"
+  schedule_expression = "rate(1 minute)"
+}
+
+resource "aws_cloudwatch_event_target" "discussion_notification_recovery" {
+  rule  = aws_cloudwatch_event_rule.discussion_notification_recovery.name
+  arn   = module.discussions_lambda.lambda_function_arn
+  input = jsonencode({ source = "discussion-notification-recovery" })
+  retry_policy {
+    maximum_event_age_in_seconds = 60
+    maximum_retry_attempts       = 0
+  }
+}
+
+resource "aws_lambda_permission" "discussion_notification_recovery" {
+  statement_id  = "AllowDiscussionNotificationRecovery"
+  action        = "lambda:InvokeFunction"
+  function_name = module.discussions_lambda.lambda_function_name
+  principal     = "events.${local.dns_suffix}"
+  source_arn    = aws_cloudwatch_event_rule.discussion_notification_recovery.arn
+}
+
+resource "aws_cloudwatch_log_metric_filter" "discussion_notification_recovery_completed" {
+  name           = "DiscussionNotificationRecoveryCompleted"
+  log_group_name = module.discussions_lambda.lambda_cloudwatch_log_group_name
+  pattern        = "{ $.event = \"DiscussionNotificationRecoveryCompleted\" }"
+  metric_transformation {
+    name      = "Completed"
+    namespace = "${var.project_name}/DiscussionNotificationRecovery/${var.environment}"
+    value     = "1"
+    unit      = "Count"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "discussion_notification_recovery_missed" {
+  alarm_name          = "${var.project_name}-discussion-notifications-missed-${var.environment}"
+  alarm_description   = "No completed discussion notification recovery pass for 15 minutes: the notifications of Quorum answers and of posts that ended before they published are not being published, and the text of a redacted message is not taken out of the notification records the redact request did not reach. Check the scheduled target and the discussions Lambda logs for DiscussionNotificationRecoveryFailed."
+  namespace           = "${var.project_name}/DiscussionNotificationRecovery/${var.environment}"
+  metric_name         = "Completed"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 3
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = var.alarm_actions
+  ok_actions          = var.alarm_actions
 }
 
 locals {
@@ -3238,13 +3228,19 @@ locals {
     SSO_ROLE_CONFIG               = var.sso_role_config
     ACCESS_TABLE                  = var.access_table_name
     AUDIT_TABLE                   = var.audit_table_name
+    NOTIFICATION_SETTINGS_TABLE   = var.notification_settings_table_name
   }
+}
+
+module "cognito_users_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/cognito-users"
 }
 
 # Cognito Users Lambda (lists users from Cognito)
 module "cognito_users_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-cognito-users-${var.environment}"
   description   = "Cognito user directory, platform-admin roles and account deletion"
@@ -3252,18 +3248,8 @@ module "cognito_users_lambda" {
   runtime       = "nodejs24.x"
   timeout       = 25
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/cognito-users"
-      commands = [
-        "cd ../.. && npm run build -w cognito-users-lambda",
-        ":zip lambda/cognito-users/.build",
-      ]
-    }
-  ]
-
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.cognito_users_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.cognito_reader.arn
@@ -3286,27 +3272,23 @@ module "cognito_users_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "purge_neptune_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/purge-neptune"
+}
+
 # Purge Neptune Lambda (admin utility, invoked directly via CLI)
 module "purge_neptune_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-purge-neptune-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 60
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/purge-neptune"
-      commands = [
-        "cd ../.. && npm run build -w purge-neptune",
-        ":zip lambda/purge-neptune/.build",
-      ]
-    }
-  ]
-  # Bundles npm dependencies only; rebuild when the root lockfile changes.
-  hash_extra = local.root_lockfile_hash
+  create_package         = false
+  local_existing_package = module.purge_neptune_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -3329,6 +3311,11 @@ module "purge_neptune_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "migrate_tracker_fields_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/migrate-tracker-fields"
+}
+
 # Tracker-fields migration Lambda (admin one-shot, invoked directly via CLI).
 # Backfills the polymorphic tracker_* properties on Sprint vertices and the
 # synthetic HAS_TRACKER edges on legacy issue-integration Projects (issue
@@ -3336,24 +3323,15 @@ module "purge_neptune_lambda" {
 # deployed permanently — OSS forks are on their own upgrade timelines.
 module "migrate_tracker_fields_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-migrate-tracker-fields-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 300
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/migrate-tracker-fields"
-      commands = [
-        "cd ../.. && npm run build -w migrate-tracker-fields",
-        ":zip lambda/migrate-tracker-fields/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.migrate_tracker_fields_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
@@ -3375,29 +3353,25 @@ module "migrate_tracker_fields_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "building_blocks_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/building-blocks"
+}
+
 # Building Blocks Lambda — CRUD over the reusable-block library. DynamoDB + S3
 # only. Generic over all block types; block metadata lives in
 # the blocks table, bodies/scripts in the artifacts bucket under blocks/.
 module "building_blocks_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-building-blocks-${var.environment}"
   handler       = "index.handler"
   runtime       = "nodejs24.x"
   timeout       = 30
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/building-blocks"
-      commands = [
-        "cd ../.. && npm run build -w building-blocks",
-        ":zip lambda/building-blocks/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.building_blocks_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.blocks.arn
@@ -3423,6 +3397,11 @@ module "building_blocks_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "seed_blocks_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/seed-blocks"
+}
+
 # Seed-blocks Lambda (admin one-shot, invoked directly via CLI). Writes the
 # SYSTEM baseline library blocks into the blocks table + artifacts bucket.
 # Idempotent (attribute_not_exists guard); supports {dryRun:true}. Mirrors the
@@ -3431,7 +3410,7 @@ module "building_blocks_lambda" {
 # Stays deployed permanently — OSS forks are on their own upgrade timelines.
 module "seed_blocks_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-seed-blocks-${var.environment}"
   handler       = "index.handler"
@@ -3439,17 +3418,8 @@ module "seed_blocks_lambda" {
   timeout       = 300
   memory_size   = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/seed-blocks"
-      commands = [
-        "cd ../.. && npm run build -w seed-blocks",
-        ":zip lambda/seed-blocks/.build",
-      ]
-    }
-  ]
-  # Force a rebuild when bundled lambda/shared/** changes (see local above).
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.seed_blocks_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.seed_blocks.arn
@@ -3479,6 +3449,11 @@ module "seed_blocks_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "workflows_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/workflows"
+}
+
 # Workflows Lambda — composition over the block library: a workflow references
 # and arranges library blocks (grouping tree + skill placements + scope/
 # guardrail refs). Workflows share the blocks table (WF#… partitions) and the
@@ -3489,7 +3464,7 @@ module "seed_blocks_lambda" {
 # building-blocks API (issue #482).
 module "workflows_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-workflows-${var.environment}"
   handler       = "index.handler"
@@ -3500,17 +3475,8 @@ module "workflows_lambda" {
   # cost per invocation.
   memory_size = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/workflows"
-      commands = [
-        "cd ../.. && npm run build -w workflows",
-        ":zip lambda/workflows/.build",
-      ]
-    }
-  ]
-
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.workflows_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.workflows.arn
@@ -3885,6 +3851,9 @@ locals {
     # edit lifecycle) on the intent channel — lambda/shared/ws-fanout.js.
     CONNECTIONS_TABLE  = var.connections_table_name
     WEBSOCKET_ENDPOINT = var.websocket_api_endpoint_https
+    # The notification requests of a gate that waits for a person go to the
+    # event bus of the platform (gate-notifications.tf).
+    NOTIFICATION_REQUEST_BUS = aws_cloudwatch_event_bus.notifications.name
     # Qualified name (function:alias) — durable functions reject $LATEST invokes.
     V2_ORCHESTRATOR_FUNCTION          = "${module.v2_orchestrator_lambda.lambda_function_name}:${module.v2_orchestrator_alias.lambda_alias_name}"
     SOURCE_CONTROL_FUNCTION           = module.source_control_lambda.lambda_function_name
@@ -3896,11 +3865,16 @@ locals {
   } : {}, local.runtime_mcp_policy_env)
 }
 
+module "intents_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/intents"
+}
+
 module "intents_lambda" {
   depends_on = [aws_lambda_invocation.membership_copy]
 
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-intents-${var.environment}"
   handler       = "index.handler"
@@ -3908,16 +3882,8 @@ module "intents_lambda" {
   timeout       = 120
   memory_size   = 512
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/intents"
-      commands = [
-        "cd ../.. && npm run build -w intents",
-        ":zip lambda/intents/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.intents_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.intents.arn
@@ -3930,6 +3896,11 @@ module "intents_lambda" {
   cloudwatch_logs_retention_in_days = var.environment == "prod" ? 30 : 7
 }
 
+module "intent_pin_lookup_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/intent-pin-lookup"
+}
+
 # Intent pin lookup — the one read the workflows Lambda cannot do itself.
 # Workflows holds no Neptune permission, so it cannot query Neptune to check
 # that the caller is a member of an existing intent's project. This function is
@@ -3937,7 +3908,7 @@ module "intents_lambda" {
 # methodology coordinates (issue #482).
 module "intent_pin_lookup_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-intent-pin-lookup-${var.environment}"
   handler       = "index.handler"
@@ -3945,17 +3916,8 @@ module "intent_pin_lookup_lambda" {
   timeout       = 15
   memory_size   = 256
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/intent-pin-lookup"
-      commands = [
-        "cd ../.. && npm run build -w intent-pin-lookup",
-        ":zip lambda/intent-pin-lookup/.build",
-      ]
-    }
-  ]
-
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.intent_pin_lookup_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.intent_pin_lookup.arn
@@ -4035,7 +3997,11 @@ resource "aws_sqs_queue_policy" "intents_attachment_events_dlq" {
       Resource  = aws_sqs_queue.intents_attachment_events_dlq.arn
       Condition = {
         ArnEquals = {
-          "aws:SourceArn" = aws_cloudwatch_event_rule.intents_attachment_created.arn
+          "aws:SourceArn" = [
+            aws_cloudwatch_event_rule.intents_attachment_created.arn,
+            # Gate notices the bus could not hand over (gate-notifications.tf).
+            aws_cloudwatch_event_rule.gate_notifications.arn,
+          ]
         }
       }
       }, {
@@ -4197,14 +4163,27 @@ resource "aws_iam_role_policy" "v2_orchestrator" {
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]
         Resource = var.agent_credential_grant_secret_param_arn
+      },
+      {
+        # Native-execution flag (shared/native-execution.js): read before every
+        # turn of a native intent, so that no new turn starts once the flag is
+        # switched off. The parameter is not managed here; unset means off.
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = ["arn:${local.partition}:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/${var.environment}/native-execution"]
       }
     ]
   })
 }
 
+module "v2_orchestrator_package" {
+  source     = "../../lambda-package"
+  source_dir = "lambda/v2-orchestrator"
+}
+
 module "v2_orchestrator_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   function_name = "${var.project_name}-v2-orchestrator-${var.environment}"
   handler       = "index.lambdaHandler"
@@ -4228,16 +4207,8 @@ module "v2_orchestrator_lambda" {
   # Durable functions only support structured (JSON) CloudWatch logs.
   logging_log_format = "JSON"
 
-  source_path = [
-    {
-      path = "${path.module}/../../../../lambda/v2-orchestrator"
-      commands = [
-        "cd ../.. && npm run build -w v2-orchestrator",
-        ":zip lambda/v2-orchestrator/.build",
-      ]
-    }
-  ]
-  hash_extra = local.shared_sources_hash
+  create_package         = false
+  local_existing_package = module.v2_orchestrator_package.filename
 
   create_role = false
   lambda_role = aws_iam_role.v2_orchestrator.arn
@@ -4260,6 +4231,9 @@ module "v2_orchestrator_lambda" {
     AGENTCORE_RUNTIME_ARN               = var.agentcore_runtime_arn
     SOURCE_CONTROL_FUNCTION             = module.source_control_lambda.lambda_function_name
     AGENT_CREDENTIAL_GRANT_SECRET_PARAM = var.agent_credential_grant_secret_param_name
+    # Where the native-execution flag lives; the loop of a native intent reads
+    # it before every turn (lambda/v2-orchestrator/native.js).
+    AGENT_SETTINGS_SSM_PREFIX = "/${var.project_name}/${var.environment}"
     # Live realtime fan-out (lambda/shared/ws-fanout.js) — the orchestrator emits
     # execution/workspace lifecycle events on the intent:<id> channel itself, since
     # it is the only component that owns those transitions (the runtime broadcasts
@@ -4269,6 +4243,9 @@ module "v2_orchestrator_lambda" {
     DURABLE_EXECUTION_TIMEOUT_SECONDS    = "31622400"
     DURABLE_GATE_DEADLINE_MARGIN_SECONDS = "300"
     PR_TITLE_TRACKER_KEY                 = tostring(var.pr_title_tracker_key)
+    # The notice of a gate that waits for a person goes to the event bus of
+    # the platform (gate-notifications.tf).
+    NOTIFICATION_REQUEST_BUS = aws_cloudwatch_event_bus.notifications.name
     },
     var.enable_mcp_gateway ? {
       GATEWAY_GRANT_KEY_ID           = var.gateway_grant_key_arn
@@ -4291,7 +4268,7 @@ module "v2_orchestrator_lambda" {
 # version it invokes tracks each deploy without the caller hardcoding a number.
 module "v2_orchestrator_alias" {
   source  = "terraform-aws-modules/lambda/aws//modules/alias"
-  version = "~> 8.0"
+  version = "8.13.4"
 
   name             = "live"
   function_name    = module.v2_orchestrator_lambda.lambda_function_name
@@ -4348,12 +4325,23 @@ resource "aws_iam_role_policy" "gateway_grant_signers" {
 }
 
 # -----------------------------------------------------------------------------
-# Outbound notification events (optional): the bus integrations subscribe to,
-# and permission for the publishing Lambdas to put events on it.
+# The event bus of the platform. The producers of notifications publish their
+# requests to it, and a rule hands them to the writer of the notification
+# store (notification-ingest.tf).
+#
+# Outbound notification events (optional) go to the same bus, where
+# integrations put their own rules: the publishing Lambdas get permission to
+# put events on it when they are enabled.
 # -----------------------------------------------------------------------------
 resource "aws_cloudwatch_event_bus" "notifications" {
-  count = var.notification_events_enabled ? 1 : 0
-  name  = local.notification_event_bus_name
+  name = local.event_bus_name
+}
+
+# The bus existed with notification_events_enabled only. A deployment that
+# applied it holds the bus under the counted address.
+moved {
+  from = aws_cloudwatch_event_bus.notifications[0]
+  to   = aws_cloudwatch_event_bus.notifications
 }
 
 resource "aws_iam_role_policy" "notification_events" {
@@ -4365,7 +4353,7 @@ resource "aws_iam_role_policy" "notification_events" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["events:PutEvents"]
-      Resource = aws_cloudwatch_event_bus.notifications[0].arn
+      Resource = aws_cloudwatch_event_bus.notifications.arn
     }]
   })
 }

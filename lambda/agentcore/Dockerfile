@@ -7,7 +7,7 @@
 #
 # Build context is the repo `lambda/` dir (so the image can COPY both the
 # agentcore package and the shared/ helpers it imports via ../shared).
-FROM public.ecr.aws/docker/library/node:24.22.3-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+FROM public.ecr.aws/docker/library/node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 
 # Security updates first: the pinned base can lag Debian's security fixes.
 # Base tools: git (workspace checkout), curl/unzip/xz (CLI and managed-tool
@@ -133,10 +133,11 @@ RUN install -d -o node -g node -m 0755 \
     /mnt/workspace \
     /home/node/.codex-runs
 
-# Install the agentcore package deps (its own package.json — isolated).
-COPY --chown=node:node --chmod=0644 agentcore/package.json /opt/agentcore/package.json
+# Install the agentcore package deps (its own package.json — isolated) from
+# its own lockfile, so a rebuild of the same tag gets the same dependencies.
+COPY --chown=node:node --chmod=0644 agentcore/package.json agentcore/package-lock.json /opt/agentcore/
 RUN cd /opt/agentcore \
-    && npm install --omit=dev \
+    && npm ci --omit=dev \
     && npm cache clean --force
 
 # App code: the agentcore package + the shared/ helpers it imports via ../shared.

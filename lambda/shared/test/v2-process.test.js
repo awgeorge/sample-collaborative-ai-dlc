@@ -489,6 +489,39 @@ describe('stage attempt ownership transactions', () => {
       ),
     ).toBe(false);
   });
+  it('keeps what the agent said beside the questions of a gate, and writes nothing of it for any other gate', async () => {
+    const { ddb, store } = setup();
+    const gateOf = (humanTaskId) =>
+      ddb.send.mock.calls
+        .map(([cmd]) => cmd.input?.TransactItems?.[0]?.Put?.Item)
+        .find((item) => item?.humanTaskId === humanTaskId);
+    const questions = JSON.stringify([{ text: 'Which plan?', type: 'single', options: [] }]);
+
+    const created = await store.createHumanTask({
+      executionId: 'e1',
+      humanTaskId: 'eg-with',
+      orchestratorRunId: 'run1',
+      kind: 'question',
+      questions,
+      message: '# Requirements are captured\n\nThree points decide the design.',
+    });
+    expect(created.message).toBe('# Requirements are captured\n\nThree points decide the design.');
+    expect(gateOf('eg-with')).toMatchObject({
+      kind: 'question',
+      questions,
+      message: '# Requirements are captured\n\nThree points decide the design.',
+    });
+
+    await store.createHumanTask({
+      executionId: 'e1',
+      humanTaskId: 'eg-without',
+      orchestratorRunId: 'run1',
+      kind: 'question',
+      questions,
+    });
+    expect(gateOf('eg-without')).toMatchObject({ kind: 'question', questions });
+    expect(gateOf('eg-without')).not.toHaveProperty('message');
+  });
   it('creates a lane gate under the run check without parking META', async () => {
     const { ddb, store } = setup();
     await store.createHumanTask({
@@ -1176,6 +1209,101 @@ describe('createProcessStore', () => {
     expect(input.ExpressionAttributeValues[':wait']).toBe(12_000);
   });
 
+  it('advanceStageAttempt moves a FAILED stage to the next attempt and zeroes its repair counters', async () => {
+    ddb.on(UpdateCommand).resolves({});
+    const next = await store.advanceStageAttempt({
+      executionId: 'e1',
+      stageInstanceId: 'si-1',
+      fromAttempt: 2,
+    });
+    expect(next).toBe(3);
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.Key).toEqual(stageKey('e1', 'si-1'));
+    expect(input.UpdateExpression).toContain('attempt = :next');
+    expect(input.UpdateExpression).toContain('summaryRepairAttempts = :zero');
+    expect(input.UpdateExpression).toContain('planApprovalRepairAttempts = :zero');
+    // The row stays FAILED with its session, commits and error for the retry to read.
+    expect(input.UpdateExpression).not.toContain('#state =');
+    expect(input.UpdateExpression).not.toContain('cliSessionId');
+    expect(input.UpdateExpression).not.toContain('pendingCodeCommitRefs');
+    expect(input.UpdateExpression).not.toContain('runtimeError');
+    expect(input.ConditionExpression).toBe(
+      'attribute_exists(pk) AND #state = :failed AND attempt = :from',
+    );
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ':next': 3,
+      ':from': 2,
+      ':failed': 'FAILED',
+      ':zero': 0,
+    });
+  });
+
+  it('advanceStageAttempt advances a first attempt that has no attempt field to 1', async () => {
+    ddb.on(UpdateCommand).resolves({});
+    expect(
+      await store.advanceStageAttempt({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        fromAttempt: 0,
+      }),
+    ).toBe(1);
+    const input = ddb.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.ConditionExpression).toContain('attribute_not_exists(attempt) OR attempt = :from');
+  });
+
+  it('advanceStageAttempt returns null when the row moved on', async () => {
+    ddb
+      .on(UpdateCommand)
+      .rejects(Object.assign(new Error('no'), { name: 'ConditionalCheckFailedException' }));
+    expect(
+      await store.advanceStageAttempt({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        fromAttempt: 2,
+      }),
+    ).toBeNull();
+  });
+
+  it('advanceStageAttempt checks run ownership in the same transaction', async () => {
+    ddb.on(TransactWriteCommand).resolves({});
+    ddb.on(GetCommand).resolves({ Item: { attempt: 3, state: 'FAILED' } });
+    expect(
+      await store.advanceStageAttempt({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        fromAttempt: 2,
+        ifOrchestratorRunId: 'run-1',
+      }),
+    ).toBe(3);
+    expect(ddb.commandCalls(UpdateCommand)).toHaveLength(0);
+    const items = ddb.commandCalls(TransactWriteCommand)[0].args[0].input.TransactItems;
+    expect(
+      items.some((item) => item.ConditionCheck?.ExpressionAttributeValues?.[':run'] === 'run-1'),
+    ).toBe(true);
+    expect(items.find((item) => item.Update)?.Update.ExpressionAttributeValues[':next']).toBe(3);
+  });
+
+  it('advanceStageAttempt returns null when the run no longer owns the execution', async () => {
+    ddb
+      .on(TransactWriteCommand)
+      .rejects(Object.assign(new Error('no'), { name: 'TransactionCanceledException' }));
+    expect(
+      await store.advanceStageAttempt({
+        executionId: 'e1',
+        stageInstanceId: 'si-1',
+        fromAttempt: 2,
+        ifOrchestratorRunId: 'run-1',
+      }),
+    ).toBeNull();
+  });
+
+  it('advanceStageAttempt rethrows an unexpected failure', async () => {
+    ddb.on(UpdateCommand).rejects(new Error('throttled'));
+    await expect(
+      store.advanceStageAttempt({ executionId: 'e1', stageInstanceId: 'si-1', fromAttempt: 2 }),
+    ).rejects.toThrow('throttled');
+  });
+
   it('resetStageRow clears the wait accounting for the next attempt', async () => {
     ddb.on(GetCommand).resolves({ Item: { attempt: 0, waitMs: 9000, parkedAt: 'T' } });
     ddb.on(UpdateCommand).resolves({ Attributes: {} });
@@ -1772,6 +1900,104 @@ describe('createProcessStore', () => {
         callbackOwner: 'stage:si-1',
       }),
     ).resolves.toBeNull();
+  });
+});
+
+describe('listRecentProjectExecutionSummaries', () => {
+  const row = (id, startedAt, extra = {}) => ({
+    intentId: id,
+    executionId: id,
+    startedAt,
+    ...extra,
+  });
+  const setup = (read) => {
+    const ddb = { send: vi.fn(({ input }) => read(input)) };
+    return { ddb, store: createProcessStore({ ddb, tableName: 't' }) };
+  };
+
+  it('selects the latest 200 across statuses, with bounded projected reads', async () => {
+    const drafts = Array.from({ length: 205 }, (_, i) =>
+      row(`draft-${i}`, new Date(Date.UTC(2026, 11, 10, 0, 205 - i)).toISOString()),
+    );
+    const { ddb, store } = setup(async (input) => ({
+      Items: input.ExpressionAttributeValues[':sk'].includes('DRAFT')
+        ? drafts.slice(0, input.Limit)
+        : [row(input.ExpressionAttributeValues[':sk'], '2025-01-01T00:00:00.000Z')],
+      // Even if more history exists, stop once the per-status limit is reached.
+      ...(input.ExpressionAttributeValues[':sk'].includes('DRAFT')
+        ? { LastEvaluatedKey: { pk: 'older', sk: 'META' } }
+        : {}),
+    }));
+    const result = await store.listRecentProjectExecutionSummaries({ projectId: 'p1' });
+    expect(result.complete).toBe(true);
+    expect(result.items.map((item) => item.intentId)).toEqual(
+      drafts.slice(0, 200).map((item) => item.intentId),
+    );
+    expect(ddb.send).toHaveBeenCalledTimes(7);
+    for (const [{ input }] of ddb.send.mock.calls) {
+      expect(input).toMatchObject({
+        IndexName: 'GSI1',
+        Limit: 200,
+        ScanIndexForward: false,
+        ExpressionAttributeValues: { ':pk': 'PROJECT#p1' },
+      });
+      expect(Object.values(input.ExpressionAttributeNames)).not.toContain('prompt');
+      expect(Object.values(input.ExpressionAttributeNames)).not.toContain('attachments');
+    }
+  });
+
+  it('keeps earlier pages and other statuses when a later page fails', async () => {
+    const known = row('known', '2026-12-10', { source: { resourceId: 'ISSUE-1' } });
+    const other = row('draft', '2026-12-09');
+    const cursor = { pk: 'known', sk: 'META' };
+    const { ddb, store } = setup(async (input) => {
+      if (input.ExpressionAttributeValues[':sk'] === 'STATUS#DRAFT#') return { Items: [other] };
+      if (input.ExpressionAttributeValues[':sk'] !== 'STATUS#RUNNING#') return { Items: [] };
+      if (input.ExclusiveStartKey) throw new Error('Later page unavailable');
+      return { Items: [known], LastEvaluatedKey: cursor };
+    });
+    expect(await store.listRecentProjectExecutionSummaries({ projectId: 'p1' })).toEqual({
+      items: [known, other],
+      complete: false,
+    });
+    const continued = ddb.send.mock.calls.find(([command]) => command.input.ExclusiveStartKey);
+    expect(continued[0].input).toMatchObject({ Limit: 199, ExclusiveStartKey: cursor });
+  });
+
+  it('returns an empty partial result when every status read fails', async () => {
+    const { store } = setup(async () => {
+      throw new Error('Unavailable');
+    });
+    expect(await store.listRecentProjectExecutionSummaries({ projectId: 'p1' })).toEqual({
+      items: [],
+      complete: false,
+    });
+  });
+
+  it('keeps the newest version when status and source changes repeat an intent', async () => {
+    const old = row('same', '2026-12-01', {
+      status: 'DRAFT',
+      updatedAt: '2026-12-01',
+      source: { resourceId: 'OLD' },
+    });
+    const current = {
+      ...old,
+      status: 'RUNNING',
+      updatedAt: '2026-12-02',
+      source: { resourceId: 'NEW' },
+    };
+    const { store } = setup(async (input) => ({
+      Items:
+        input.ExpressionAttributeValues[':sk'] === 'STATUS#DRAFT#'
+          ? [old]
+          : input.ExpressionAttributeValues[':sk'] === 'STATUS#RUNNING#'
+            ? [current]
+            : [],
+    }));
+    expect(await store.listRecentProjectExecutionSummaries({ projectId: 'p1' })).toEqual({
+      items: [current],
+      complete: true,
+    });
   });
 });
 
@@ -4066,6 +4292,138 @@ describe('createProcessStore — native workspace record', () => {
         ...conversation,
         updatedAt: PREPARED,
       });
+    });
+  });
+
+  // Start captures the methodology of the space onto the row, as it captures
+  // the sandbox policy: in the conditional first launch, and its rollback
+  // takes it off again.
+  describe('the methodology an intent is started with', () => {
+    const DEFAULT = { id: 'aidlc', settings: null };
+    const FORK = {
+      id: 'aidlc',
+      settings: { provider: 'github', repository: 'acme/aidlc-fork', ref: 'v3', plugins: [] },
+    };
+    const draft = (executionId) =>
+      store.createExecution({ ...native(executionId), status: 'DRAFT' });
+    const launch = (executionId, nativeMethodology, more = {}) =>
+      store.updateExecution({
+        executionId,
+        projectId: 'p1',
+        status: 'CREATED',
+        fromStatus: 'DRAFT',
+        nativeMethodology,
+        ...more,
+      });
+    const rollBack = (executionId, more = {}) =>
+      store.updateExecution({
+        executionId,
+        projectId: 'p1',
+        status: 'DRAFT',
+        fromStatus: 'CREATED',
+        nativeMethodology: null,
+        ...more,
+      });
+
+    it.each([
+      ['the default of the methodology', DEFAULT],
+      ['settings of the space', FORK],
+    ])('captures %s in the first launch and returns the row', async (_label, captured) => {
+      const executionId = `e-capture-${captured.settings ? 'fork' : 'default'}`;
+      await draft(executionId);
+      time = LATER;
+      const row = await launch(executionId, captured);
+      expect(row).toMatchObject({ status: 'CREATED', updatedAt: LATER });
+      expect(row.nativeMethodology).toEqual(captured);
+      expect(await stored(executionId)).toEqual(row);
+    });
+
+    it('removes it in the rollback of that launch, so the draft follows its space again', async () => {
+      await draft('e-rollback');
+      const before = await stored('e-rollback');
+      await launch('e-rollback', FORK);
+      const row = await rollBack('e-rollback');
+      expect(row.status).toBe('DRAFT');
+      expect(row).not.toHaveProperty('nativeMethodology');
+      expect(await stored('e-rollback')).toEqual({ ...before, GSI1SK: row.GSI1SK });
+    });
+
+    // The write of Start: it pins the credential in the same update, which
+    // makes the update one item of a transaction.
+    it('is captured and removed in the transaction that pins the credential', async () => {
+      await draft('e-transaction');
+      const pinned = {
+        agentCli: 'claude',
+        credentialBinding: { provider: 'bedrock', source: 'platform' },
+        agentSandbox: { enabled: false, version: null, settings: {} },
+      };
+      const launched = await launch('e-transaction', FORK, pinned);
+      expect(launched).toMatchObject({ status: 'CREATED', ...pinned, nativeMethodology: FORK });
+      const rolledBack = await rollBack('e-transaction', {
+        agentCli: null,
+        credentialBinding: null,
+        agentSandbox: null,
+      });
+      expect(rolledBack.status).toBe('DRAFT');
+      expect(rolledBack).not.toHaveProperty('nativeMethodology');
+    });
+
+    it('captures nothing when the row is no draft any more', async () => {
+      await store.createExecution(native('e-not-draft'));
+      const before = await stored('e-not-draft');
+      await expect(launch('e-not-draft', DEFAULT)).rejects.toMatchObject({
+        name: 'ConditionalCheckFailedException',
+      });
+      expect(await stored('e-not-draft')).toEqual(before);
+    });
+
+    it.each([
+      ['a write without a status', {}],
+      ['a launch without a condition', { status: 'CREATED' }],
+      ['a relaunch of a failed run', { status: 'CREATED', fromStatus: 'FAILED' }],
+      ['a relaunch of a stranded run', { status: 'CREATED', fromStatus: 'CREATED' }],
+      ['a write of a running intent', { status: 'RUNNING', fromStatus: 'CREATED' }],
+      ['a draft that was never launched', { status: 'DRAFT', fromStatus: 'DRAFT' }],
+      ['a cancel', { status: 'CANCELLED', fromStatus: 'CREATED' }],
+    ])('throws on %s before any write', async (_label, write) => {
+      for (const nativeMethodology of [DEFAULT, null]) {
+        ddb.send.mockClear();
+        await expect(
+          store.updateExecution({
+            executionId: 'e-lifecycle',
+            projectId: 'p1',
+            startedAt: PREPARED,
+            ...write,
+            nativeMethodology,
+          }),
+        ).rejects.toThrow(/can only be captured during the first conditional launch/);
+        expect(ddb.send).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each([
+      ['a string', 'aidlc'],
+      ['a list', [DEFAULT]],
+      ['no id', { settings: null }],
+      ['an empty id', { id: '', settings: null }],
+      ['an id that is not a string', { id: 7, settings: null }],
+      ['no settings', { id: 'aidlc' }],
+      ['settings that are a string', { id: 'aidlc', settings: 'v3' }],
+      ['settings that are a list', { id: 'aidlc', settings: [] }],
+      ['another key', { ...DEFAULT, connections: [] }],
+    ])('throws on %s before any write', async (_label, nativeMethodology) => {
+      ddb.send.mockClear();
+      await expect(
+        store.updateExecution({
+          executionId: 'e-shape',
+          projectId: 'p1',
+          startedAt: PREPARED,
+          status: 'CREATED',
+          fromStatus: 'DRAFT',
+          nativeMethodology,
+        }),
+      ).rejects.toThrow(/can only be captured during the first conditional launch/);
+      expect(ddb.send).not.toHaveBeenCalled();
     });
   });
 });

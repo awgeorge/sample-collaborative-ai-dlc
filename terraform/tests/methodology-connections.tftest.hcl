@@ -2,6 +2,14 @@
 # connections of a space's methodology: the alias `methodology` and the one
 # grant on it. Both exist on every deployment, with engine data and without.
 # Pure plan assertions: providers and packaged Lambda modules are mocked.
+# Lambda zips come from modules/lambda-package, which builds them at plan time;
+# lambda-packaging.tftest.hcl runs the real builds.
+mock_provider "external" {
+  mock_data "external" {
+    defaults = { result = { filename = "builds/mock.zip", content_sha256 = "mock" } }
+  }
+}
+
 mock_provider "aws" {
   mock_data "aws_partition" { defaults = { partition = "aws", dns_suffix = "amazonaws.com" } }
   mock_data "aws_region" { defaults = { region = "us-east-1" } }
@@ -39,6 +47,11 @@ variables {
   agent_credential_grant_secret_param_name = "test"
   discussion_locks_table_name              = "test"
   discussion_locks_table_arn               = "test"
+  notification_store_table_name            = "test"
+  notification_store_table_arn             = "test"
+  notification_store_stream_arn            = "test"
+  notification_settings_table_name         = "test-notification-settings-name"
+  notification_settings_table_arn          = "test-notification-settings"
   discussion_read_state_table_name         = "test"
   discussion_read_state_table_arn          = "test"
   connections_table_name                   = "test"

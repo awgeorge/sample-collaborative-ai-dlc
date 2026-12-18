@@ -108,6 +108,22 @@ describe('AI-DLC wizard configuration', () => {
     expect(mocks.beforeSave).not.toHaveBeenCalled();
     expect(mocks.configure).not.toHaveBeenCalled();
   });
+  it('exposes the required version and accepts the preselected platform default', async () => {
+    mocks.channels.mockResolvedValue({ pinningEnabled: true, stable: null });
+    renderConfiguration();
+    const button = await ready();
+    const version = screen.getByRole('combobox', { name: 'AI-DLC version' });
+    expect(version).toBeRequired();
+    expect(version).toHaveTextContent('Platform default');
+    await userEvent.click(button);
+    expect(mocks.configure).toHaveBeenCalledWith(
+      'p1',
+      'i1',
+      9,
+      expect.objectContaining({ initial: true, methodologyReleaseId: undefined }),
+    );
+  });
+
   it('edits the pinned version instead of silently following a changed stable channel', async () => {
     mocks.nativeExecution = true;
     renderConfiguration({

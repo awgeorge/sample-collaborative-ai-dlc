@@ -9,13 +9,38 @@ output "sessions_table_arn" {
 }
 
 output "notifications_table_name" {
-  description = "Name of the notifications table"
+  description = "Name of the unused notifications table: no code reads or writes it, and no role has access to it"
   value       = aws_dynamodb_table.notifications.name
 }
 
 output "notifications_table_arn" {
-  description = "ARN of the notifications table"
+  description = "ARN of the unused notifications table: no code reads or writes it, and no role has access to it"
   value       = aws_dynamodb_table.notifications.arn
+}
+
+output "notification_store_table_name" {
+  description = "Name of the notification store table"
+  value       = aws_dynamodb_table.notification_store.name
+}
+
+output "notification_store_table_arn" {
+  description = "ARN of the notification store table"
+  value       = aws_dynamodb_table.notification_store.arn
+}
+
+output "notification_store_stream_arn" {
+  description = "ARN of the stream of the notification store table"
+  value       = aws_dynamodb_table.notification_store.stream_arn
+}
+
+output "notification_settings_table_name" {
+  description = "Name of the notification settings table"
+  value       = aws_dynamodb_table.notification_settings.name
+}
+
+output "notification_settings_table_arn" {
+  description = "ARN of the notification settings table"
+  value       = aws_dynamodb_table.notification_settings.arn
 }
 
 output "agent_questions_table_name" {
