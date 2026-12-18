@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { intentTaskHub } from '../lambda/azure-api/config.js';
 import { intentHostConfiguration } from '../lambda/shared/platform/azure/intent-configuration.js';
 import { canonicalJson } from '../lambda/shared/workflow-checkpoint.js';
-import { federatedCredential, uuid } from './azure-release-identity.mjs';
+import { federatedCredential, releaseGroup, uuid } from './azure-release-identity.mjs';
 import {
   registryTarget,
   poolTarget,
@@ -49,6 +49,12 @@ function verifyHostBinding(binding, target) {
   const hostname = binding.hostnames[role];
   const settings = binding.settings[target];
   const controller = binding.settings['azure-intent-controller'];
+  // Older, externally provisioned sites supply their own host storage.
+  // The managed profile pins every host account in the signed-off settings.
+  const managed = controller.AzureWebJobsStorage__accountName !== undefined;
+  const account = prefix + 'i' + (role === 'controller' ? 'ctrl' : role);
+  if (settings.AzureWebJobsStorage__accountName !== (managed ? account : undefined))
+    throw new Error('Unexpected intent host storage for ' + target);
   const flag = 'AZURE_INTENT_' + role.toUpperCase() + '_ENABLED';
   const hostPattern = new RegExp(
     '^' + prefix + '-intent-' + role + '(-[a-z0-9]+)?([.][a-z0-9-]+)?[.]azurewebsites[.]net$',
@@ -91,6 +97,9 @@ function verifyHostBinding(binding, target) {
     const hub = intentTaskHub(settings);
     if (
       [prefix + 'qjobs', prefix + 'objects'].includes(hub.account) ||
+      (managed &&
+        (hub.account !== prefix + 'ijobs' ||
+          !settings.AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount)) ||
       settings.INTENT_SESSION_POOL_ORIGIN !== binding.pool_origin
     )
       throw new Error('Unexpected intent dispatch route');
@@ -114,8 +123,38 @@ function verifyHostBinding(binding, target) {
     throw new Error('Unexpected intent host identity');
 }
 
-// Host storage endpoints are provisioned with each site. The release owns
-// intent routes and Durable settings, including case-insensitive overrides.
+// Verify live wiring before every upload. Host storage connection aliases
+// can override accountName even when the expected settings compare equal.
+function verifyManagedSite(binding, role, app, expected, settings) {
+  const root = releaseGroup(binding) + '/providers/';
+  const subnet =
+    root +
+    'Microsoft.Network/virtualNetworks/' +
+    binding.prefix +
+    '-network/subnets/intent-' +
+    role;
+  const plan = root + 'Microsoft.Web/serverfarms/' + binding.prefix + '-intent-' + role;
+  const storage = app.functionAppConfig.deployment.storage;
+  const endpoint =
+    'https://' +
+    expected.AzureWebJobsStorage__accountName +
+    '.blob.core.windows.net/' +
+    role +
+    '-package';
+  if (
+    app.virtualNetworkSubnetId?.toLowerCase() !== subnet.toLowerCase() ||
+    app.serverFarmId?.toLowerCase() !== plan.toLowerCase() ||
+    storage.type !== 'blobContainer' ||
+    storage.value !== endpoint ||
+    Object.keys(settings).some(
+      (key) =>
+        /^(AzureWebJobsStorage__|QuorumStorage|QUORUM_)/i.test(key) &&
+        !Object.hasOwn(expected, key),
+    )
+  )
+    throw new Error('Unexpected managed intent site wiring for ' + role);
+}
+
 function verifyLiveHost(binding, target, site, settings) {
   const expected = binding.settings[target];
   const forbidden =
@@ -136,6 +175,8 @@ function verifyLiveHost(binding, target, site, settings) {
     )
   )
     throw new Error('Unexpected private intent settings for ' + target);
+  if (expected.AzureWebJobsStorage__accountName)
+    verifyManagedSite(binding, roleName(target), site.properties, expected, settings);
 }
 
 export function verifyIntentBinding(binding, release) {

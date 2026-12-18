@@ -68,8 +68,32 @@ function siteSettings(role, pool) {
   };
 }
 
-async function setup(t, { changeSettings, ...behavior } = {}) {
-  const { options, sent, calls, messages } = await fixture(t, { ...behavior, targets });
+async function setup(t, { managed, changeSettings, changeSite, ...behavior } = {}) {
+  const accounts = {
+    controller: 'aidlctestictrl',
+    broker: 'aidlctestibroker',
+    gateway: 'aidlctestigateway',
+  };
+  const { options, sent, calls, messages } = await fixture(t, {
+    ...behavior,
+    targets,
+    changeSite(site, uploads) {
+      if (managed) {
+        const role = site.id.split('-').at(-1);
+        const app = site.properties;
+        app.serverFarmId = group + '/providers/Microsoft.Web/serverfarms/aidlctest-intent-' + role;
+        app.virtualNetworkSubnetId =
+          group +
+          '/providers/Microsoft.Network/virtualNetworks/aidlctest-network/subnets/intent-' +
+          role;
+        Object.assign(app.functionAppConfig.deployment.storage, {
+          type: 'blobContainer',
+          value: 'https://' + accounts[role] + '.blob.core.windows.net/' + role + '-package',
+        });
+      }
+      changeSite?.(site, uploads);
+    },
+  });
   const { directory, digests, binding } = options;
   const { manifest } = fixtureImage(directory, { runtimeVersion: runtime });
   const bytes = readFileSync(path.join(directory, 'worker/blobs/sha256', manifest.digest.slice(7)));
@@ -87,6 +111,13 @@ async function setup(t, { changeSettings, ...behavior } = {}) {
   const settings = Object.fromEntries(
     roles.map((role) => ['azure-intent-' + role, siteSettings(role, poolOrigin)]),
   );
+  if (managed) {
+    for (const role of roles)
+      settings['azure-intent-' + role].AzureWebJobsStorage__accountName = accounts[role];
+    settings[
+      'azure-intent-controller'
+    ].AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount = '6';
+  }
   const pull =
     group + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-pull';
   const identity = { type: 'UserAssigned', userAssignedIdentities: { [pull]: {} } };
@@ -342,4 +373,63 @@ test('only a confirmed failed tail can be resubmitted and legacy history is refu
   assert.deepEqual(f.sent, [targets[0], targets[1], targets[1], targets[2]]);
   f.journal.metadata.clear();
   await assert.rejects(publishIntentRelease(f.apps), /Unlinked/);
+});
+
+test('managed sites must retain the exact plan, subnet and private deployment container', async (t) => {
+  const good = await setup(t, { managed: true });
+  await publishIntentRelease(good.apps);
+  assert.deepEqual(good.sent, targets);
+  for (const mutate of [
+    (app) => {
+      app.virtualNetworkSubnetId = app.virtualNetworkSubnetId.replace('controller', 'gateway');
+    },
+    (app) => {
+      delete app.serverFarmId;
+    },
+    (app) => {
+      app.functionAppConfig.deployment.storage.value =
+        'https://aidlctestijobs.blob.core.windows.net/controller-package';
+    },
+    (app) => {
+      app.functionAppConfig.deployment.storage.type = 'other';
+    },
+  ]) {
+    const f = await setup(t, {
+      managed: true,
+      changeSite(site) {
+        if (site.id.endsWith('-controller')) mutate(site.properties);
+      },
+    });
+    await assert.rejects(publishIntentRelease(f.apps), /managed intent site wiring/);
+    assert.deepEqual(f.sent, []);
+  }
+});
+
+test('managed host aliases, hub swaps and partition drift cannot replace pinned storage', async (t) => {
+  for (const change of [
+    { AzureWebJobsStorage__blobServiceUri: 'https://aidlctestijobs.blob.core.windows.net/' },
+    { azurewebjobsstorage__accountName: 'different' },
+    { AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount: '4' },
+    { QuorumStorage__blobServiceUri: 'https://aidlctestijobs.blob.core.windows.net/' },
+  ]) {
+    const f = await setup(t, {
+      managed: true,
+      changeSettings(target, settings) {
+        if (target === targets[2]) Object.assign(settings, change);
+      },
+    });
+    await assert.rejects(
+      publishIntentRelease(f.apps),
+      /intent site wiring|private intent settings/,
+    );
+    assert.deepEqual(f.sent, []);
+  }
+  const { apps, calls } = await setup(t, { managed: true });
+  const controller = apps.binding.settings['azure-intent-controller'];
+  for (const service of ['table', 'queue', 'blob'])
+    controller['IntentStorage__' + service + 'ServiceUri'] =
+      'https://aidlctestictrl.' + service + '.core.windows.net/';
+  apps.binding.pool_settings.route_sha256 = intentRouteHash(apps.binding.settings);
+  await assert.rejects(publishIntentRelease(apps), /dispatch route/);
+  assert.deepEqual(calls, []);
 });
