@@ -1,0 +1,43 @@
+# Private listener behind the collector DNS name. Restrict ingress to trusted hosts.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:AIDLC_COLLECTOR_ADDRESS}:443
+        tls:
+          cert_file: ${env:AIDLC_COLLECTOR_CERT}
+          key_file: ${env:AIDLC_COLLECTOR_KEY}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+
+exporters:
+  otlphttp/grafana:
+    endpoint: ${env:GRAFANA_OTLP_ENDPOINT}
+    headers:
+      Authorization: ${env:GRAFANA_OTLP_AUTHORIZATION}
+    sending_queue:
+      queue_size: 128
+    retry_on_failure:
+      max_elapsed_time: 120s
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/grafana]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/grafana]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/grafana]

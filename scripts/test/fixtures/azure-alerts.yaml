@@ -1,0 +1,66 @@
+rule_files:
+  - ../../../infra/azure/observability/alerts.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'aidlc_operations_total{aidlc_environment="test", operation="workflow.signal", outcome="retry"}'
+        values: '0 4+0x11'
+      - series: 'aidlc_operations_total{aidlc_environment="other", operation="workflow.signal", outcome="ok"}'
+        values: '0+30x12'
+      - series: 'aidlc_operations_total{aidlc_environment="test", aidlc_service="aidlc-api", outcome="denied"}'
+        values: '0 25+0x11'
+      - series: 'aidlc_yjs_capacity_percent{aidlc_environment="test"}'
+        values: '90+0x12'
+      - series: 'aidlc_yjs_capacity_percent{aidlc_environment="other"}'
+        values: '84+0x12'
+      - series: 'aidlc_yjs_events_total{aidlc_environment="test", event="PersistenceErrors"}'
+        values: '0 1+0x11'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AidlcWorkflowFailures
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: AidlcWorkflowFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              aidlc_environment: test
+              operation: workflow.signal
+            exp_annotations:
+              summary: Repeated workflow.signal errors or retries in test
+              description: Use the workflow and delivery panels, then inspect the matching error traces before retrying work.
+      - eval_time: 11m
+        alertname: AidlcWorkflowFailures
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AidlcAuthorizationDenials
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              aidlc_environment: test
+              aidlc_service: aidlc-api
+            exp_annotations:
+              summary: Elevated access denials for aidlc-api in test
+              description: Check identity and role configuration for the affected service.
+      - eval_time: 9m
+        alertname: AidlcCollaborationCapacity
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: AidlcCollaborationCapacity
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              aidlc_environment: test
+            exp_annotations:
+              summary: High collaboration capacity use in test
+              description: Check active connections and document pressure on the most loaded replica.
+      - eval_time: 1m
+        alertname: AidlcCheckpointFailures
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              aidlc_environment: test
+            exp_annotations:
+              summary: Collaboration persistence failure in test
+              description: Check snapshot storage and database lease health before restarting any document owner.
