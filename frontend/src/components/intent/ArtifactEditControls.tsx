@@ -149,7 +149,7 @@ export function ArtifactEditControls({
 }) {
   const { projectId, intentId, reload, detail } = useIntent();
   const blocked = useArtifactEditability(artifact);
-  const quorumBlocked = blocked || intentExecutionDisabledReason(detail?.intent);
+  const quorumBlocked = blocked || intentManagementDisabledReason(detail?.intent);
 
   const [impact, setImpact] = useState<ArtifactImpact | null>(null);
   const [impactLoading, setImpactLoading] = useState(false);
@@ -465,4 +465,4 @@ function ImpactList({ title, lines }: { title: string; lines: string[] }) {
     </div>
   );
 }
-import { HISTORY_READ_ONLY_REASON, intentExecutionDisabledReason } from '@/lib/intentActions';
+import { HISTORY_READ_ONLY_REASON, intentManagementDisabledReason } from '@/lib/intentActions';

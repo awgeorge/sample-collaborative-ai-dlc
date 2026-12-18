@@ -102,6 +102,7 @@ function IntentComposePageContent() {
       : null;
   const displayedIntent = intent ?? createdIntent;
   const executionReason = intentExecutionDisabledReason(displayedIntent);
+  const hosted = displayedIntent?.hostedCopilot;
   const readOnly =
     spaceReadOnly || advancing || changingSource || displayedIntent?.readOnly === true;
   const [wizardStep, setWizardStep] = useState(routeState?.wizardStep === 1 ? 1 : 2);
@@ -135,7 +136,7 @@ function IntentComposePageContent() {
   useEffect(() => setTrackerImportBusy(false), [intentId]);
   const [removingAttachmentId, setRemovingAttachmentId] = useState<string | null>(null);
   // The shared capability read; the New Intent page usually started it already.
-  const capabilities = useProjectCapabilities(executionReason ? undefined : projectId);
+  const capabilities = useProjectCapabilities(executionReason || hosted ? undefined : projectId);
   const agentCapabilities: AgentCapabilities | null = executionReason
     ? null
     : (capabilities.data ?? null);
@@ -154,7 +155,8 @@ function IntentComposePageContent() {
   // (the re-read while `refreshing`, or the one after a save dropped the
   // answer) can report a CLI unavailable that an earlier one offered, and a
   // start with it would be refused by the server.
-  const selectedCli = chosenCli && cliAvailableIn(agentCapabilities, chosenCli) ? chosenCli : null;
+  const selectedCli =
+    !hosted && chosenCli && cliAvailableIn(agentCapabilities, chosenCli) ? chosenCli : null;
   const [releaseSelectionFallback, setReleaseSelectionFallback] = useState(
     Boolean(
       (location.state as { releaseSelectionFallback?: boolean } | null)?.releaseSelectionFallback,
@@ -561,10 +563,17 @@ function IntentComposePageContent() {
         setError('Choose the output language again: the server did not accept the last one.');
         return;
       }
-      if (!selectedCli) return;
-      await intentsService.start(projectId, intentId, {
-        agentCli: selectedCli,
-      });
+      if (hosted) {
+        const latest = await intentsService.draftEditState(projectId, intentId);
+        if (latest.status !== 'DRAFT') throw new Error('This intent has already started.');
+        await intentsService.start(projectId, intentId, {
+          agentCli: 'copilot',
+          ifDraftRevision: latest.draftRevision,
+        });
+      } else {
+        if (!selectedCli) return;
+        await intentsService.start(projectId, intentId, { agentCli: selectedCli });
+      }
       // IntentProvider stays mounted across /compose -> /intent and is keyed
       // by the same ids. Refresh it before navigation so IntentView never sees
       // the cached DRAFT and redirects back to compose.
@@ -805,17 +814,24 @@ function IntentComposePageContent() {
           </div>
 
           <div className="space-y-4" hidden={wizardStep !== 2}>
-            <IntentAgentPicker
-              agentCapabilities={agentCapabilities}
-              capabilitiesLoading={capabilitiesLoading}
-              capabilitiesError={capabilitiesError}
-              native={native}
-              selectedCli={selectedCli}
-              recommendedCli={project.agentCli}
-              disabled={configurationDisabled}
-              onSelect={setSelectedCli}
-              onAddCredential={() => navigate('/account/settings')}
-            />
+            {hosted ? (
+              <p className="text-sm">
+                This intent will run with your connected GitHub Copilot account using{' '}
+                <strong>{hosted.model}</strong>.
+              </p>
+            ) : (
+              <IntentAgentPicker
+                agentCapabilities={agentCapabilities}
+                capabilitiesLoading={capabilitiesLoading}
+                capabilitiesError={capabilitiesError}
+                native={native}
+                selectedCli={selectedCli}
+                recommendedCli={project.agentCli}
+                disabled={configurationDisabled}
+                onSelect={setSelectedCli}
+                onAddCredential={() => navigate('/account/settings')}
+              />
+            )}
 
             {(configurationPending || editingVersion) && intent && (
               <IntentInitialConfiguration
@@ -855,17 +871,19 @@ function IntentComposePageContent() {
                         intent?.methodologyRelease?.releaseId ??
                         'Platform default'}
                     </p>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      aria-label="Edit AI-DLC version"
-                      title="Edit AI-DLC version"
-                      disabled={configurationDisabled}
-                      onClick={() => setEditingVersion(true)}
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
+                    {!hosted && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        aria-label="Edit AI-DLC version"
+                        title="Edit AI-DLC version"
+                        disabled={configurationDisabled}
+                        onClick={() => setEditingVersion(true)}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </div>
                 )}
                 {native && (
@@ -892,7 +910,7 @@ function IntentComposePageContent() {
                     expanded={showGridEditor}
                     onExpandedChange={setShowGridEditor}
                     composer={
-                      projectId && intentId
+                      !hosted && projectId && intentId
                         ? {
                             projectId,
                             intentId,
@@ -962,7 +980,12 @@ function IntentComposePageContent() {
               </div>
             )}
           </div>
-          {wizardStep === 3 && intent && (
+          {wizardStep === 3 && hosted && (
+            <p className="text-sm">
+              Hosted intents use the repository settings saved with this draft.
+            </p>
+          )}
+          {wizardStep === 3 && intent && !hosted && (
             <IntentGitConfiguration
               project={project}
               intent={intent}
@@ -992,7 +1015,7 @@ function IntentComposePageContent() {
             hasDescription={Boolean(displayedPrompt.trim())}
             configurationPending={configurationPending}
             editingVersion={editingVersion}
-            selectedCli={selectedCli}
+            selectedCli={hosted ? 'copilot' : selectedCli}
             native={native}
             scope={scope}
             previewErrors={previewErrors}

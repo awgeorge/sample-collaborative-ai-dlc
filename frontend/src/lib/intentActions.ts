@@ -6,6 +6,7 @@ const RESHAPE_STATUSES: ReadonlySet<Intent['status']> = new Set(['WAITING', 'FAI
 /** Why a Viewer's intent action is disabled: they read the run but change nothing (#777). */
 export const VIEW_ONLY_REASON = 'You have view-only access to this space.';
 export const HISTORY_READ_ONLY_REASON = 'This intent is read-only history in this deployment.';
+export const HOSTED_ACTION_UNAVAILABLE = 'This action is unavailable for hosted Copilot intents.';
 
 export function intentExecutionDisabledReason(
   intent?: Pick<Intent, 'executionEnabled' | 'readOnly'> | null,
@@ -13,6 +14,19 @@ export function intentExecutionDisabledReason(
   if (intent?.readOnly) return HISTORY_READ_ONLY_REASON;
   if (intent?.executionEnabled === false) return 'Agent execution is not enabled on this platform.';
   return undefined;
+}
+
+// Hosted execution enables draft setup, start and gate answers. Management
+// operations such as cancellation and reshaping have separate contracts.
+export function intentManagementDisabledReason(
+  intent?: Pick<Intent, 'executionEnabled' | 'readOnly' | 'hostedCopilot' | 'agentCli'> | null,
+): string | undefined {
+  return (
+    intentExecutionDisabledReason(intent) ??
+    (intent?.hostedCopilot || intent?.agentCli === 'copilot'
+      ? HOSTED_ACTION_UNAVAILABLE
+      : undefined)
+  );
 }
 
 /**
@@ -24,10 +38,16 @@ export function intentExecutionDisabledReason(
 export function reshapeDisabledReason(
   intent: Pick<
     Intent,
-    'status' | 'constructionAutonomyMode' | 'workflowId' | 'executionEnabled' | 'readOnly'
+    | 'status'
+    | 'constructionAutonomyMode'
+    | 'workflowId'
+    | 'executionEnabled'
+    | 'readOnly'
+    | 'hostedCopilot'
+    | 'agentCli'
   >,
 ): string | undefined {
-  const disabled = intentExecutionDisabledReason(intent);
+  const disabled = intentManagementDisabledReason(intent);
   if (disabled) return disabled;
   // A native intent has no workflow, so there are no stages to pick from.
   if (!intent.workflowId) return 'Not available for an intent without a workflow';

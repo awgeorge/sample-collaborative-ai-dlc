@@ -280,7 +280,13 @@ export function IntentConfigurationDialog({
               )}
               <Definition
                 label="Agent"
-                value={intent.agentCli ? AGENT_CLI_METADATA[intent.agentCli].label : 'Default'}
+                value={
+                  intent.agentCli === 'copilot'
+                    ? 'GitHub Copilot'
+                    : intent.agentCli
+                      ? AGENT_CLI_METADATA[intent.agentCli].label
+                      : 'Default'
+                }
                 secondaryValue={intentModel ?? 'CLI default'}
               />
               <Definition

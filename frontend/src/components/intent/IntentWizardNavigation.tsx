@@ -18,7 +18,7 @@ interface Props {
   hasDescription: boolean;
   configurationPending: boolean;
   editingVersion: boolean;
-  selectedCli: AgentCli | null;
+  selectedCli: AgentCli | 'copilot' | null;
   native: boolean;
   scope: string | null;
   previewErrors: string[];

@@ -31,6 +31,17 @@ const openMenu = async () => {
 const menuItemNames = () => screen.getAllByRole('menuitem').map((item) => item.textContent?.trim());
 
 describe('IntentActionsMenu', () => {
+  it('keeps cancellation and deletion disabled for an active hosted run', async () => {
+    renderMenu({
+      intent: { status: 'WAITING', title: 'Hosted', executionEnabled: true, agentCli: 'copilot' },
+    });
+    await openMenu();
+    for (const name of [/Cancel run/, /Delete intent/]) {
+      const item = screen.getByRole('menuitem', { name });
+      expect(item).toHaveAttribute('aria-disabled', 'true');
+      expect(item).toHaveTextContent('unavailable for hosted Copilot intents');
+    }
+  });
   it('keeps forbidden history actions disabled without invoking their handlers', async () => {
     const { handlers } = renderMenu({
       intent: {

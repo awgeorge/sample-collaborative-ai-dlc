@@ -397,6 +397,25 @@ describe('IntentComposePage', () => {
     expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
   });
 
+  it('starts a hosted draft with its approved model and the saved revision without selecting an AWS CLI', async () => {
+    get.mockResolvedValue(
+      draftIntent({ hostedCopilot: { model: 'approved-model' }, executionEnabled: true }),
+    );
+    draftEditState.mockResolvedValue({ status: 'DRAFT', draftRevision: 4 });
+    renderPage(undefined, { wizardStep: 2 });
+    expect(await screen.findByText('approved-model')).toBeInTheDocument();
+    expect(screen.queryByTestId('agent-cli-kiro')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit AI-DLC version' })).not.toBeInTheDocument();
+    const launch = screen.getByRole('button', { name: 'Start Intent' });
+    await waitFor(() => expect(launch).toBeEnabled());
+    await userEvent.click(launch);
+    await waitFor(() =>
+      expect(start).toHaveBeenCalledWith('p1', 'i1', { agentCli: 'copilot', ifDraftRevision: 4 }),
+    );
+    expect(flushDraft).toHaveBeenCalledOnce();
+    expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
+  });
+
   it('keeps the created issue visible through the intent read and draft hydration', async () => {
     const createdIntent = draftIntent({
       title: 'Imported title',

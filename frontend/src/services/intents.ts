@@ -88,6 +88,8 @@ export interface IntentDraftSetup {
 export interface Intent {
   /** Omitted by legacy hosts; false explicitly disables execution controls. */
   executionEnabled?: boolean;
+  /** A single hosted worker profile, separate from the AWS CLI picker. */
+  hostedCopilot?: { model: string };
   /** Imported or foreign-host history whose authored state cannot be changed here. */
   readOnly?: boolean;
   configurationPending?: boolean;
@@ -140,7 +142,7 @@ export interface Intent {
   // completed: the run is parked with nothing able to wake it until someone
   // resumes it. Drives the Resume run action.
   resumeRequired?: IntentResumeRequired | null;
-  agentCli?: AgentCli | null;
+  agentCli?: AgentCli | 'copilot' | null;
   credentialSource?: AgentCredentialSource | null;
   credentialConnection?: {
     mode: string;
@@ -1517,7 +1519,8 @@ export const intentsService = {
     projectId: string,
     intentId: string,
     input?: {
-      agentCli?: AgentCli;
+      agentCli?: AgentCli | 'copilot';
+      ifDraftRevision?: number;
       skipStageIds?: string[];
       composedGrid?: Record<string, 'EXECUTE' | 'SKIP'> | null;
     },

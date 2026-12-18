@@ -30,7 +30,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import type { Intent } from '@/services/intents';
 import { cn } from '@/lib/utils';
-import { HISTORY_READ_ONLY_REASON, intentExecutionDisabledReason } from '@/lib/intentActions';
+import {
+  HISTORY_READ_ONLY_REASON,
+  HOSTED_ACTION_UNAVAILABLE,
+  intentManagementDisabledReason,
+} from '@/lib/intentActions';
 
 /** Mirrors lambda/intents/index.js handleCancelIntent: anything else is a 409. */
 const CANCELLABLE_STATUSES: ReadonlySet<Intent['status']> = new Set([
@@ -141,7 +145,7 @@ function ReasonedItem({
 }
 
 export interface IntentRunActionItemsProps {
-  intent: Pick<Intent, 'status' | 'executionEnabled' | 'readOnly'>;
+  intent: Pick<Intent, 'status' | 'executionEnabled' | 'readOnly' | 'hostedCopilot' | 'agentCli'>;
   /** Omit to leave Cancel out of this menu. */
   onCancel?: (event: Event) => void;
   /** Owner-only — the caller resolves the role and omits it otherwise. */
@@ -160,8 +164,10 @@ function runActionItems({ intent, onCancel, onDelete, variant }: IntentRunAction
   const cancel = onCancel ? intentCancelAction(intent.status) : null;
   const remove = onDelete ? intentDeleteAction(intent.status, { canDelete: true }) : null;
   if (cancel)
-    cancel.disabledReason = intentExecutionDisabledReason(intent) ?? cancel.disabledReason;
+    cancel.disabledReason = intentManagementDisabledReason(intent) ?? cancel.disabledReason;
   if (remove?.allowed && intent.readOnly) remove.disabledReason = HISTORY_READ_ONLY_REASON;
+  else if (remove?.allowed && (intent.hostedCopilot || intent.agentCli === 'copilot'))
+    remove.disabledReason = HOSTED_ACTION_UNAVAILABLE;
   const page = variant === 'page';
   return {
     cancel: cancel && !(page && (cancel.finished || intent.status === 'DRAFT')) ? cancel : null,
@@ -205,7 +211,10 @@ export function hasIntentRunActions(props: IntentRunActionItemsProps): boolean {
 }
 
 export interface IntentActionsMenuProps {
-  intent: Pick<Intent, 'status' | 'title' | 'executionEnabled' | 'readOnly'>;
+  intent: Pick<
+    Intent,
+    'status' | 'title' | 'executionEnabled' | 'readOnly' | 'hostedCopilot' | 'agentCli'
+  >;
   onConfiguration?: () => void;
   onReshape?: () => void;
   /** When set, "Reshape remaining stages" is shown disabled with this reason. */
