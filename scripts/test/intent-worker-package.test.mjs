@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createServer, request } from 'node:https';
 import { privateIntentPost } from '../../lambda/agentcore/intent-private-http.js';
@@ -123,6 +123,64 @@ test('the isolated worker starts from a reproducible standalone context with pin
   ]);
   await rm(path.join(dir, 'prompts', 'mcp-execution-annex.md'));
   await assert.rejects(loadIntentWorker(env), { code: 'ENOENT' });
+});
+
+test('the bundled proxy passes only verified bytes and a fixed format to the private converter', async (t) => {
+  const dir = await mkdtemp(path.join(await realpath(tmpdir()), 'intent converter '));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await packageIntentWorker(dir);
+  const bin = path.join(dir, '.markitdown', 'bin');
+  await mkdir(bin, { recursive: true });
+  // Exercise the actual subprocess boundary without requiring Python in Node CI.
+  await writeFile(
+    path.join(bin, 'python'),
+    '#!' +
+      process.execPath +
+      '\n' +
+      `
+    import { readFileSync } from 'node:fs';
+    process.stdout.write(JSON.stringify({
+      args: process.argv.slice(2),
+      cwd: process.cwd(),
+      // macOS may populate its own text encoding setting in a child.
+      env: Object.keys(process.env).filter((key) => key !== '__CF_USER_TEXT_ENCODING').sort(),
+      input: readFileSync(0, 'utf8'),
+    }));
+  `,
+    { mode: 0o700 },
+  );
+  const { createIntentMcpClient } = await import(
+    pathToFileURL(path.join(dir, 'mcp/gateway-proxy.js'))
+  );
+  const referenceDir = path.join(dir, 'references');
+  await mkdir(referenceDir);
+  const attachmentId = randomUUID();
+  const bytes = Buffer.from('%PDF-1.7 fixture');
+  await writeFile(path.join(referenceDir, attachmentId + '-report.pdf'), bytes);
+  const document = {
+    attachmentId,
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    mimeType: 'application/pdf',
+  };
+  const client = createIntentMcpClient({
+    endpoint: 'https://gateway.invalid/mcp',
+    headers: { 'x-private': randomUUID() },
+    referenceDir,
+    fetcher: async () => Response.json({ document }),
+  });
+  const result = await client.callTool({
+    name: 'aidlc___read_attachment',
+    arguments: { attachmentId },
+  });
+  const { untrustedText, nextOffset } = JSON.parse(result.content[0].text);
+  assert.equal(nextOffset, null);
+  assert.deepEqual(JSON.parse(untrustedText), {
+    args: ['-I', '-B', path.join(dir, 'mcp', 'intent-document.py'), 'pdf'],
+    cwd: '/',
+    env: ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS'],
+    input: bytes.toString(),
+  });
 });
 
 test('hosted worker POSTs require private DNS and retain TLS hostname checks without redirects', async (t) => {
