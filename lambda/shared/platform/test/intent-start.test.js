@@ -1130,6 +1130,47 @@ it('admits bound GitHub lanes but rechecks the starter before accepting pinned s
   expect(f.dispatch).not.toHaveBeenCalled();
 });
 
+it('exposes safe retry progress and fences a GitHub write overtaken by cancellation', async () => {
+  const repo = 'sample/allowed';
+  const f = await hostedRun(true, false, { gitRepo: repo });
+  const work = managedWork(f);
+  const pin = { repo, sha: 'a'.repeat(40), tree: 'b'.repeat(40) };
+  const seed = { ref: randomUUID(), dispatchId: 'a'.repeat(64) };
+  const secret = randomUUID();
+  let cancel = false;
+  const mutate = vi.fn();
+  f.dispatch.repository = async (task, beforeWrite) => {
+    if (task.kind === 'pin') return [pin];
+    if (task.kind === 'checkout') return seed;
+    if (task.kind === 'prepare') return { ...pin, branch: task.branch, expected: null };
+    if (!cancel) throw new Error(secret);
+    const result = await f.post('cancel');
+    expect(result.status).toBe(200);
+    await beforeWrite();
+    mutate();
+    return task.result.sha;
+  };
+  for (let i = 0; i < 4; i++) await f.step();
+  await work('SUCCEEDED', { ...seed, github: [pin] });
+  await f.step();
+  await f.step();
+  expect(await f.step()).toEqual({ state: 'WAITING' });
+  const detail = (await f.call(f.resource, 'GET')).body;
+  expect(detail.intent.hostedCopilot.gitRecovery).toEqual({
+    operation: 'publish',
+    repo,
+    confirmed: 0,
+    total: 1,
+    canCancel: true,
+  });
+  expect(JSON.stringify(detail)).not.toContain(secret);
+  expect((await f.post('recover')).status).toBe(202);
+  cancel = true;
+  expect(await f.step()).toEqual({ state: 'CANCELLED' });
+  expect(mutate).not.toHaveBeenCalled();
+  expect((await f.call(f.resource, 'GET')).body.intent.hostedCopilot.gitRecovery).toBeUndefined();
+});
+
 it('rewinds GitHub work onto a new branch from the retained verified commit without repinning', async () => {
   const repo = 'sample/allowed';
   const f = await hostedRun(true, false, { gitRepo: repo });

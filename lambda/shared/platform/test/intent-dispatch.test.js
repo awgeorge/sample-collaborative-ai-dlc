@@ -786,6 +786,13 @@ it.for([false, true])(
     if (hosted) {
       github.faults.offline = repos[1];
       expect(await settle()).toBe('WAITING');
+      expect((await f.read()).hostedGitRecovery).toEqual({
+        operation: 'publish',
+        repo: repos[1],
+        confirmed: 1,
+        total: 2,
+        canCancel: true,
+      });
       const first = github.head(repos[0], branch);
       expect(github.git(repos[0], ['show', first + ':a'])).toBe('a');
       expect(github.git(repos[1], ['ls-tree', '--name-only', branch]).split('\n')).not.toContain(
@@ -822,6 +829,7 @@ it.for([false, true])(
       expect(github.head(repos[0], branch)).toBe(first);
       const unit = await f.execution.getUnit(f.executionId, 1, 'a');
       expect(unit.state).toBe('MERGED');
+      expect((await f.read()).hostedGitRecovery).toBeNull();
       expect(unit.integrationResults.map((r) => r.repo)).toEqual(repos);
     }
     expect(await settle()).toBe('WAITING');

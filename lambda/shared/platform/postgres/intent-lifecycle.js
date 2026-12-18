@@ -77,11 +77,15 @@ export function createIntentLifecycle({
             .map((s) => s.stageId)
         : null;
       let parked = false;
+      const gitBlocked = Boolean(
+        meta.hostedGitRecovery?.canCancel && run.github?.blocked && run.github.pending,
+      );
       if (
-        meta.hostedLanesParked &&
-        meta.status === 'RUNNING' &&
-        activeLanes.length &&
-        !run.section.merging
+        gitBlocked ||
+        (meta.hostedLanesParked &&
+          meta.status === 'RUNNING' &&
+          activeLanes.length &&
+          !run.section.merging)
       ) {
         for (const lane of activeLanes) {
           const instance = stageFor(run, lane).stageInstanceId;
@@ -94,7 +98,7 @@ export function createIntentLifecycle({
           )
             throw conditionalFailure('A lane is still active');
         }
-        parked = true;
+        parked = !gitBlocked;
       }
       const decide = async (stageIds) => {
         if (!needsWorkflow(reviewer)) return;
@@ -103,7 +107,17 @@ export function createIntentLifecycle({
         await requireWorkflowDecision(db, roles, { meta, ...reviewer }, pinned.workflow, stageIds);
       };
       await checkEditWindow(db, meta);
-      return change({ db, meta, run, stage, actor: userId, decide, sectionStages, parked });
+      return change({
+        db,
+        meta,
+        run,
+        stage,
+        actor: userId,
+        decide,
+        sectionStages,
+        parked,
+        gitBlocked,
+      });
     });
   }
 
@@ -112,7 +126,11 @@ export function createIntentLifecycle({
     return withRun(request, async (context) => {
       const { meta, run, stage, decide } = context;
       if (meta.status === 'CANCELLED') return meta;
-      if (!context.parked && !['CREATED', 'WAITING', 'FAILED'].includes(meta.status))
+      if (
+        !context.parked &&
+        !context.gitBlocked &&
+        !['CREATED', 'WAITING', 'FAILED'].includes(meta.status)
+      )
         throw conditionalFailure('Wait for the current stage to park or finish');
       const target =
         meta.status === 'CREATED'

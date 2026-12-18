@@ -164,7 +164,8 @@ export interface IntentRunActionItemsProps {
 function runActionItems({ intent, onCancel, onDelete, variant }: IntentRunActionItemsProps) {
   const cancel = onCancel
     ? intentCancelAction(
-        intent.status === 'RUNNING' && intent.hostedCopilot?.lanesParked
+        intent.status === 'RUNNING' &&
+          (intent.hostedCopilot?.lanesParked || intent.hostedCopilot?.gitRecovery?.canCancel)
           ? 'WAITING'
           : intent.status,
       )

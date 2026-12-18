@@ -408,6 +408,7 @@ export function createIntentWorkflowRepository({
       status,
       pendingHumanTaskId: null,
       ...(meta.hostedLanesParked && { hostedLanesParked: false }),
+      ...(meta.hostedGitRecovery && { hostedGitRecovery: null }),
       completedAt: now,
       failureReason: failureReason ?? null,
     });
@@ -616,7 +617,16 @@ export function createIntentWorkflowRepository({
     ids,
   });
 
-  const gitProgress = createGitProgress({ current, put, clock, ids, advance, sections });
+  const gitProgress = createGitProgress({
+    current,
+    read,
+    put,
+    saveMeta,
+    clock,
+    ids,
+    advance,
+    sections,
+  });
 
   async function step(input, { activities, dispatch }) {
     const scope = intentScope(input);

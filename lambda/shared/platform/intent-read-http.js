@@ -34,6 +34,7 @@ export function storedIntentCapabilities(meta, platform) {
         model: meta.cliModels?.copilot ?? drafts.model,
         ...(meta.orchestratorRunId && { runVersion: intentRunVersion(meta) }),
         ...(meta.status === 'RUNNING' && meta.hostedLanesParked && { lanesParked: true }),
+        ...(meta.hostedGitRecovery && { gitRecovery: meta.hostedGitRecovery }),
       },
     }),
   };

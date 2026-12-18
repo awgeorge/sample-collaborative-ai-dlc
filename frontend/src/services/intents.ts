@@ -89,7 +89,18 @@ export interface Intent {
   /** Omitted by legacy hosts; false explicitly disables execution controls. */
   executionEnabled?: boolean;
   /** A single hosted worker profile, separate from the AWS CLI picker. */
-  hostedCopilot?: { model: string; runVersion?: string; lanesParked?: boolean };
+  hostedCopilot?: {
+    model: string;
+    runVersion?: string;
+    lanesParked?: boolean;
+    gitRecovery?: {
+      operation: 'pin' | 'checkout' | 'prepare' | 'publish' | 'verify';
+      repo?: string;
+      confirmed: number;
+      total: number;
+      canCancel: boolean;
+    };
+  };
   /** Imported or foreign-host history whose authored state cannot be changed here. */
   readOnly?: boolean;
   configurationPending?: boolean;

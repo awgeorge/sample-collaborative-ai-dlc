@@ -454,6 +454,29 @@ export function IntentOutcomeCallout({
           mine.length === 0 && resumeRequired && actions.resume && !actions.resume.disabled
             ? resumeAction
             : questionAction;
+      } else if (intent.hostedCopilot?.gitRecovery) {
+        const { operation, repo, confirmed, total } = intent.hostedCopilot.gitRecovery;
+        kind = 'stalled';
+        const waitingFor =
+          operation === 'verify'
+            ? 'final verification'
+            : operation === 'publish'
+              ? 'publication'
+              : operation === 'prepare'
+                ? 'commit preparation'
+                : 'source checkout';
+        title =
+          'GitHub ' +
+          waitingFor +
+          ' pending' +
+          (repo ? ' for ' + repo : '') +
+          (operation === 'publish' ? ` · ${confirmed} of ${total} repositories confirmed` : '') +
+          ' · Retrying automatically';
+        action = actions.recover ? (
+          <ActionButton action={actions.recover} variant="default" icon={Play}>
+            Recover run
+          </ActionButton>
+        ) : null;
       } else if (resumeRequired) {
         kind = 'resume_required';
         title = 'Your answer was saved but the run did not continue';

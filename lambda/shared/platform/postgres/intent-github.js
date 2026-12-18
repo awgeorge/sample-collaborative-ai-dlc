@@ -5,6 +5,7 @@ import { intentGitBranch } from '../intent-github.js';
 import { intentKey } from '../intent-workflow.js';
 import { requireIntentAccess } from './access.js';
 import { checkEditWindow } from './quorum-state.js';
+import { stageFor } from './intent-cursor.js';
 
 const running = { state: 'RUNNING' };
 const waiting = { state: 'WAITING' };
@@ -30,7 +31,7 @@ async function authorize({ db, meta, run }) {
 // Each activity advances a single durable boundary. Plan every commit before
 // moving the first ref. Reconcile only the outstanding repo after a lost
 // acknowledgement and re-read the entire set before unblocking dependents.
-export function createGitProgress({ current, put, ids, clock, advance, sections }) {
+export function createGitProgress({ current, read, put, saveMeta, ids, clock, advance, sections }) {
   async function inspect(context) {
     const { run } = context;
     await authorize(context);
@@ -111,9 +112,9 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
   }
 
   async function execute({ git, github }, dispatch) {
-    if (!dispatch.repository) throw conditionalFailure('GitHub integration is unavailable');
     let result;
     try {
+      if (!dispatch.repository) throw conditionalFailure('GitHub integration is unavailable');
       result = await dispatch.repository(git, async () => {
         // The token exchange and ref read may race revocation or a retry.
         // A superseded controller must never issue a fresh branch mutation.
@@ -136,8 +137,27 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
     } catch {
       // Never store provider bodies or exception text in the workflow.
       return current(git.scope, async (context) => {
-        const { db, run } = context;
+        const { db, run, meta } = context;
         if (!isDeepStrictEqual(run.github, github)) return running;
+        let canCancel = true;
+        for (const lane of run.section?.lanes ?? []) {
+          if (lane.state !== 'RUNNING') continue;
+          const row = await read(
+            meta.executionId,
+            'STAGE#' + stageFor(run, lane).stageInstanceId,
+            db,
+          );
+          if (!row?.callbackClosed || row.stageCallbackId !== lane.callback) canCancel = false;
+        }
+        const recovery = {
+          operation: git.kind,
+          ...(git.binding && { repo: git.binding.repo }),
+          confirmed: github.pending?.published ?? 0,
+          total: git.bindings.length,
+          canCancel,
+        };
+        if (!isDeepStrictEqual(meta.hostedGitRecovery, recovery))
+          await saveMeta(db, { ...meta, hostedGitRecovery: recovery });
         if (!github.blocked) {
           run.github.blocked = true;
           await put(db, run);
@@ -145,11 +165,7 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
             context,
             'v2.git.recovery_pending',
             'GitHub ' + git.kind + ' pending. Retrying from saved repository progress.',
-            {
-              operation: git.kind,
-              repo: git.binding?.repo,
-              confirmed: github.pending?.published ?? 0,
-            },
+            recovery,
           );
         }
         return waiting;
@@ -160,6 +176,8 @@ export function createGitProgress({ current, put, ids, clock, advance, sections 
       if (!isDeepStrictEqual(run.github, github)) return running;
       await authorize(context);
       const state = run.github;
+      if (context.meta.hostedGitRecovery)
+        context.meta = await saveMeta(db, { ...context.meta, hostedGitRecovery: null });
       delete state.blocked;
       const { pending } = state;
       if (git.kind === 'pin') {
