@@ -8,7 +8,7 @@ import { checkSources, digest } from '../../shared/platform/intent-checks.js';
 // The compiler only sees these virtual files. Even triple-slash references
 // and imports cannot turn repository input into host filesystem reads.
 function build(sources) {
-  const files = checkSources(sources);
+  const { files } = checkSources(sources);
   const roots = [...files.keys()];
   const dir = path.dirname(ts.getDefaultLibFilePath({}));
   for (const file of readdirSync(dir)) {
