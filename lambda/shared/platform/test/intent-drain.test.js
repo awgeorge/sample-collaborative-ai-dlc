@@ -103,3 +103,21 @@ it('includes parked runs, unknown and stopping jobs and undelivered answers, exc
     await expect(inspect()).rejects.toThrow(/admission/);
   });
 });
+
+it('cannot schedule from an older transaction snapshot after a drain closes admission', async () => {
+  const f = await intentFixture(platform);
+  await withIntentDrain(pool, (_, setActive) => setActive(null, hash));
+  let attempts = 0;
+  await expect(
+    transaction(pool, async (db) => {
+      await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      await db.query('SELECT 1 FROM intent_admission');
+      if (++attempts === 1) await withIntentDrain(pool, (_, setActive) => setActive(hash, null));
+      await db.query(
+        "INSERT INTO process_records(execution_id,record_key,data) VALUES($1,'INTENT#late','{}')",
+        [f.executionId],
+      );
+    }),
+  ).rejects.toMatchObject({ code: 'AI503' });
+  expect(attempts).toBe(2);
+});

@@ -15,8 +15,13 @@ CREATE OR REPLACE FUNCTION public.check_intent_admission() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
   IF TG_RELID <> 'public.process_records'::regclass OR
-     NOT pg_try_advisory_xact_lock_shared(hashtextextended('aidlc.intent.drain', 0)) OR
-     NOT EXISTS (SELECT FROM public.intent_admission WHERE active_sha256 IS NOT NULL) THEN
+     NOT pg_try_advisory_xact_lock_shared(hashtextextended('aidlc.intent.drain', 0)) THEN
+    RAISE EXCEPTION 'Intent admission is closed' USING ERRCODE = 'AI503';
+  END IF;
+  -- Read only after acquiring the fence. A repeatable-read transaction
+  -- that saw a prior activation must also fail on a concurrent closure.
+  PERFORM FROM public.intent_admission WHERE active_sha256 IS NOT NULL FOR SHARE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'Intent admission is closed' USING ERRCODE = 'AI503';
   END IF;
   RETURN NULL;
