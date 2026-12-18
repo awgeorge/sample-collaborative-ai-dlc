@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildEventRow } from '../../v2-process-keys.js';
-import { conditionalFailure, membershipAccessGeneration } from '../contracts.js';
+import { checkProfile, UnsupportedCheck, verifyCheckResult } from '../intent-checks.js';
+import {
+  conditionalFailure,
+  membershipAccessGeneration,
+  requireFields,
+  requireIdentifier,
+} from '../contracts.js';
 import { intentGitBranch, UnsupportedGitHubSnapshot } from '../intent-github.js';
 import { intentKey } from '../intent-workflow.js';
 import { requireIntentAccess } from './access.js';
@@ -9,6 +15,61 @@ import { stageFor } from './intent-cursor.js';
 
 const running = { state: 'RUNNING' };
 const waiting = { state: 'WAITING' };
+
+function checkTarget(run, binding, target, checkpoint) {
+  const { scope, workerProfile } = run;
+  const checkId = intentKey(
+    scope,
+    'check',
+    binding.repo,
+    binding.checks,
+    target,
+    checkpoint.dispatchId,
+    checkpoint.sha256,
+    workerProfile,
+  );
+  return { binding, target, checkpoint, checkId, workerProfile };
+}
+
+function checkTargets(run, review) {
+  const checkpoint = review?.checkpoint ?? run.github.pending.checkpoint;
+  const lane = run.section?.merging?.lane;
+  return run.plan.github
+    .filter((b) => b.checks)
+    .flatMap((binding) => [
+      ...(lane ? [checkTarget(run, binding, 'unit', lane)] : []),
+      checkTarget(run, binding, review?.slug ? 'unit' : 'integrated', checkpoint),
+    ]);
+}
+
+// Revalidate the persisted evidence before every ref write, including retries.
+// A report for an earlier tree, lane, run, or worker profile is never reusable.
+function requireReport(task, report, tree) {
+  requireFields(report, ['checkId', 'runtimeVersion', 'tree', 'diff', 'result']);
+  requireIdentifier(report.runtimeVersion, 'runtimeVersion');
+  requireFields(report.diff, ['added', 'modified', 'deleted']);
+  const result = verifyCheckResult(report.result);
+  if (
+    task.binding.checks !== checkProfile ||
+    report.checkId !== task.checkId ||
+    typeof report.tree !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(report.tree) ||
+    !['added', 'modified', 'deleted'].every(
+      (key) => Number.isSafeInteger(report.diff[key]) && report.diff[key] >= 0,
+    ) ||
+    (tree !== undefined && (tree !== report.tree || result.status !== 'passed'))
+  )
+    throw new UnsupportedCheck();
+  return result;
+}
+
+export function requireDeliveryCheck(run, binding, head) {
+  if (!binding.checks) return;
+  const task = checkTarget(run, binding, 'integrated', run.checkpoint);
+  const report = run.github.checks?.find((row) => row.checkId === task.checkId);
+  if (!head?.tree) throw new UnsupportedCheck();
+  requireReport(task, report, head.tree);
+}
 
 export async function beginGitPublication({ db, run }, checkpoint, put, clock) {
   if (!run.workerProfile || !checkpoint?.ref) throw conditionalFailure('Missing sealed workspace');
@@ -41,12 +102,63 @@ export async function authorizeGitHub(context) {
 export function createGitProgress({ current, read, put, saveMeta, ids, clock, advance, sections }) {
   function failed(context, reason) {
     const { section } = context.run;
-    const cursor = section?.lanes.find((lane) => lane.slug === section.merging?.unitSlug);
+    const cursor =
+      context.cursor ?? section?.lanes.find((lane) => lane.slug === section.merging?.unitSlug);
     return sections.failed({ ...context, cursor }, reason);
   }
 
   const revoked = (context) =>
     failed(context, 'The starter no longer has the original GitHub publication authority');
+
+  // A gate and its subsequent publication read the same immutable receipt.
+  // A different callback, unit or merged checkpoint requires a fresh check.
+  async function verifyChecks(context, review) {
+    const { db, run } = context;
+    const { scope, github } = run;
+    const { prepared = [], published = 0 } = github.pending ?? {};
+    const bindings = run.plan.github;
+    const checks = [];
+    for (const target of checkTargets(run, review)) {
+      const receipt = await read(scope.intentId, 'INTENT_CHECK#' + target.checkId, db);
+      if (!receipt && !prepared.length && !published)
+        return {
+          action: {
+            git: {
+              scope,
+              bindings,
+              kind: 'check',
+              seed: github.seed,
+              ...target,
+              reviewCallback: review?.callback,
+            },
+            github,
+          },
+        };
+      const index = bindings.indexOf(target.binding);
+      const candidate = prepared[index];
+      let tree = candidate?.tree;
+      // A lane that made no changes has no unit commit, so its tree must
+      // still be the one at the pinned fork point.
+      if (candidate && target.target === 'unit')
+        tree = (candidate.unit ?? run.section.merging.base.github[index]).tree;
+      try {
+        if (candidate && !tree) throw new UnsupportedCheck();
+        if (requireReport(target, receipt?.report, tree).status !== 'passed')
+          throw new UnsupportedCheck();
+      } catch {
+        return {
+          action: await failed(context, 'Missing or stale governed build and test evidence'),
+        };
+      }
+      checks.push(receipt.report);
+    }
+    return { checks };
+  }
+
+  async function review(context) {
+    if (!(await hasGitHubAccess(context))) return revoked(context);
+    return (await verifyChecks(context, context.cursor)).action;
+  }
 
   async function inspect(context) {
     const { run } = context;
@@ -62,6 +174,8 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         github,
       };
     const { prepared, published, checkpoint, date } = pending;
+    const { action, checks } = await verifyChecks(context);
+    if (action) return action;
     const key = checkpoint.dispatchId;
     if (prepared.length < bindings.length) {
       const i = prepared.length;
@@ -103,12 +217,12 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
       git:
         published < bindings.length
           ? { ...task, kind: 'publish', binding: bindings[published], result: prepared[published] }
-          : { ...task, kind: 'verify', prepared },
+          : { ...task, kind: 'verify', prepared, checks },
       github,
     };
   }
 
-  async function event({ db, meta, run }, type, summary, detail) {
+  async function event({ db, meta, run, cursor }, type, summary, detail) {
     await put(
       db,
       buildEventRow({
@@ -121,26 +235,52 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         detail,
         stageInstanceId: run.section ? null : run.plan.stages[run.index].stageInstanceId,
         sectionIndex: run.section?.index,
-        unitSlug: run.section?.merging?.unitSlug,
+        unitSlug: cursor?.slug ?? run.section?.merging?.unitSlug,
       }),
       true,
     );
   }
 
   async function execute({ git, github }, dispatch) {
+    const owned = (act) =>
+      current(
+        git.scope,
+        async (context) => {
+          if (!isDeepStrictEqual(context.run.github, github)) return running;
+          if (
+            git.reviewCallback &&
+            (context.cursor?.callback !== git.reviewCallback ||
+              !isDeepStrictEqual(context.cursor.checkpoint, git.checkpoint))
+          )
+            return running;
+          if (
+            git.kind === 'check' &&
+            (await read(git.scope.intentId, 'INTENT_CHECK#' + git.checkId, context.db))
+          )
+            return running;
+          return act(context);
+        },
+        git.reviewCallback,
+      );
     let result;
     try {
       if (!dispatch.repository) throw conditionalFailure('GitHub integration is unavailable');
       result = await dispatch.repository(git, async () => {
         // The token exchange and ref read may race revocation or a retry.
         // A superseded controller must never issue a fresh branch mutation.
-        const allowed = await current(git.scope, async (context) => {
-          if (!isDeepStrictEqual(context.run.github, github)) return false;
+        const allowed = await owned(async (context) => {
           await authorizeGitHub(context);
           return true;
         });
         if (allowed !== true) throw conditionalFailure();
       });
+      if (git.kind === 'check') {
+        try {
+          requireReport(git, result);
+        } catch {
+          throw new UnsupportedCheck();
+        }
+      }
       if (
         (git.kind === 'publish' && result !== git.result.sha) ||
         (git.kind === 'verify' &&
@@ -152,10 +292,14 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         throw conditionalFailure();
     } catch (error) {
       // Never store provider bodies or exception text in the workflow.
-      return current(git.scope, async (context) => {
+      return owned(async (context) => {
         const { db, run, meta } = context;
-        if (!isDeepStrictEqual(run.github, github)) return running;
         if (!(await hasGitHubAccess(context))) return revoked(context);
+        if (error instanceof UnsupportedCheck)
+          return failed(
+            context,
+            'Unsupported TypeScript project, changed protected test, or invalid check evidence',
+          );
         if (
           error instanceof UnsupportedGitHubSnapshot &&
           ['checkout', 'prepare'].includes(git.kind)
@@ -199,9 +343,8 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
         return waiting;
       });
     }
-    return current(git.scope, async (context) => {
+    return owned(async (context) => {
       const { db, run } = context;
-      if (!isDeepStrictEqual(run.github, github)) return running;
       const state = run.github;
       if (!(await hasGitHubAccess(context))) {
         // A ref update can succeed just before revocation. Preserve the verified
@@ -221,6 +364,45 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
       } else if (git.kind === 'checkout') {
         state.seed = result;
         run.checkpoint = { ...result, github: state.pins };
+      } else if (git.kind === 'check') {
+        const { status, tests } = result.result;
+        const detail = {
+          repo: git.binding.repo,
+          profile: git.binding.checks,
+          target: git.target,
+          dispatchId: git.checkpoint.dispatchId,
+          checkpointSha256: git.checkpoint.sha256,
+          report: result,
+        };
+        await put(
+          db,
+          {
+            executionId: git.scope.intentId,
+            sk: 'INTENT_CHECK#' + git.checkId,
+            orchestratorRunId: git.scope.orchestratorRunId,
+            ...detail,
+          },
+          true,
+        );
+        await event(
+          context,
+          'v2.git.checks',
+          'Build and tests for ' +
+            git.binding.repo +
+            ' (' +
+            git.target +
+            ') finished with ' +
+            status +
+            ' (' +
+            tests +
+            ' passed)',
+          detail,
+        );
+        if (status !== 'passed')
+          return failed(
+            context,
+            'Governed build and tests failed for ' + git.binding.repo + ' (' + status + ')',
+          );
       } else if (git.kind === 'prepare') {
         if (
           result.repo !== git.binding.repo ||
@@ -243,6 +425,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
           merged: r.expected === r.sha ? 'up_to_date' : true,
         }));
         state.heads = heads;
+        if (git.checks.length) state.checks = git.checks;
         delete state.pending;
         const dispatchId = checkpoint.dispatchId;
         await put(
@@ -253,6 +436,7 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
             orchestratorRunId: git.scope.orchestratorRunId,
             dispatchId,
             heads,
+            ...(git.checks.length && { checks: git.checks }),
             integrationResults,
           },
           true,
@@ -279,5 +463,5 @@ export function createGitProgress({ current, read, put, saveMeta, ids, clock, ad
       return running;
     });
   }
-  return { inspect, execute };
+  return { inspect, execute, review };
 }

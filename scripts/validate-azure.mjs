@@ -398,6 +398,7 @@ try {
     createHash('sha256').update('dashboard-release').digest('hex'),
   );
   assert.equal(launch.github[0].issueReaderInstallationId, 42);
+  assert.equal(launch.github[0].checks, 'typescript-v1');
   assert.ok(launch.issues);
 
   console.log('Private intent, dashboard, document and event settings verified.');

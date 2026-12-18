@@ -921,7 +921,7 @@ run "dashboard_intent_release" {
         app_id     = "12345"
         app_key_id = "https://aidlctest-git.vault.azure.net/keys/github/0123456789abcdef0123456789abcdef"
         repositories = [{
-          projectId = "project", repo = "example/app", repositoryId = 33, installationId = 41, issueReaderInstallationId = 42, baseBranch = "main"
+          projectId = "project", repo = "example/app", repositoryId = 33, installationId = 41, issueReaderInstallationId = 42, baseBranch = "main", checks = "typescript-v1"
         }]
       }
     }

@@ -1,3 +1,4 @@
+import { checkProfile } from './intent-checks.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isValidRepoPath, isSafeRef } from '../repo-validation.js';
 import { PlatformError, requireFields, requireIdentifier } from './contracts.js';
@@ -24,10 +25,12 @@ export function intentGitHubBindings(env) {
         'installationId',
         'baseBranch',
         'issueReaderInstallationId',
+        'checks',
       ]);
       const { projectId, repo, repositoryId, installationId, baseBranch } = entry;
       requireIdentifier(projectId, 'projectId');
       if (
+        (entry.checks !== undefined && entry.checks !== checkProfile) ||
         !isValidRepoPath(repo) ||
         !/^[a-zA-Z0-9-]+\/[\w.-]+$/.test(repo) ||
         ![repositoryId, installationId].every((id) => Number.isSafeInteger(id) && id > 0) ||
@@ -85,7 +88,13 @@ export function requireGitHubBinding(bindings, projectId, binding, issues = fals
   if (
     binding.projectId !== projectId ||
     (issues && !binding.issueReaderInstallationId) ||
-    !bindings.some((b) => isDeepStrictEqual(issues ? b : gitBinding(b), binding))
+    !bindings.some((b) => {
+      // A later opt-in must not retarget a pre-checks run. New checked runs
+      // fail closed if the configured toolchain is removed or replaced.
+      const { checks: _profile, ...legacy } = b;
+      const selected = binding.checks ? b : legacy;
+      return isDeepStrictEqual(issues ? selected : gitBinding(selected), binding);
+    })
   )
     throw invalid();
 }

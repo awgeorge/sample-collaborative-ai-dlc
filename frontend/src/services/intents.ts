@@ -96,7 +96,7 @@ export interface Intent {
     runVersion?: string;
     lanesParked?: boolean;
     gitRecovery?: {
-      operation: 'pin' | 'checkout' | 'prepare' | 'publish' | 'verify';
+      operation: 'pin' | 'checkout' | 'check' | 'prepare' | 'publish' | 'verify';
       repo?: string;
       confirmed: number;
       total: number;

@@ -119,12 +119,15 @@ try {
     const { entries } = JSON.parse(await tool('list_workspace', {}));
     if (entries.includes('.aidlc/') || !entries.includes('readme'))
       throw Error('unexpected listing');
-    const path = 'src/response.txt';
+    const path = 'src/response.ts';
     if (resume) {
       const { untrustedText } = JSON.parse(await tool('read_workspace_file', { path }));
       if (untrustedText !== 'parked') throw Error('missing parked changes');
       await tool('delete_workspace_file', { path: 'scratch.txt' });
-      await tool('write_workspace_file', { path, content: 'answered on main' });
+      await tool('write_workspace_file', {
+        path,
+        content: 'export const response: string = "answered on main";',
+      });
     } else {
       await tool('write_workspace_file', { path, content: 'parked' });
       await tool('write_workspace_file', { path: 'scratch.txt', content: 'temporary' });

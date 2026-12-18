@@ -3,6 +3,7 @@ import { cleanupGateDrafts, retireGateDraft } from './gate-documents.js';
 import { createIntentFiles } from './intent-files.js';
 import { createIntentDelivery } from './intent-delivery.js';
 import { createIntentSections } from './intent-sections.js';
+import { checkProfile } from '../intent-checks.js';
 import { beginGitPublication, createGitProgress } from './intent-github.js';
 import { bindIntentGitHub, intentGitBranch } from '../intent-github.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
@@ -150,6 +151,12 @@ export function createIntentWorkflowRepository({
         throw new PlatformError(
           'UNSUPPORTED_INTENT_PLAN',
           'Code generation requires an approved GitHub repository',
+          409,
+        );
+      if (plan.github.some((b) => b.checks !== checkProfile))
+        throw new PlatformError(
+          'UNSUPPORTED_INTENT_PLAN',
+          'Code generation requires an approved build and test profile for every repository',
           409,
         );
       plan.githubWorkspace = 1;
@@ -615,6 +622,10 @@ export function createIntentWorkflowRepository({
     };
     if (stage.stageId === run.plan.unitProducerId && !(await sections.promote(context)))
       return finish(context, 'FAILED', 'Missing, changed or invalid unit dependency plan');
+    if (stage.humanValidation === 'required' && run.plan.github?.some((b) => b.checks)) {
+      const action = await gitProgress.review(context);
+      if (action) return action;
+    }
     if (stage.humanValidation === 'required')
       return {
         gate: {

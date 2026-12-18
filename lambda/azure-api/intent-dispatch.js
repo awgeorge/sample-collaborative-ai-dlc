@@ -1,5 +1,5 @@
 import { unobserved } from '../shared/platform/telemetry.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createAzureGrantKeys, keyReference } from '../shared/platform/azure/grants.js';
 import { isSessionPoolOrigin } from '../shared/platform/azure/quorum-configuration.js';
 import { canonicalJson } from '../shared/workflow-checkpoint.js';
@@ -21,7 +21,8 @@ import { isPinnedCopilotModel } from '../shared/platform/quorum-model.js';
 import { hasDirectMcpServers } from '../shared/runtime-mcp-policy.js';
 import { intentRoute } from './intent-client.js';
 import { createGitHubDelivery } from '../shared/platform/intent-github-delivery.js';
-import { createGitHubObjects } from '../shared/platform/intent-github-objects.js';
+import { verifyCheckResult, UnsupportedCheck } from '../shared/platform/intent-checks.js';
+import { checkProject, createGitHubObjects } from '../shared/platform/intent-github-objects.js';
 import { UnsupportedGitHubSnapshot } from '../shared/platform/intent-github.js';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -239,6 +240,60 @@ export function createAzureIntentDispatcher({
     return readHttpJson(response, operation === 'result' ? intentSessionLimit : 2048);
   }
 
+  function verifyProbe(probe) {
+    ensure(
+      probe.runtimeVersion === runtimeVersion &&
+        Object.entries(endpoints).every(([name, value]) => probe[name] === value) &&
+        /^[a-f0-9]{64}$/.test(probe.challenge),
+    );
+  }
+
+  // A read-only rerun may allocate another disposable verifier after an
+  // ambiguous transport failure. Never reuse a model session or issue a grant.
+  async function checkRepository(task, project, beforeSend) {
+    const job = { sessionId: randomUUID() };
+    ensure(task.workerProfile === profile);
+    try {
+      const probe = await post(job, 'challenge');
+      verifyProbe(probe);
+      const { sources, tree, diff } = project;
+      const response = await post(
+        { ...job, challenge: probe.challenge },
+        'check',
+        {
+          dispatchId: task.checkId,
+          runtimeVersion,
+          profile: task.binding.checks,
+          deadline: Date.now() + 30000,
+          sources,
+        },
+        async () => {
+          await beforeSend();
+          return true;
+        },
+      );
+      requireFields(response, ['dispatchId', 'runtimeVersion', 'result']);
+      ensure(response.dispatchId === task.checkId && response.runtimeVersion === runtimeVersion);
+      return {
+        checkId: task.checkId,
+        runtimeVersion,
+        tree,
+        diff,
+        result: verifyCheckResult(response.result),
+      };
+    } catch (error) {
+      if (
+        error instanceof InvalidEvidence ||
+        error.code === 'UNSUPPORTED_FIELD' ||
+        error.code === 'INVALID_INPUT'
+      )
+        throw new UnsupportedCheck();
+      throw error;
+    } finally {
+      await post(job, 'stop');
+    }
+  }
+
   async function start(ticket, context) {
     const { job, dispatch, checkpoint: prior } = context;
     const payload = command(context, Boolean(copilotEndpoint));
@@ -258,11 +313,7 @@ export function createAzureIntentDispatcher({
       return marked.job.state === 'queued';
     });
     if (!probe) return true;
-    ensure(
-      probe.runtimeVersion === runtimeVersion &&
-        Object.entries(endpoints).every(([name, value]) => probe[name] === value) &&
-        /^[a-f0-9]{64}$/.test(probe.challenge),
-    );
+    verifyProbe(probe);
     const now = Date.parse(job.issuedAt);
     const grant = await issueGatewayGrant(
       {
@@ -466,15 +517,27 @@ export function createAzureIntentDispatcher({
       for (const b of bindings) pins.push(await objects.pin(projectId, b));
       return pins;
     }
-    if (kind === 'checkout')
+    if (kind === 'checkout') {
+      const entries = await objects.checkout(projectId, bindings, task.pins);
+      for (const b of bindings) if (b.checks) checkProject(b, bindings.length > 1, { entries });
       return saveWorkspace(scope, {
         version: 1,
         dispatchId: task.key,
         stageInstanceId: 'github-source',
         cli: null,
         cliSessionId: null,
-        entries: await objects.checkout(projectId, bindings, task.pins),
+        entries,
       });
+    }
+    if (kind === 'check') {
+      const project = checkProject(
+        binding,
+        bindings.length > 1,
+        await load(task.checkpoint),
+        await load(task.seed),
+      );
+      return checkRepository(task, project, beforeWrite);
+    }
     if (kind === 'prepare')
       return objects.prepare({
         ...task,

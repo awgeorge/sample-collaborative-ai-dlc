@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { bindIntentGitHub, intentGitHubBindings } from '../intent-github.js';
+import { bindIntentGitHub, intentGitHubBindings, requireGitHubBinding } from '../intent-github.js';
+import { checkProject } from '../intent-github-objects.js';
+import { createGitProgress, requireDeliveryCheck } from '../postgres/intent-github.js';
 import { createIntentGitHubAccess } from '../azure/intent-github.js';
 
 const projectId = randomUUID();
@@ -41,6 +43,8 @@ it('binds only exact project and GitHub.com repository identities', () => {
     { installationId: 0 },
     { repositoryId: null },
     { extra: true },
+    { checks: 'npm test' },
+    { checks: { command: 'tsc' } },
   ])
     expect(() =>
       intentGitHubBindings({
@@ -186,4 +190,79 @@ it('separates read-only issue imports from controller issue writes and preserves
       issueReader: true,
     }),
   ).toThrow();
+});
+
+const checked = { ...binding, checks: 'typescript-v1' };
+it('keeps earlier GitHub runs pinned and denies removed check profiles', () => {
+  expect(() => requireGitHubBinding([checked], projectId, binding)).not.toThrow();
+  expect(() => requireGitHubBinding([binding], projectId, checked)).toThrow();
+});
+
+it('rejects unsupported toolchains and removal of pinned tests even with replacement tests', () => {
+  const file = (name, source) => [
+    'workspace/' + name,
+    'file',
+    Buffer.from(source).toString('base64'),
+  ];
+  const src = file('src/example.ts', 'export const value=1;');
+  const test = file('test/run.test.ts', 'export function testExample(){return true;}');
+  const seed = { entries: [src, test] };
+  expect(() =>
+    checkProject(checked, false, { entries: [...seed.entries, file('package.json', '{}')] }),
+  ).toThrow();
+  expect(() =>
+    checkProject(checked, false, { entries: [src, file('test/other.test.ts', '')] }, seed),
+  ).toThrow();
+});
+
+it('requires separate matching unit and integrated checks on ref retries and PR delivery', async () => {
+  const receipts = new Map();
+  const progress = createGitProgress({
+    read: async (_, sk) => receipts.get(sk),
+    sections: { failed: () => ({ state: 'FAILED' }) },
+  });
+  const lane = { dispatchId: 'a'.repeat(64), sha256: 'b'.repeat(64) };
+  const checkpoint = { dispatchId: 'c'.repeat(64), sha256: 'd'.repeat(64) };
+  const pending = { checkpoint, prepared: [], published: 0 };
+  const run = {
+    scope: { intentId: randomUUID(), orchestratorRunId: randomUUID(), projectId },
+    workerProfile: 'pinned',
+    plan: { github: [checked] },
+    github: { pins: [binding], seed: {}, pending },
+    checkpoint,
+    section: { lanes: [], merging: { lane, base: { github: [{ tree: '0'.repeat(40) }] } } },
+  };
+  const inspect = () =>
+    progress.inspect({ run, meta: {}, db: { query: async () => ({ rows: [] }) } });
+  async function record(target, tree) {
+    const { git } = await inspect();
+    expect(git).toMatchObject({ kind: 'check', target });
+    const report = {
+      checkId: git.checkId,
+      runtimeVersion: 'v1',
+      tree,
+      diff: { added: 0, modified: 1, deleted: 0 },
+      result: { status: 'passed', tests: 1, buildSha256: 'f'.repeat(64) },
+    };
+    receipts.set('INTENT_CHECK#' + git.checkId, { report });
+    return report;
+  }
+  const unit = await record('unit', '1'.repeat(40));
+  const joined = await record('integrated', '2'.repeat(40));
+  const candidate = { tree: joined.tree, unit: { tree: unit.tree } };
+  pending.prepared.push(candidate);
+  expect((await inspect()).git.kind).toBe('publish');
+  candidate.unit = {};
+  expect((await inspect()).state).toBe('FAILED');
+  candidate.unit = { tree: unit.tree };
+  pending.published = 1;
+  expect((await inspect()).git.kind).toBe('verify');
+  candidate.tree = unit.tree;
+  expect((await inspect()).state).toBe('FAILED');
+  run.github.checks = [unit, joined];
+  expect(() => requireDeliveryCheck(run, checked, { tree: joined.tree })).not.toThrow();
+  expect(() => requireDeliveryCheck(run, checked, candidate)).toThrow();
+  expect(() => requireDeliveryCheck(run, checked, {})).toThrow();
+  run.scope.orchestratorRunId = randomUUID();
+  expect(() => requireDeliveryCheck(run, checked, { tree: joined.tree })).toThrow();
 });

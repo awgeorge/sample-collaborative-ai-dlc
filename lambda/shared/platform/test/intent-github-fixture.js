@@ -7,7 +7,7 @@ import { vi } from 'vitest';
 
 // Exercise Git's actual object encoding, ancestry and refs. Only the HTTP
 // boundary is simulated. The fixtures have no remotes or inherited config.
-export async function githubFixture(projectId, names = ['sample/app', 'sample/library']) {
+export async function githubFixture(projectId, names = ['sample/app', 'sample/library'], project) {
   const dir = await mkdtemp(join(tmpdir(), 'hosted-git-'));
   const cleanup = () => rm(dir, { recursive: true, force: true });
   const bindings = names.map((repo, i) => ({
@@ -46,11 +46,17 @@ export async function githubFixture(projectId, names = ['sample/app', 'sample/li
     git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/heads/' + branch]) || null;
   for (const repo of names) {
     git(repo, ['init', '--bare', '--initial-branch=main', '--object-format=sha1']);
-    const files = ['readme', 'dir/run', 'dir.txt'].map((path, i) => ({
-      path,
-      mode: i === 1 ? '100755' : '100644',
-      sha: git(repo, ['hash-object', '-w', '--stdin'], repo + ' ' + path),
-    }));
+    const files = project
+      ? Object.entries(project).map(([path, source]) => ({
+          path,
+          mode: '100644',
+          sha: git(repo, ['hash-object', '-w', '--stdin'], source),
+        }))
+      : ['readme', 'dir/run', 'dir.txt'].map((path, i) => ({
+          path,
+          mode: i === 1 ? '100755' : '100644',
+          sha: git(repo, ['hash-object', '-w', '--stdin'], repo + ' ' + path),
+        }));
     const initial = git(repo, ['commit-tree', tree(repo, files), '-m', 'seed']);
     git(repo, ['update-ref', 'refs/heads/main', initial]);
   }

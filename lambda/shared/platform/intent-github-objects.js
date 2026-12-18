@@ -9,6 +9,7 @@ import {
   checkContent,
   validateEntry,
 } from './intent-checkpoint.js';
+import { checkProfile, checkSources, UnsupportedCheck } from './intent-checks.js';
 import { UnsupportedGitHubSnapshot } from './intent-github.js';
 
 function sha(value) {
@@ -78,6 +79,46 @@ function hashTree(dir) {
     .update('tree ' + bytes.length + '\0')
     .update(bytes)
     .digest('hex');
+}
+
+// Use exactly the same path mapping, modes and Git object encoding as prepare.
+// Only the selected repository's TypeScript reaches the verifier.
+export function checkProject(binding, multi, checkpoint, seed = checkpoint) {
+  if (binding.checks !== checkProfile) throw new UnsupportedCheck();
+  const prefix = root(binding.repo, multi);
+  const current = files(checkpoint, prefix);
+  const original = files(seed, prefix);
+  const sources = [];
+  const diff = { added: 0, modified: 0, deleted: 0 };
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  for (const [name, file] of current) {
+    const before = original.get(name);
+    if (!before) diff.added++;
+    else if (before.sha !== file.sha || before.mode !== file.mode) diff.modified++;
+    if (
+      protectedGitHubWorkflow(name) ||
+      /(?:^|\/)(?:readme|license|notice)$|\.(?:md|txt)$/i.test(name)
+    )
+      continue;
+    if (!name.endsWith('.ts') || file.mode !== '100644') throw new UnsupportedCheck();
+    try {
+      sources.push([name, decoder.decode(Buffer.from(file.content, 'base64'))]);
+    } catch {
+      throw new UnsupportedCheck();
+    }
+  }
+  for (const [name, file] of original) {
+    if (!current.has(name)) diff.deleted++;
+    if (
+      name.startsWith('test/') &&
+      name.endsWith('.test.ts') &&
+      current.get(name)?.sha !== file.sha
+    )
+      throw new UnsupportedCheck();
+  }
+  sources.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  checkSources(sources);
+  return { sources, diff, tree: gitTreeId(current.values()) };
 }
 
 export function createGitHubObjects(access) {
@@ -243,7 +284,10 @@ export function createGitHubObjects(access) {
       branch,
       expected: prior?.sha ?? null,
       ...next,
-      ...(unit && unit.sha !== lane.base.sha && { unit: { branch: lane.branch, sha: unit.sha } }),
+      ...(unit &&
+        unit.sha !== lane.base.sha && {
+          unit: { branch: lane.branch, sha: unit.sha, ...(binding.checks && { tree: unit.tree }) },
+        }),
     };
   }
 

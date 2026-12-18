@@ -6,7 +6,7 @@ import { deliveryKey } from '../../v2-process-keys.js';
 import { conditionalFailure } from '../contracts.js';
 import { intentGitBranch } from '../intent-github.js';
 import { transaction } from './database.js';
-import { authorizeGitHub } from './intent-github.js';
+import { authorizeGitHub, requireDeliveryCheck } from './intent-github.js';
 
 const later = (now, ms) => new Date(Date.parse(now) + ms).toISOString();
 const integrated = (r) =>
@@ -15,7 +15,8 @@ const cleaned = (r) => ['retained', 'removed'].includes(r.cleanup);
 
 function targets(run) {
   const { pins, heads } = run.github;
-  return run.plan.github.map(({ projectId, repo, baseBranch }, i) => {
+  return run.plan.github.map((binding, i) => {
+    const { projectId, repo, baseBranch } = binding;
     const pin = pins[i],
       head = heads[i];
     if (
@@ -25,6 +26,7 @@ function targets(run) {
       run.github.pending
     )
       throw conditionalFailure();
+    requireDeliveryCheck(run, binding, head);
     return {
       repoId: repo,
       provider: 'github',

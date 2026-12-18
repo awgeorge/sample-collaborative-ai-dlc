@@ -464,7 +464,9 @@ export function IntentOutcomeCallout({
               ? 'publication'
               : operation === 'prepare'
                 ? 'commit preparation'
-                : 'source checkout';
+                : operation === 'check'
+                  ? 'build and tests'
+                  : 'source checkout';
         title =
           'GitHub ' +
           waitingFor +

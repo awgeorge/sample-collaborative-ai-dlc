@@ -79,7 +79,9 @@ export function createIntentLifecycle({
         : null;
       let parked = false;
       const gitBlocked = Boolean(
-        meta.hostedGitRecovery?.canCancel && run.github?.blocked && run.github.pending,
+        meta.hostedGitRecovery?.canCancel &&
+        run.github?.blocked &&
+        (run.github.pending || meta.hostedGitRecovery.operation === 'check'),
       );
       if (
         gitBlocked ||

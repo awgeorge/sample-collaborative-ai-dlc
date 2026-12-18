@@ -256,6 +256,12 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
     ) {
       await f.intent.cancel(f.scope);
     }
+    if (path === '/intent/check' && faults.check) {
+      const responseBody = await response.json();
+      if (faults.check === 'lost') throw Error('lost verifier reply');
+      if (faults.check === 'swapped')
+        return Response.json({ ...responseBody, dispatchId: '0'.repeat(64) });
+    }
     if (faults.start && path === '/intent/start') {
       await response.body.cancel();
       throw Error('lost start reply');
@@ -325,6 +331,103 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
     management,
   };
 }
+
+it.for(['test_failed', 'build_failed', 'protected', 'lost', 'swapped'])(
+  'checks both projects before any publication and handles %s',
+  async (failure, { onTestFinished }) => {
+    const repos = ['sample/one', 'sample/two'];
+    const f = await setup(undefined, undefined, undefined, [{}], repos);
+    const github = await githubFixture(f.scope.projectId, repos, {
+      'src/value.ts': 'export const value: number = 0;',
+      'test/value.test.ts':
+        'import {value} from "../src/value.js"; export function testValue(){return value===1;}',
+    });
+    onTestFinished(github.cleanup);
+    for (const b of github.bindings) b.checks = 'typescript-v1';
+    githubBindings.push(...github.bindings);
+    f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
+    f.execute.mockImplementation(async (payload, { store }) => {
+      const { workspaceDir, executionId, stageInstanceId, stageCallbackId, orchestratorRunId } =
+        payload;
+      for (const [index, repo] of repos.entries()) {
+        const value =
+          index === 0
+            ? '1'
+            : failure === 'build_failed'
+              ? '"private-code"'
+              : failure === 'test_failed'
+                ? '2'
+                : '1';
+        await writeFile(
+          join(workspaceDir, repo, 'src/value.ts'),
+          'export const value: number = ' + value + ';',
+        );
+        if (index && failure === 'protected')
+          await writeFile(
+            join(workspaceDir, repo, 'test/value.test.ts'),
+            'export function testValue(){return true;}',
+          );
+      }
+      await store.updateStageState({
+        executionId,
+        stageInstanceId,
+        ownership: { stageInstanceId, stageCallbackId, orchestratorRunId },
+        state: 'SUCCEEDED',
+      });
+      return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+    });
+    const advance = async () => {
+      for (let n = 0; n < 20; n++) {
+        const { state } = await f.step();
+        if (state !== 'RUNNING') return state;
+      }
+      throw Error('Did not settle');
+    };
+    await f.start();
+    expect(await advance()).toBe('WAITING');
+    expect(await f.tick()).toBe('pending');
+    await vi.waitFor(async () => expect(await f.tick()).toBe('stopped'), { timeout: 5000 });
+    if (['lost', 'swapped'].includes(failure)) f.faults.check = failure;
+    const state = await advance();
+    expect(github.writes).toEqual([]);
+    expect(github.fetchImpl.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    expect(f.dispatch).toHaveBeenCalledOnce();
+    if (failure === 'lost') {
+      expect(state).toBe('WAITING');
+      expect((await f.read()).hostedGitRecovery.operation).toBe('check');
+      delete f.faults.check;
+      expect(await advance()).toBe('SUCCEEDED');
+      expect(github.writes).toHaveLength(2);
+      const ids = f.requests.filter((r) => r.path === '/intent/check').map((r) => r.id);
+      expect(new Set(ids).size).toBe(3);
+      const remote = deliveryFixture(github);
+      const { reconcileDelivery } = f.make({ githubAccess: remote.access });
+      for (const _repo of repos) expect(await reconcileDelivery()).toBe('done');
+      expect(remote.pulls).toHaveLength(2);
+      for (const pull of remote.pulls) remote.merge(pull);
+      await deliveryDue(f);
+      for (let i = 0; i < 8; i++) if ((await reconcileDelivery()) === 'idle') break;
+      expect(remote.deleted).toHaveLength(2);
+      expect(
+        ids.every((id) =>
+          f.requests.some((r) => r.id === id && r.path === '/.management/stopSession'),
+        ),
+      ).toBe(true);
+    } else {
+      expect(state).toBe('FAILED');
+      expect(await advance()).toBe('FAILED');
+      const { rows } = await pool.query(
+        "SELECT data FROM process_records WHERE execution_id=$1 AND starts_with(record_key,'INTENT_CHECK#')",
+        [f.executionId],
+      );
+      expect(JSON.stringify(rows)).not.toContain('private-code');
+      if (failure.endsWith('_failed'))
+        expect(rows.map(({ data }) => data.report.result.status).sort()).toEqual(
+          [failure, 'passed'].sort(),
+        );
+    }
+  },
+);
 
 it('stops an unsupported pinned source without queuing workers or retrying GitHub', async ({
   onTestFinished,
@@ -573,6 +676,23 @@ async function startTools(tools, errors, root) {
   return 'https://127.0.0.1:' + server.address().port + '/api/intent/mcp';
 }
 
+it('rejects a GitHub code generation plan without a pinned check profile before scheduling', async () => {
+  const repo = 'sample/legacy';
+  const f = await copilotFixture(platform, pool, [{ produces: ['code-generation-plan'] }], {
+    repos: [repo],
+    gitProvider: 'github',
+  });
+  githubBindings.push({
+    projectId: f.scope.projectId,
+    repo,
+    repositoryId: 123,
+    installationId: 456,
+    baseBranch: 'main',
+  });
+  await expect(f.start()).rejects.toThrow(/build and test profile/);
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+
 it('rejects hosted code generation without a bound repository before scheduling', async () => {
   const f = await copilotFixture(platform, pool, [{ produces: ['code-generation-plan'] }]);
   await expect(f.start()).rejects.toMatchObject({ code: 'UNSUPPORTED_INTENT_PLAN' });
@@ -593,9 +713,17 @@ it.for([false, true])(
       );
       const repo = 'sample/service';
       const f = await setup(command, root, undefined, undefined, hosted ? [repo] : undefined);
-      const github = hosted && (await githubFixture(f.scope.projectId, [repo]));
+      const github =
+        hosted &&
+        (await githubFixture(f.scope.projectId, [repo], {
+          readme: repo + ' readme',
+          'src/response.ts': 'export const response: string = "todo";',
+          'test/response.test.ts':
+            'import { response } from "../src/response.js"; export function testAnswer(){ return response === "answered on main"; }',
+        }));
       if (hosted) {
         onTestFinished(github.cleanup);
+        github.bindings[0].checks = 'typescript-v1';
         githubBindings.push(...github.bindings);
         const attachmentId = randomUUID();
         const bytes = Buffer.from('private issue reference');
@@ -705,6 +833,7 @@ it.for([false, true])(
       if (hosted) {
         expect(await drive()).toEqual({ state: 'WAITING' });
         expect(github.writes).toEqual([]);
+        expect(f.requests.filter((r) => r.path === '/intent/check')).toHaveLength(1);
         await f.answer('approve');
       }
       expect(await drive()).toEqual({ state: 'SUCCEEDED' });
@@ -715,7 +844,30 @@ it.for([false, true])(
         expect(f.observations.map((row) => row.hasReference)).toEqual([true, true]);
         expect(f.observations.map((row) => row.hasAnswerFile)).toEqual([false, true]);
         expect(github.git(repo, ['show', branch + ':readme'])).toBe(repo + ' readme');
-        expect(github.git(repo, ['show', branch + ':src/response.txt'])).toBe('answered on main');
+        expect(github.git(repo, ['show', branch + ':src/response.ts'])).toContain(
+          'answered on main',
+        );
+        const verified = await pool.query(
+          "SELECT data FROM process_records WHERE execution_id=$1 AND starts_with(record_key,'INTENT_CHECK#')",
+          [f.executionId],
+        );
+        expect(verified.rows.map((row) => row.data)).toMatchObject([
+          {
+            repo,
+            profile: 'typescript-v1',
+            report: {
+              tree: github.git(repo, ['rev-parse', branch + '^{tree}']),
+              diff: { added: 0, deleted: 0, modified: 1 },
+              result: { status: 'passed', tests: 1 },
+            },
+          },
+        ]);
+        const verifier = f.requests.find((r) => r.path === '/intent/check');
+        expect(f.requests.filter((r) => r.id === verifier.id).map((r) => r.path)).toEqual([
+          '/intent/challenge',
+          '/intent/check',
+          '/.management/stopSession',
+        ]);
         expect(github.git(repo, ['ls-tree', '-r', '--name-only', branch])).not.toContain(
           'scratch.txt',
         );
