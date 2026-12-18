@@ -1,3 +1,4 @@
+import { intentRoute } from './intent-client.js';
 import { quorumModelConfiguration } from '../shared/platform/azure/quorum-configuration.js';
 import { PlatformError } from '../shared/platform/contracts.js';
 
@@ -56,4 +57,26 @@ export function azureQuorumConfiguration(env = process.env) {
   if (env.AZURE_QUORUM_ENABLED === undefined || env.AZURE_QUORUM_ENABLED === 'false')
     return undefined;
   return quorumModelConfiguration(env, quorumTaskHub(env));
+}
+
+// The API submits a PostgreSQL outbox entry. Only the private controller
+// needs a Durable client or task-hub data permissions.
+export function azureIntentLaunchConfiguration(env = process.env) {
+  if (env.AZURE_INTENT_START_ENABLED === undefined || env.AZURE_INTENT_START_ENABLED === 'false')
+    return;
+  const account = env.INTENT_STORAGE_ACCOUNT;
+  if (
+    env.AZURE_INTENT_START_ENABLED !== 'true' ||
+    !account ||
+    account === env.QUORUM_STORAGE_ACCOUNT ||
+    env.QuorumStorage__blobServiceUri?.replace(/\/$/, '') ===
+      'https://' + account + '.blob.core.windows.net'
+  )
+    throw new PlatformError('INVALID_INTENT_PROFILE', 'A dedicated intent route is required', 503);
+  return {
+    route: intentRoute({ name: env.INTENT_HUB_NAME, account }),
+    model: env.INTENT_COPILOT_MODEL,
+    oauthClientId: env.COPILOT_OAUTH_CLIENT_ID,
+    releaseSha256: env.INTENT_RELEASE_SHA256,
+  };
 }

@@ -4,7 +4,7 @@ import { createApplicationHttp } from '../shared/platform/application-http.js';
 
 /**
  * Only migrated routes are registered. Missing platform domains fail explicitly;
- * this host must not return an empty/success-shaped dashboard or start a run.
+ * new intent starts also require a configured controller route.
  */
 export function createAzureApi({ platform, origin, workflow, log = console }) {
   const application = createApplicationHttp({ platform, workflow, log });
@@ -29,7 +29,7 @@ export function createAzureApi({ platform, origin, workflow, log = console }) {
           provider: 'azure',
           release: 'foundation',
           capabilities: platform.capabilities,
-          executionEnabled: false,
+          executionEnabled: Boolean(platform.controllerActivities?.intentWorkflow?.start),
           cloudQualified: false,
         });
       const handled = await application(request, user, route);

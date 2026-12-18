@@ -20,11 +20,17 @@ import { isExecutionReadOnly, PlatformError } from './contracts.js';
 
 const unpriced = makePriceResolver(null);
 const detailLimit = 4 * 1024 * 1024;
-export const storedIntentCapabilities = (meta, binding) => ({
-  executionEnabled: false,
-  readOnly: isExecutionReadOnly(meta, binding),
-  gateAttachmentsSupported: false,
-});
+export function storedIntentCapabilities(meta, platform) {
+  const readOnly = isExecutionReadOnly(meta, platform.binding);
+  const drafts = platform.controllerActivities?.intentWorkflow?.drafts;
+  const hosted = !readOnly && drafts?.supports(meta);
+  return {
+    executionEnabled: Boolean(hosted),
+    readOnly,
+    gateAttachmentsSupported: false,
+    ...(hosted && { hostedCopilot: { model: meta.cliModels?.copilot ?? drafts.model } }),
+  };
+}
 
 export function createIntentReadHttp({ platform, clock }) {
   const loadPlan = async (meta) => {
@@ -107,7 +113,7 @@ export function createIntentReadHttp({ platform, clock }) {
       delivery,
       executionEnabled: false,
     });
-    Object.assign(body.intent, storedIntentCapabilities(meta, platform.binding));
+    Object.assign(body.intent, storedIntentCapabilities(meta, platform));
     return limited(body);
   };
 }

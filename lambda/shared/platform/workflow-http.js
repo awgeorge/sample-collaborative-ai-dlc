@@ -6,9 +6,10 @@ import { deliverWorkflowSignals } from './workflow-signals.js';
 
 // No hosted listener is configured by default. Accepting an edit without a
 // listener would leave a PLANNING record blocking every other edit and resume.
-export function createWorkflowHttp({ platform, workflow, log }) {
-  if (typeof workflow?.signal !== 'function') return null;
+export function createWorkflowHttp({ platform, workflow, intentRoute, log }) {
+  if (!intentRoute && typeof workflow?.signal !== 'function') return null;
   return async (request, actor, scope, { artifactId, editId, humanTaskId }) => {
+    if (intentRoute && !humanTaskId) throw conditionalFailure();
     const input = await readHttpJson(request, humanTaskId ? 96 * 1024 : undefined);
     let result;
     if (humanTaskId) {
@@ -36,7 +37,7 @@ export function createWorkflowHttp({ platform, workflow, log }) {
         {
           projectId: scope.projectId,
           steering: input.steering?.trim(),
-          intentRoute: workflow.intentRoute,
+          intentRoute: intentRoute ?? workflow.intentRoute,
         },
       );
       if (!answered) throw conditionalFailure('Gate or reviewed evidence changed');
@@ -60,6 +61,8 @@ export function createWorkflowHttp({ platform, workflow, log }) {
       const body = await platform.knowledge.decideQuorumEdit(scope, { ...input, actor, editId });
       result = { status: 200, body };
     }
+    // A separate intent host relays its own route from the durable outbox.
+    if (intentRoute) return result;
     // The state change and signal are already durable. Respond with the
     // committed result even if the immediate send loses its acknowledgement.
     try {

@@ -52,6 +52,7 @@ export const releaseHttpError = (error) => {
 };
 
 export function createReleaseHttp({ platform }) {
+  const pinningEnabled = Boolean(platform.controllerActivities?.intentWorkflow?.drafts);
   const readObject = async (closure, ref) => {
     if (!ref) return '';
     if (closure.objectDigests.get(ref.s3Key) !== ref.sha256)
@@ -90,9 +91,8 @@ export function createReleaseHttp({ platform }) {
       if (channels && !channels[1])
         return result({
           ...(await registry.getChannels({ selectionOnly: !isAdmin })),
-          // Execution creation has not opted into release-based auto-pinning.
-          pinningEnabled: false,
-          executionEnabled: false,
+          pinningEnabled,
+          executionEnabled: pinningEnabled,
           publicationMode: 'operator-bundle',
         });
       if (releases && !releases[1])

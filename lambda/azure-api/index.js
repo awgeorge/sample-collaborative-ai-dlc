@@ -1,11 +1,19 @@
 import { app } from '@azure/functions';
 import { createAzurePlatform } from '../shared/platform/azure/index.js';
-import { azureApiConfiguration, azureQuorumConfiguration } from './config.js';
+import {
+  azureApiConfiguration,
+  azureIntentLaunchConfiguration,
+  azureQuorumConfiguration,
+} from './config.js';
 import { registerPlatformApi } from './functions.js';
 import { publishApplicationEvents } from '../shared/platform/application-events.js';
 
 const quorumDispatch = azureQuorumConfiguration();
-const platform = await createAzurePlatform({ ...azureApiConfiguration(), quorumDispatch });
+const platform = await createAzurePlatform({
+  ...azureApiConfiguration(),
+  quorumDispatch,
+  intentLaunch: azureIntentLaunchConfiguration(),
+});
 registerPlatformApi({
   platform,
   origin: process.env.APPLICATION_ORIGIN,

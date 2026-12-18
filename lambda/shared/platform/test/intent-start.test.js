@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { filesFromCompatibilityFixture } from '../../aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../aidlc-release.js';
 import { createDatabase, migrateDatabase } from '../postgres/database.js';
@@ -8,11 +8,16 @@ import { createPostgresPlatform } from '../postgres/index.js';
 import { withIntentDrain } from '../postgres/intent-drain.js';
 import { createCopilotAuthorizationRepository } from '../postgres/copilot-authorizations.js';
 import { projectInput } from '../project-input.js';
+import { createAzureApi } from '../../../azure-api/http.js';
+import { createIntentClient, intentRoute } from '../../../azure-api/intent-client.js';
+import { azureIntentLaunchConfiguration } from '../../../azure-api/config.js';
+import { deliverWorkflowSignals } from '../workflow-signals.js';
 import { loadIntentPlan } from '../intent-workflow.js';
 
+const taskHub = { name: 'IntentRunV1', account: 'sampleijobs' };
 const intentLaunch = {
   model: 'selected-model',
-  route: 'a'.repeat(64),
+  route: intentRoute(taskHub),
   oauthClientId: randomUUID(),
   releaseSha256: 'b'.repeat(64),
 };
@@ -372,9 +377,11 @@ it('rejects stale edits, request-owned authority, a different OAuth app and disa
   await expect(start()).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
   await withIntentDrain(pool, async (_, setActive) => {
     await expect(start()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
-    await setActive(intentLaunch.releaseSha256, null);
+    await setActive(intentLaunch.releaseSha256, 'a'.repeat(64));
   });
   try {
+    await expect(start()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
+    await withIntentDrain(pool, (_, setActive) => setActive('a'.repeat(64), null));
     await expect(start()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
   } finally {
     await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
@@ -401,4 +408,185 @@ it('rolls back the run and starter claim when the outbox insert fails', async ()
     await pool.query('ALTER TABLE workflow_outbox DROP CONSTRAINT fail_test_start');
   }
   await expect(controller.start(request)).resolves.toMatchObject({ status: 'CREATED' });
+});
+
+function api(userId, enabled = true) {
+  const handle = createAzureApi({
+    origin: 'https://dashboard.invalid',
+    platform: {
+      ...platform,
+      controllerActivities: enabled ? platform.controllerActivities : {},
+      identity: {
+        validateAccessToken: async () => ({
+          userId,
+          groups: userId === other ? ['platform-admin'] : [],
+        }),
+      },
+    },
+  });
+  return async (path, method = 'GET', body) => {
+    const response = await handle(
+      new Request('https://api.invalid/api' + path, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    );
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+}
+
+it('requires explicit hosted startup and selects the separate task hub without exposing a client to the API', () => {
+  const env = {
+    INTENT_HUB_NAME: taskHub.name,
+    INTENT_STORAGE_ACCOUNT: taskHub.account,
+    INTENT_RELEASE_SHA256: intentLaunch.releaseSha256,
+    INTENT_COPILOT_MODEL: intentLaunch.model,
+    COPILOT_OAUTH_CLIENT_ID: intentLaunch.oauthClientId,
+  };
+  expect(azureIntentLaunchConfiguration(env)).toBeUndefined();
+  expect(azureIntentLaunchConfiguration({ ...env, AZURE_INTENT_START_ENABLED: 'true' })).toEqual(
+    intentLaunch,
+  );
+  expect(() =>
+    azureIntentLaunchConfiguration({
+      ...env,
+      AZURE_INTENT_START_ENABLED: 'true',
+      QUORUM_STORAGE_ACCOUNT: taskHub.account,
+    }),
+  ).toThrow();
+  expect(() =>
+    azureIntentLaunchConfiguration({ ...env, AZURE_INTENT_START_ENABLED: '1' }),
+  ).toThrow();
+});
+
+it('follows the dashboard draft, configure, edit and start path into the dedicated Durable listener', async () => {
+  const {
+    scope: { projectId },
+  } = await fork();
+  const path = '/projects/' + projectId + '/intents';
+  const call = api(owner);
+  const off = api(owner, false);
+  expect((await off('/platform/capabilities')).body.executionEnabled).toBe(false);
+  expect((await off(path, 'POST', { prompt: 'Disabled' })).status).toBe(501);
+  expect((await call('/aidlc-release-channels')).body.pinningEnabled).toBe(true);
+  const created = await call(path, 'POST', { draftOnly: true, prompt: 'Do the work' });
+  expect(created).toMatchObject({
+    status: 201,
+    body: {
+      configurationPending: true,
+      executionEnabled: true,
+      hostedCopilot: { model: intentLaunch.model },
+    },
+  });
+  const intentId = created.body.id;
+  const resource = path + '/' + intentId;
+  const launch = resource + '/start';
+  expect((await call(launch, 'POST', { agentCli: 'copilot' })).body.code).toBe(
+    'intent_configuration_required',
+  );
+  const configured = await call(resource, 'PATCH', {
+    ifDraftRevision: 0,
+    configuration: { kind: 'aidlc', initial: true, constructionGateAutonomy: 'gated' },
+  });
+  expect(configured).toMatchObject({
+    status: 200,
+    body: {
+      status: 'DRAFT',
+      draftRevision: 1,
+      methodologyRelease: { releaseId: release.releaseId },
+    },
+  });
+  const edited = await call(resource, 'PATCH', {
+    ifDraftRevision: 1,
+    prompt: 'Revised',
+    scope: 'feature',
+    skipStageIds: null,
+    composedGrid: null,
+    aidlcSettings: null,
+  });
+  expect(edited).toMatchObject({ status: 200, body: { draftRevision: 2 } });
+  expect((await call(resource)).body.intent).toMatchObject({
+    executionEnabled: true,
+    hostedCopilot: { model: intentLaunch.model },
+  });
+  const input = { agentCli: 'copilot', ifDraftRevision: 2 };
+  expect((await off(launch, 'POST', input)).status).toBe(501);
+  expect((await api(other)(launch, 'POST', input)).status).toBe(403);
+  expect((await call(launch, 'POST', { ...input, route: 'forged' })).status).toBe(400);
+  await connect(owner);
+  const started = await call(launch, 'POST', input);
+  expect(started).toMatchObject({ status: 200, body: { status: 'CREATED', agentCli: 'copilot' } });
+  expect(started.body.credentialConnection).toBeNull();
+  expect((await call(resource)).body.intent).toMatchObject({
+    credentialConnection: null,
+    credentialSource: 'user',
+    status: 'CREATED',
+  });
+  for (const field of [
+    'credentialBinding',
+    'connectionId',
+    'orchestratorRunId',
+    'intentRoute',
+    'intentOAuthClientId',
+    'intentReleaseSha256',
+  ])
+    expect(started.body).not.toHaveProperty(field);
+  const client = {
+    taskHubName: taskHub.name,
+    getStatus: async () => null,
+    startNew: vi.fn(async (_, opts) => opts.instanceId),
+  };
+  const workflow = createIntentClient({ client, taskHub, intent: controller });
+  const relay = () =>
+    deliverWorkflowSignals({ outbox: platform.outbox, workflow, executionId: intentId });
+  expect(await relay()).toEqual({ delivered: 1 });
+  expect(await relay()).toEqual({ delivered: 0 });
+  expect(client.startNew).toHaveBeenCalledOnce();
+  const [name, { input: run }] = client.startNew.mock.calls[0];
+  expect(name).toBe('intent-run-v1');
+  expect(run).toMatchObject({ projectId, intentId, route: intentLaunch.route });
+  const dispatch = vi.fn(async () => ({ accepted: true }));
+  const step = () => controller.step(run, { activities: platform.controllerActivities, dispatch });
+  await step();
+  await step();
+  expect(dispatch).toHaveBeenCalledOnce();
+  const { stage, ownership } = dispatch.mock.calls[0][0];
+  const { stageInstanceId } = stage;
+  await platform.execution.updateStageState({
+    executionId: intentId,
+    stageInstanceId,
+    ownership,
+    state: 'SUCCEEDED',
+  });
+  await controller.completeStage(run, {
+    stageInstanceId,
+    stageCallbackId: ownership.stageCallbackId,
+    state: 'SUCCEEDED',
+  });
+  await step();
+  const parked = (await call(resource)).body.intent;
+  expect(parked.status).toBe('WAITING');
+  const answerPath = resource + '/gates/' + parked.pendingHumanTaskId + '/answer';
+  const approval = { answer: { decision: 'approve' } };
+  expect((await off(answerPath, 'POST', approval)).status).toBe(501);
+  expect((await api(other)(answerPath, 'POST', approval)).status).toBe(403);
+  expect((await call(answerPath, 'POST', approval)).status).toBe(200);
+  expect(await step()).toEqual({ state: 'SUCCEEDED' });
+  expect((await call(resource)).body.intent.status).toBe('SUCCEEDED');
+});
+
+it('rejects unauthorized projects and forged release settings on direct creation', async () => {
+  const { projectId } = await space();
+  const path = '/projects/' + projectId + '/intents';
+  const input = { scope: 'bugfix', prompt: 'work', methodologyReleaseId: release.releaseId };
+  expect((await api(other)(path, 'POST', input)).status).toBe(403);
+  expect((await api(owner)(path, 'POST', { ...input, workflowId: 'forged' })).status).toBe(400);
+  expect(
+    (await api(owner)(path, 'POST', { ...input, methodologyReleaseId: 'not-registered' })).status,
+  ).toBe(404);
+  expect(await api(owner)(path, 'POST', input)).toMatchObject({
+    status: 201,
+    body: { status: 'DRAFT', executionEnabled: true },
+  });
 });

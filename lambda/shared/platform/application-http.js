@@ -50,9 +50,24 @@ export function createApplicationHttp({
     userRole: member.membershipRole,
     permissions: spacePermissions(member.membershipRole),
   });
+  const intents = platform.controllerActivities?.intentWorkflow;
+  const launch = intents?.start ? intents : undefined;
+  async function saveDraft(args) {
+    try {
+      return await launch.drafts.save(args);
+    } catch (error) {
+      const failure = releaseHttpError(error);
+      if (!failure) throw error;
+      throw new PlatformError(
+        failure.body.code,
+        'The requested methodology release is unavailable',
+        failure.status,
+      );
+    }
+  }
   const intentDto = (meta) => ({
     ...mapIntent(meta),
-    ...storedIntentCapabilities(meta, platform.binding),
+    ...storedIntentCapabilities(meta, platform),
   });
   const ensureProjection = (meta) =>
     platform.knowledge.ensureIntent({
@@ -81,6 +96,8 @@ export function createApplicationHttp({
   const releases = createReleaseHttp({ platform });
   const adminUsers = createAdminUsersHttp({ platform });
   const workflowActions = createWorkflowHttp({ platform, workflow, log });
+  const hostedAnswers =
+    launch && createWorkflowHttp({ platform, intentRoute: launch.drafts.route, log });
   const artifactActions = createArtifactHttp({ platform });
   const intentRead = createIntentReadHttp({ platform, clock });
   return async (request, user, route) => {
@@ -194,7 +211,11 @@ export function createApplicationHttp({
       await access(projectId, user, method === 'GET' ? 'read' : 'write');
       if (method === 'POST') {
         const input = await readHttpJson(request, 1024 * 1024);
-        if (input.draftOnly !== true) return unavailable();
+        if (input.draftOnly !== true) {
+          if (!launch) return unavailable();
+          const draft = await saveDraft({ projectId, userId: user.userId, input });
+          return result(intentDto(draft), 201);
+        }
         const meta = await platform.execution.createBusinessDraft({
           projectId,
           userId: user.userId,
@@ -254,20 +275,29 @@ export function createApplicationHttp({
       if (!state) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
       return result(state);
     }
+    if (method === 'POST' && part === 'start') {
+      if (!launch) return unavailable();
+      await access(projectId, user, 'write');
+      const input = await readHttpJson(request);
+      const started = await launch.start({ projectId, intentId, userId: user.userId, input });
+      return result(intentDto(started));
+    }
     const workflowAction =
       method === 'POST' &&
       /^(?:artifacts\/(?<artifactId>[^/]+)\/quorum-edit|quorum-edits\/(?<editId>[^/]+)\/decision|gates\/(?<humanTaskId>[^/]+)\/answer)$/.exec(
         part,
       );
     if (workflowAction) {
+      const hosted = hostedAnswers && workflowAction.groups.humanTaskId;
       if (
-        !workflowActions ||
-        (workflow.quorumOnly && workflowAction.groups.humanTaskId) ||
-        (workflow.intentRoute && !workflowAction.groups.humanTaskId)
+        !hosted &&
+        (!workflowActions ||
+          (workflow.quorumOnly && workflowAction.groups.humanTaskId) ||
+          (workflow.intentRoute && !workflowAction.groups.humanTaskId))
       )
         return unavailable();
       await readIntent(projectId, intentId, user);
-      return workflowActions(
+      return (hosted ? hostedAnswers : workflowActions)(
         request,
         user,
         { projectId, intentId },
@@ -335,12 +365,11 @@ export function createApplicationHttp({
     if (part === 'edit-state' && method === 'GET')
       return result({ draftRevision: meta.draftRevision ?? 0, status: meta.status });
     if (!part && method === 'PATCH') {
-      const updated = await platform.execution.updateBusinessDraft({
-        projectId,
-        intentId,
-        userId: user.userId,
-        input: await readHttpJson(request, 1024 * 1024),
-      });
+      const input = await readHttpJson(request, 1024 * 1024);
+      const args = { projectId, intentId, userId: user.userId, input };
+      if (launch && (input.configuration !== undefined || !meta.configurationPending))
+        return result(intentDto(await saveDraft(args)));
+      const updated = await platform.execution.updateBusinessDraft(args);
       await ensureProjection(updated);
       return result(intentDto(updated));
     }

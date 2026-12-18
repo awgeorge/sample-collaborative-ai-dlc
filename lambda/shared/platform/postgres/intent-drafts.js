@@ -236,6 +236,8 @@ export function createIntentDrafts({
         throw new PlatformError('INVALID_CONVERSATION_LANGUAGE', 'Invalid language');
       meta.conversationLanguage = language.value;
     }
+    if (Object.hasOwn(input, 'composedGrid') && !Object.hasOwn(input, 'policyScope'))
+      meta.policyScope = null;
     for (const key of selection) if (Object.hasOwn(input, key)) meta[key] = input[key];
     const item = await validateSelection(library, {
       ...meta,
@@ -255,5 +257,15 @@ export function createIntentDrafts({
       return result;
     });
   }
-  return Object.freeze({ save });
+  function supports(meta) {
+    if (meta.configurationPending) return meta.status === 'DRAFT';
+    return (
+      ['DRAFT', 'CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
+      !!meta.methodologyRelease &&
+      !meta.methodologyReleaseTest &&
+      meta.intentRoute === intentLaunch.route &&
+      meta.intentOAuthClientId === intentLaunch.oauthClientId
+    );
+  }
+  return Object.freeze({ save, supports, route: intentLaunch.route, model: intentLaunch.model });
 }
