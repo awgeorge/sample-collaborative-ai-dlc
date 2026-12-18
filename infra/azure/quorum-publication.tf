@@ -29,7 +29,7 @@ locals {
     values(azurerm_user_assigned_identity.quorum),
     values(azurerm_user_assigned_identity.quorum_pull),
     values(azurerm_user_assigned_identity.intent_pull),
-    values(data.azurerm_user_assigned_identity.intent_host)
+    values(local.intent_identities)
   )
 }
 

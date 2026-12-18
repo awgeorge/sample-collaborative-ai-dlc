@@ -78,7 +78,7 @@ resource "azurerm_role_assignment" "intent_releases" {
 
 locals {
   intent_settings = one([for key, app in local.intent_apps : {
-    for role, identity in data.azurerm_user_assigned_identity.intent_host : "azure-intent-${role}" => merge({
+    for role, identity in local.intent_identities : "azure-intent-${role}" => merge({
       for name, value in local.intent_controller_settings : name => value
       if !contains(["AZURE_INTENT_CONTROLLER_ENABLED", "INTENT_SESSION_POOL_ORIGIN", "INTENT_RUNTIME_VERSION"], name)
       }, {

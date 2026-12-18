@@ -126,11 +126,11 @@ resource "azurerm_role_assignment" "quorum_storage" {
 resource "azurerm_private_dns_zone" "quorum_host" {
   # Keep the existing sites zone and VNet link addresses across upgrades.
   for_each = merge(
-    length(local.quorum_host) == 0 ? {} : {
+    length(local.quorum_host) == 0 && var.intent_host == null ? {} : {
       table = "privatelink.table.core.windows.net"
       queue = "privatelink.queue.core.windows.net"
     },
-    length(local.quorum_host) == 0 && var.intent_private_endpoints == null ? {} : {
+    length(local.quorum_host) == 0 && var.intent_host == null && var.intent_private_endpoints == null ? {} : {
       sites = "privatelink.azurewebsites.net"
     }
   )

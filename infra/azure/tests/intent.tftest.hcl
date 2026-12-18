@@ -96,6 +96,77 @@ override_data {
   }
 }
 override_resource {
+  target          = azurerm_user_assigned_identity.intent_host["controller"]
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-controller"
+    client_id    = "00000000-0000-0000-0000-000000000005"
+    principal_id = "99999999-0000-0000-0000-000000000005"
+  }
+}
+override_resource {
+  target          = azurerm_user_assigned_identity.intent_host["gateway"]
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-gateway"
+    client_id    = "00000000-0000-0000-0000-000000000006"
+    principal_id = "99999999-0000-0000-0000-000000000006"
+  }
+}
+override_resource {
+  target          = azurerm_user_assigned_identity.intent_host["broker"]
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-broker"
+    client_id    = "00000000-0000-0000-0000-000000000007"
+    principal_id = "99999999-0000-0000-0000-000000000007"
+  }
+}
+
+override_resource {
+  target          = azurerm_storage_account.intent["ctrl"]
+  override_during = plan
+  values = {
+    id                     = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestictrl"
+    primary_blob_endpoint  = "https://aidlctestictrl.blob.core.windows.net/"
+    primary_queue_endpoint = "https://aidlctestictrl.queue.core.windows.net/"
+    primary_table_endpoint = "https://aidlctestictrl.table.core.windows.net/"
+  }
+}
+
+override_resource {
+  target          = azurerm_storage_account.intent["gateway"]
+  override_during = plan
+  values = {
+    id                     = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestigateway"
+    primary_blob_endpoint  = "https://aidlctestigateway.blob.core.windows.net/"
+    primary_queue_endpoint = "https://aidlctestigateway.queue.core.windows.net/"
+    primary_table_endpoint = "https://aidlctestigateway.table.core.windows.net/"
+  }
+}
+
+override_resource {
+  target          = azurerm_storage_account.intent["broker"]
+  override_during = plan
+  values = {
+    id                     = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestibroker"
+    primary_blob_endpoint  = "https://aidlctestibroker.blob.core.windows.net/"
+    primary_queue_endpoint = "https://aidlctestibroker.queue.core.windows.net/"
+    primary_table_endpoint = "https://aidlctestibroker.table.core.windows.net/"
+  }
+}
+
+override_resource {
+  target          = azurerm_storage_account.intent["jobs"]
+  override_during = plan
+  values = {
+    id                     = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestijobs"
+    primary_blob_endpoint  = "https://aidlctestijobs.blob.core.windows.net/"
+    primary_queue_endpoint = "https://aidlctestijobs.queue.core.windows.net/"
+    primary_table_endpoint = "https://aidlctestijobs.table.core.windows.net/"
+  }
+}
+override_resource {
   target          = azurerm_private_endpoint.intent["gateway"]
   override_during = plan
   values = {
@@ -126,6 +197,9 @@ run "intent_pool_defaults_to_no_egress" {
   }
   assert {
     condition = (
+      length(azurerm_storage_account.intent) == 0 &&
+      length(azurerm_user_assigned_identity.intent_host) == 0 &&
+      length(data.azurerm_user_assigned_identity.intent_host) == 3 &&
       length(azurerm_firewall.quorum) == 0 &&
       length(azurerm_subnet_route_table_association.intent) == 0 &&
       length(azurerm_resource_group_template_deployment.quorum) == 0 &&
@@ -308,4 +382,103 @@ run "intent_private_release" {
     )
     error_message = "Deploy only to private sites with a separate journal and no worker route to controller."
   }
+}
+
+run "private_intent_storage" {
+  command = plan
+  variables {
+    intent_pool              = null
+    intent_private_endpoints = null
+    intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8 }
+  }
+  assert {
+    condition = (
+      toset(azurerm_virtual_network.platform.address_space) == toset([var.address_space, "10.241.0.0/24"]) &&
+      length(azurerm_subnet.intent_host) == 3 &&
+      alltrue([for role, subnet in azurerm_subnet.intent_host :
+        !subnet.default_outbound_access_enabled && one(subnet.address_prefixes) == {
+          controller = "10.241.0.0/26", gateway = "10.241.0.64/26", broker = "10.241.0.128/26"
+        }[role] && one(one(subnet.delegation).service_delegation).name == "Microsoft.App/environments"
+      ]) &&
+      length(azurerm_storage_account.intent) == 4 &&
+      alltrue([for name, account in azurerm_storage_account.intent :
+        account.public_network_access == "Disabled" && !account.shared_access_key_enabled &&
+        account.default_to_oauth_authentication && !account.allow_nested_items_to_be_public &&
+        account.https_traffic_only_enabled && account.name == "aidlctesti${name}"
+      ]) &&
+      length(azurerm_private_endpoint.intent_storage) == 9 &&
+      alltrue([for key, ep in azurerm_private_endpoint.intent_storage :
+        one(ep.private_service_connection).private_connection_resource_id == azurerm_storage_account.intent[split("_", key)[0]].id &&
+        one(one(ep.private_service_connection).subresource_names) == split("_", key)[1] &&
+        one(ep.private_dns_zone_group).name == split("_", key)[1]
+      ])
+    )
+    error_message = "Require three isolated Flex subnets and private identity-only storage for each host and Durable."
+  }
+  assert {
+    condition = (
+      length(data.azurerm_user_assigned_identity.intent_host) == 0 &&
+      length(azurerm_user_assigned_identity.intent_host) == 3 &&
+      length(output.intent_database_principals) == 3 &&
+      toset(keys(azurerm_role_assignment.intent_storage)) == toset(["jobs_queue", "jobs_table", "jobs_blob", "ctrl_blob", "ctrl_table", "gateway_blob", "gateway_table", "broker_blob", "broker_table"]) &&
+      alltrue([for name, grant in azurerm_role_assignment.intent_storage :
+        grant.scope == azurerm_storage_account.intent[split("_", name)[0]].id &&
+        grant.principal_id == azurerm_user_assigned_identity.intent_host[lookup({ jobs = "controller", ctrl = "controller" }, split("_", name)[0], split("_", name)[0])].principal_id &&
+        grant.role_definition_name == { blob = name == "jobs_blob" ? "Storage Blob Data Contributor" : "Storage Blob Data Owner", queue = "Storage Queue Data Contributor", table = "Storage Table Data Contributor" }[split("_", name)[1]]
+      ]) &&
+      length(azurerm_role_assignment.intent_executor) == 0 && length(azurerm_role_assignment.intent_key) == 0 &&
+      output.intent_deployment == null
+    )
+    error_message = "Only the controller owns task hub data. Bootstrap must not grant pool access or allow publication."
+  }
+}
+
+run "reject_intent_host_overlap" {
+  command = plan
+  variables {
+    intent_private_endpoints = null
+    intent_pool              = null
+    intent_host              = { integration_address_space = "10.240.10.0/24", max_instances = 8, partition_count = 4 }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_intent_host_public" {
+  command = plan
+  variables {
+    intent_private_endpoints = null
+    intent_pool              = null
+    intent_host              = { integration_address_space = "203.0.113.0/24", max_instances = 8, partition_count = 4 }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_intent_host_misaligned" {
+  command = plan
+  variables {
+    intent_private_endpoints = null
+    intent_pool              = null
+    intent_host              = { integration_address_space = "10.241.0.1/24", max_instances = 8, partition_count = 4 }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_intent_host_scale" {
+  command = plan
+  variables {
+    intent_private_endpoints = null
+    intent_pool              = null
+    intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 0, partition_count = 4 }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_intent_host_partitions" {
+  command = plan
+  variables {
+    intent_private_endpoints = null
+    intent_pool              = null
+    intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 17 }
+  }
+  expect_failures = [var.intent_host]
 }

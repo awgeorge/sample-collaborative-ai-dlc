@@ -34,7 +34,7 @@ locals {
 # Site identities are owned by the separately provisioned private Functions apps.
 # Look them up by fixed names in this resource group, never by caller-supplied ID.
 data "azurerm_user_assigned_identity" "intent_host" {
-  for_each            = length(local.intent) == 0 ? toset([]) : toset(["controller", "gateway", "broker"])
+  for_each            = length(local.intent) == 0 || var.intent_host != null ? toset([]) : toset(["controller", "gateway", "broker"])
   name                = "${var.name}-intent-${each.key}"
   resource_group_name = local.platform_group_name
 }
@@ -66,7 +66,7 @@ resource "azurerm_key_vault_key" "intent" {
 }
 
 resource "azurerm_role_assignment" "intent_key" {
-  for_each             = data.azurerm_user_assigned_identity.intent_host
+  for_each             = { for role, identity in local.intent_identities : role => identity if length(local.intent) > 0 }
   scope                = azurerm_key_vault_key.intent["private"].resource_versionless_id
   role_definition_name = each.key == "controller" ? "Key Vault Crypto User" : "Key Vault Reader"
   principal_id         = each.value.principal_id
@@ -208,13 +208,13 @@ resource "azurerm_role_assignment" "intent_executor" {
   for_each             = local.intent
   scope                = "${azurerm_resource_group.platform.id}/providers/Microsoft.App/sessionPools/${local.intent_pool_names[each.key]}"
   role_definition_name = "Azure ContainerApps Session Executor"
-  principal_id         = data.azurerm_user_assigned_identity.intent_host["controller"].principal_id
+  principal_id         = local.intent_identities["controller"].principal_id
   depends_on           = [azurerm_resource_group_template_deployment.intent]
 }
 
 locals {
   intent_controller_settings = one([for key, pool in local.intent : merge(local.intent_origins, {
-    for role, identity in data.azurerm_user_assigned_identity.intent_host : "AZURE_INTENT_${upper(role)}_CLIENT_ID" => identity.client_id
+    for role, identity in local.intent_identities : "AZURE_INTENT_${upper(role)}_CLIENT_ID" => identity.client_id
     }, {
     AZURE_INTENT_CONTROLLER_ENABLED = "false"
     AZURE_CONTROL_CLIENT_ID         = azurerm_user_assigned_identity.control.client_id

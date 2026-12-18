@@ -9,6 +9,7 @@ export async function copyAzureFoundation(directory) {
   for (const name of [
     'main.tf',
     'intent-endpoints.tf',
+    'intent-host.tf',
     'intent-pool.tf',
     'intent-release.tf',
     'quorum.tf',
