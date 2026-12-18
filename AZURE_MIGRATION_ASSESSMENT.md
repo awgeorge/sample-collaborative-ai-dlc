@@ -58,6 +58,8 @@ The [catalog review command](scripts/intent-npm.mjs) records an offline
 proposal. The [release workflow](.github/workflows/intent-release.yml)
 automatically prepares candidates for catalog changes on the default branch.
 Both publication stages require separate release and catalog approvals.
+The [Intent Release variables reference](docs/development/intent-release-variables.md)
+lists the GitHub settings and Terraform outputs for each stage.
 
 Qualify the selected profile on a representative project in the managed pool.
 Verify the evidence against published Git trees, package locks, resource bounds

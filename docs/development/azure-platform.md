@@ -1979,8 +1979,10 @@ and the extension bundle CDN. They receive no worker Copilot rule.
 ### Private intent pool and release
 
 The **Intent Release** workflow prepares one immutable candidate. Publication
-requires two independently protected manual stages. Separate protected stages
-[manage hosted releases](#hosted-intent-drain-activation-and-rollback).
+requires two independently protected manual stages. Use the
+[Intent Release variables reference](intent-release-variables.md) to configure
+the repository switches, protected environments and approvals for each stage.
+Separate protected stages [manage hosted releases](#hosted-intent-drain-activation-and-rollback).
 The Terraform inputs default off. A stopped
 host alone does not prove that its durable work has drained. Before replacing a
 pool, key, route or runtime, finish or explicitly retire all running and parked
@@ -2055,26 +2057,10 @@ catalog. Propose changes to the package set in the platform repository.
    refuses a stale digest. Submit the workspace, lock, catalog and relevant
    tests for review together. Recording only updates the Git working tree.
 
-**Workflow controls.** Set repository variable `INTENT_RELEASES_ENABLED=true`
-only after configuring the private `intent-release` runner and environment-bound
-OIDC federation. Publication requires a successful run of the same workflow,
-repository, default branch and current revision. It selects the artifact for
-that run attempt. Protect `intent-worker` and `intent-applications` separately.
-In each environment set `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
-`AZURE_CLIENT_ID`, `INTENT_APPROVED_SHA256`, `INTENT_APPROVED_NPM_SHA256`
-and `INTENT_RELEASE_BINDING`. Pin the release manifest and reviewed npm catalog
-independently using their lowercase SHA-256 values. The npm approval can stay
-in place across releases with unchanged catalog bytes. New publications require
-a version 2 manifest. Both stages check the catalog against the protected
-approval, the current checkout and the image label before requesting Azure
-credentials. Existing version 1 releases remain eligible for maintenance and
-rollback under the original approved manifest hash and journal checks.
-
-Use the JSON output `intent_worker_publication` or `intent_deployment`,
-respectively. For applications also set `INTENT_RELEASE_FROM` to `initial`
-or the previous verified manifest hash. Retain the last trusted
-`journal_anchor` independently and pin its JSON as `INTENT_JOURNAL_ANCHOR`
-to check the linked history on later runs. Never put credentials in a binding.
+**Workflow controls.** Follow the [protected environment checklist](intent-release-variables.md#protected-environment-variables).
+Both publication stages verify the approved release and npm catalog against
+the candidate. The catalog must also match the current checkout and the
+worker image label before the workflow requests Azure credentials.
 
 **Outbound traffic.** The default `disabled` profile blocks worker egress,
 including the private calls needed for execution. For governed Copilot choose
@@ -2126,22 +2112,12 @@ in protected environments. The workflow never applies Terraform.
    cannot rule out a later out-of-band upload. The deployer also needs site
    start/stop, function inventory and app settings read/write. The workflow
    rejects unmanaged settings before replacing a site's settings map.
-4. In `intent-applications` and the three environments below, use the
-   deployer's Azure IDs, `INTENT_RELEASE_BINDING` from `intent_deployment`
-   and `INTENT_DRAIN_BINDING` from `intent_drain`. Protect the approved
-   manifest hash and retain the verified journal anchor independently.
-   Pin `INTENT_JOURNAL_ANCHOR` for all lifecycle stages and subsequent
-   managed updates. Keep the current and predecessor candidates available
-   for the recovery window. Only drain can proceed after artifact expiry,
-   using the prepare run metadata, protected binding and anchored journal.
-
-**Stage selection**
-
-| Stage                | Protected environment | Approved candidate and source                                                                                                                                                                               |
-| -------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `readiness`, `drain` | `intent-maintenance`  | Current committed release. Set both `INTENT_APPROVED_SHA256` and `INTENT_RELEASE_FROM` to its manifest hash.                                                                                                |
-| `activate`           | `intent-activation`   | Same current-release pins. Requires repository switch `INTENT_ACTIVATION_ENABLED=true` and restricted worker egress.                                                                                        |
-| `rollback`           | `intent-rollback`     | Requires `INTENT_ROLLBACK_ENABLED=true`. Approve the previous candidate's hash, binding and prepare run. Set `INTENT_RELEASE_FROM` and `INTENT_SOURCE_BINDING` to the outgoing hash and deployment binding. |
+4. [Select the stage and target](intent-release-variables.md#select-a-stage-and-target)
+   and configure the [additional variables](intent-release-variables.md#additional-variables-by-stage)
+   for the drain verifier, source release and journal anchor. Keep the current
+   and predecessor candidates available for the recovery window. Only drain
+   can proceed after artifact expiry, using the prepare run metadata, protected
+   binding and anchored journal.
 
 The verifier holds a PostgreSQL advisory lock across the operation.
 New starts during the lock or while admission is closed receive
