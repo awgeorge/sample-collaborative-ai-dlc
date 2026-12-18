@@ -104,10 +104,10 @@ afterAll(async () => {
   }
 });
 
-async function space(workflowId = 'aidlc-v2') {
+async function space(workflowId = 'aidlc-v2', gitRepo) {
   const projectId = randomUUID();
   const settings = projectInput(
-    { name: 'Test', workflowId },
+    { name: 'Test', workflowId, ...(gitRepo && { gitRepo }) },
     { create: true, now: new Date().toISOString() },
   );
   await platform.membership.createOwnedProject({
@@ -119,7 +119,7 @@ async function space(workflowId = 'aidlc-v2') {
   return { projectId, userId: owner };
 }
 
-async function fork(twoStages = false, parallel = false) {
+async function fork(twoStages = false, parallel = false, { gitRepo, reviewBuild } = {}) {
   const workflowId = randomUUID();
   const stageId = randomUUID();
   const firstId = randomUUID(),
@@ -137,7 +137,10 @@ async function fork(twoStages = false, parallel = false) {
         version,
         phase: 'inception',
         mode: 'inline',
-        humanValidation: version === 1 && id === stageId ? 'required' : 'none',
+        humanValidation:
+          version === 1 && (id === stageId || (reviewBuild && id === buildId))
+            ? 'required'
+            : 'none',
         ...(parallel &&
           (id === firstId
             ? { produces: ['unit-of-work-dependency'] }
@@ -184,7 +187,7 @@ async function fork(twoStages = false, parallel = false) {
       },
     });
   await publish(1);
-  return { scope: await space(workflowId), stageId, block, publish };
+  return { scope: await space(workflowId, gitRepo), stageId, block, publish };
 }
 
 it('creates a draft from stable and ties it to the immutable published closure and project', async () => {
@@ -333,8 +336,8 @@ async function connect(userId, oauthClientId = intentLaunch.oauthClientId) {
     },
   });
 }
-async function prepared(twoStages = false, parallel = false) {
-  const { scope } = await fork(twoStages, parallel);
+async function prepared(twoStages = false, parallel = false, options) {
+  const { scope } = await fork(twoStages, parallel, options);
   const draft = await controller.drafts.save({ ...scope, input: { prompt: 'Run this' } });
   const userId = await user();
   await platform.membership.change({
@@ -358,6 +361,16 @@ async function prepared(twoStages = false, parallel = false) {
     ).rows;
   return { draft, request, signals };
 }
+
+it('declines repository-backed fan-out before publishing a hosted start', async () => {
+  const { request, signals, draft } = await prepared(true, true, { gitRepo: 'project/example' });
+  await connect(request.userId);
+  await expect(controller.start(request)).rejects.toMatchObject({
+    code: 'UNSUPPORTED_INTENT_PLAN',
+  });
+  expect(await signals()).toEqual([]);
+  expect(await platform.execution.getExecution(request.intentId)).toEqual(draft);
+});
 
 it('admits one run and one start signal under concurrent retries, using the starter’s connection', async () => {
   const { request, draft, signals } = await prepared();
@@ -667,8 +680,8 @@ it('rejects unauthorized projects and forged release settings on direct creation
   });
 });
 
-async function hostedRun(twoStages = false, parallel = false) {
-  const { request, signals } = await prepared(twoStages, parallel);
+async function hostedRun(twoStages = false, parallel = false, options) {
+  const { request, signals } = await prepared(twoStages, parallel, options);
   const { userId, projectId, intentId } = request;
   await connect(userId);
   const call = api(userId);
@@ -1198,8 +1211,8 @@ it('rolls back archival, stage retirement and a queued replacement together', as
   expect((await f.post('rewind', input)).status).toBe(202);
 });
 
-async function hostedLanes() {
-  const f = await hostedRun(true, true);
+async function hostedLanes(options) {
+  const f = await hostedRun(true, true, options);
   const { intentId } = f.scope;
   const records = () => platform.execution.getExecutionRecords(intentId);
   const drive = async () => {
@@ -1258,6 +1271,7 @@ async function hostedLanes() {
   const first = f.dispatch.mock.calls.at(-1)[0].stage;
   await complete();
   await drive();
+  if (options?.reviewBuild) await answer('approve', 'a');
   const last = f.dispatch.mock.calls.at(-1)[0].stage;
   await complete();
   await drive();
@@ -1315,6 +1329,23 @@ it('normalizes a partial section rewind, preserves the producer and invalidates 
     'PENDING',
     'RUNNING',
   ]);
+});
+
+it('cannot retain a successful sibling stage still waiting for required approval', async () => {
+  const f = await hostedLanes({ reviewBuild: true });
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('autonomous');
+  await Promise.all(f.dispatch.mock.calls.slice(-2).map(([c]) => f.complete(c)));
+  await f.drive();
+  await f.answer('approve', 'b');
+  await f.complete();
+  await f.drive();
+  expect((await f.pending('b')).stageInstanceId).toBe(f.worker().stageInstanceId);
+  expect((await f.pending('c')).stageInstanceId).not.toBe(f.worker().stageInstanceId);
+  const result = await f.post('rewind', { fromStageId: f.last.stageId });
+  expect(result.status).toBe(202);
+  expect(result.body.intent.rewindFromStageId).toBe(f.first.stageId);
 });
 
 it('rewinds all reached units at the selected stage and archives only their downstream outputs', async () => {

@@ -674,6 +674,37 @@ async function fanout(f, mode = 'gated') {
   expect(await drive(f)).toBe('WAITING');
 }
 
+it('replays the sealed merge and consumed ladder choice after losing each reply', async () => {
+  const f = await lanes();
+  await f.complete();
+  f.dispatch.integrate = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('lost merge reply'))
+    .mockResolvedValue({ ok: true, integrationResults: [] });
+  await expect(drive(f)).rejects.toThrow('lost merge reply');
+  expect(await drive(f)).toBe('WAITING');
+  expect(f.dispatch.integrate).toHaveBeenCalledTimes(2);
+  expect(f.dispatch.integrate.mock.calls[1]).toEqual(f.dispatch.integrate.mock.calls[0]);
+  await f.answer('approve');
+  await drive(f);
+  await f.answer('autonomous');
+  const activities = {
+    ...f.activities,
+    resumeHumanTask: async (input) => {
+      await f.activities.resumeHumanTask(input);
+      throw new Error('lost ladder reply');
+    },
+  };
+  await expect(f.intent.step(f.scope, { activities, dispatch: f.dispatch })).rejects.toThrow(
+    'lost ladder reply',
+  );
+  const approved = await f.execution.getUnitPlan(f.executionId);
+  expect(approved.autonomyMode).toBe('autonomous');
+  expect(await drive(f)).toBe('WAITING');
+  expect(await f.execution.getUnitPlan(f.executionId)).toEqual(approved);
+  expect(f.dispatch.mock.calls.slice(2).map(([c]) => c.stage.unitSlug)).toEqual(['left', 'right']);
+});
+
 it('schedules only ready lanes, gates integration by wave, and joins before the next stage', async () => {
   const f = await lanes({}, {}, [{}]);
   await fanout(f);

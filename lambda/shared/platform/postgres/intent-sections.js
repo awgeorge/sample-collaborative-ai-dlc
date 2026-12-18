@@ -457,6 +457,8 @@ export function createIntentSections({
     if (
       !section ||
       section.index !== task.sectionIndex ||
+      (kind === 'skeleton' && section.skeletonTaskId) ||
+      (kind === 'ladder' && section.plan) ||
       review(context, kind, action.options.unitPlan).review.task.humanTaskId !== task.humanTaskId
     )
       return running;

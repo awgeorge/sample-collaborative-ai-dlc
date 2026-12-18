@@ -71,7 +71,13 @@ async function snapshot({ db, meta, run, decide }, read, requested) {
     throw new PlatformError('INVALID_REWIND_TARGET', 'Choose an executed stage in the pinned plan');
   const section = stages[index].parallelSection;
   const first = section == null ? index : stages.findIndex((s) => s.parallelSection === section);
-  if (!instances.slice(first, index).flat().every(completed)) index = first;
+  // A worker can close successfully while validation or sensor checks are
+  // still pending. Only the controller may advance a lane past those checks.
+  const unfinished =
+    run.section?.index === section &&
+    section != null &&
+    run.section.lanes.some((lane) => (lane.index ?? run.section.first) < index);
+  if (unfinished || !instances.slice(first, index).flat().every(completed)) index = first;
   const affected = instances.slice(index).flat();
   const touched = affected.map((s) => rows.get(s.stageInstanceId)).filter(Boolean);
   for (const [position, group] of instances.entries()) {
