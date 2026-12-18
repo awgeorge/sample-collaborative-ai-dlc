@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { checkPackages, matchesPackage } from '../../shared/platform/intent-check-npm.js';
-import { digest } from '../../shared/platform/intent-checks.js';
+import { hash } from 'node:crypto';
 
 const lock = JSON.parse(
   readFileSync(new URL('../../../package-lock.json', import.meta.url), 'utf8'),
@@ -39,7 +39,7 @@ for (const name of Object.keys(checkPackages)) {
 // Bind the selected runtime bytes too, including the declaration files.
 // A modified local install must never be published as the reviewed release.
 if (
-  digest(JSON.stringify(libraries)) !==
+  hash('sha256', JSON.stringify(libraries)) !==
   '8430901e39cbb974788bf3b8e351c883c8f27638982d41d37b8e5dea61b23bac'
 )
   throw new Error('Unreviewed check library content');
