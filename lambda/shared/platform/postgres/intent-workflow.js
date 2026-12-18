@@ -144,7 +144,13 @@ export function createIntentWorkflowRepository({
           'Configure this intent for the current host',
           409,
         );
-      if (input.ifDraftRevision !== undefined && input.ifDraftRevision !== meta.draftRevision)
+      if (!Number.isSafeInteger(input.ifDraftRevision) || input.ifDraftRevision < 0)
+        throw new PlatformError(
+          'edit_precondition_required',
+          'Read the draft before starting',
+          428,
+        );
+      if (input.ifDraftRevision !== meta.draftRevision)
         throw conditionalFailure('Draft changed before start');
       if (meta.status !== 'DRAFT') {
         if (

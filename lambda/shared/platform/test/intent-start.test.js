@@ -5,6 +5,7 @@ import { filesFromCompatibilityFixture } from '../../aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../aidlc-release.js';
 import { createDatabase, migrateDatabase } from '../postgres/database.js';
 import { createPostgresPlatform } from '../postgres/index.js';
+import { createPostgresExecutionRepository } from '../postgres/execution.js';
 import { withIntentDrain } from '../postgres/intent-drain.js';
 import { createCopilotAuthorizationRepository } from '../postgres/copilot-authorizations.js';
 import { projectInput } from '../project-input.js';
@@ -170,6 +171,8 @@ it('creates a draft from stable and ties it to the immutable published closure a
   });
   expect(draft.aidlcRepoRef).toBe(draft.methodologyRelease.sourceSha);
   expect(draft.methodologyRelease.closureDigest).toMatch(/^[a-f0-9]{64}$/);
+  const pinned = await loadIntentPlan(platform.library, draft);
+  expect(pinned.stages.length).toBeGreaterThan(0);
   expect(await platform.knowledge.getIntent({ ...scope, intentId: draft.intentId })).toMatchObject({
     title: 'First draft',
   });
@@ -369,6 +372,9 @@ it('rejects stale edits, request-owned authority, a different OAuth app and disa
   ])
     await expect(start({ [key]: 'forged' })).rejects.toMatchObject({ code: 'UNSUPPORTED_FIELD' });
   await expect(start({ agentCli: 'codex' })).rejects.toMatchObject({ code: 'agent_cli_required' });
+  await expect(start({ ifDraftRevision: undefined })).rejects.toMatchObject({
+    code: 'edit_precondition_required',
+  });
   await expect(start({ ifDraftRevision: 2 })).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
   await expect(controller.start({ ...request, userId: other })).rejects.toMatchObject({
     code: 'SPACE_FORBIDDEN',
@@ -386,6 +392,33 @@ it('rejects stale edits, request-owned authority, a different OAuth app and disa
   } finally {
     await withIntentDrain(pool, (_, setActive) => setActive(null, intentLaunch.releaseSha256));
   }
+  expect(await platform.execution.getExecution(draft.intentId)).toEqual(draft);
+  expect(await signals()).toEqual([]);
+});
+
+it('rechecks the starter’s membership after the pinned library read', async () => {
+  const { draft, request, signals } = await prepared();
+  const { projectId, userId } = request;
+  await connect(userId);
+  const { intentWorkflow } = createPostgresExecutionRepository(pool, {
+    binding: platform.binding,
+    intentLaunch,
+    library: {
+      async loadLibrary(selection) {
+        const library = await platform.library.loadLibrary(selection);
+        await platform.membership.change({
+          spaceId: projectId,
+          userId,
+          actorId: owner,
+          role: null,
+          before: await platform.membership.get(projectId, userId),
+          action: 'member-removed',
+        });
+        return library;
+      },
+    },
+  });
+  await expect(intentWorkflow.start(request)).rejects.toMatchObject({ code: 'SPACE_FORBIDDEN' });
   expect(await platform.execution.getExecution(draft.intentId)).toEqual(draft);
   expect(await signals()).toEqual([]);
 });
@@ -429,7 +462,7 @@ function api(userId, enabled = true) {
       new Request('https://api.invalid/api' + path, {
         method,
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture' },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        ...(body !== undefined && { body: JSON.stringify(body) }),
       }),
     );
     return { status: response.status, body: JSON.parse(response.body) };
@@ -497,15 +530,25 @@ it('follows the dashboard draft, configure, edit and start path into the dedicat
       methodologyRelease: { releaseId: release.releaseId },
     },
   });
+  expect((await call(resource, 'PATCH', { ifDraftRevision: 1, aidlcSettings: {} })).body.code).toBe(
+    'selection_required_with_settings',
+  );
   const edited = await call(resource, 'PATCH', {
     ifDraftRevision: 1,
     prompt: 'Revised',
     scope: 'feature',
     skipStageIds: null,
     composedGrid: null,
-    aidlcSettings: null,
+    aidlcSettings: { existingCode: true },
   });
-  expect(edited).toMatchObject({ status: 200, body: { draftRevision: 2 } });
+  expect(edited).toMatchObject({
+    status: 200,
+    body: { draftRevision: 2, aidlcSettingsDropped: ['existingCode'] },
+  });
+  const state = (await call(resource + '?editState=draft')).body;
+  expect(state).toEqual({ draftRevision: 2, status: 'DRAFT' });
+  expect((await call(resource)).body.intent).not.toHaveProperty('aidlcSettingsDropped');
+  expect((await call(launch, 'POST', { agentCli: 'copilot' })).status).toBe(428);
   expect((await call(resource)).body.intent).toMatchObject({
     executionEnabled: true,
     hostedCopilot: { model: intentLaunch.model },

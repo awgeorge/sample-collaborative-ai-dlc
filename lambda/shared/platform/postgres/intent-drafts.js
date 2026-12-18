@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { RELEASE_LIBRARY_TYPES } from '../../blocks.js';
+import { pruneSkipsForGrid } from '../../composed-grid.js';
 import { normalizeConversationLanguage } from '../../conversation-language.js';
 import { validateBusinessDraft } from '../../business-draft.js';
 import { normalizeAidlcSettings } from '../../intent-aidlc-settings.js';
@@ -81,6 +82,7 @@ async function snapshot(library, project, input) {
       repos: repos.map((repo) => repo.url),
       repoProviders: Object.fromEntries(repos.map((repo) => [repo.url, repo.provider])),
       gitProvider: project.gitProvider,
+      constructionGateAutonomy: 'gated',
       stageSkipping: effectiveStageSkipping('disabled', project.stageSkipping),
       maxParallelUnits: project.maxParallelUnits,
       parkReleaseSeconds: project.parkReleaseSeconds,
@@ -109,7 +111,7 @@ async function validateSelection(library, meta) {
       (skips.length && meta.stageSkipping !== 'enabled'))
   )
     throw new PlatformError('INVALID_STAGE_SELECTION', 'Invalid or disabled stage skipping');
-  const skipStageIds = normalizeSkipStageIds(skips);
+  const skipStageIds = pruneSkipsForGrid(normalizeSkipStageIds(skips), meta.composedGrid);
   const { valid, plan } = buildExecutionPlan({
     ...resolved,
     ...planProjectionOptions({ ...meta, scope, skipStageIds }, { intentSettings: null }),
@@ -129,12 +131,13 @@ async function validateSelection(library, meta) {
     authored: plan.aidlcSettingsAuthored ?? {},
   });
   if (settings.error) throw new PlatformError(settings.error.code, settings.error.message);
-  if (settings.dropped.length)
-    throw new PlatformError(
-      'aidlc_setting_invalid',
-      'The selected scope does not author these settings',
-    );
-  return { ...meta, scope, skipStageIds, aidlcSettings: settings.value };
+  const item = { ...meta, scope, skipStageIds, aidlcSettings: settings.value };
+  if (
+    settings.value &&
+    !buildExecutionPlan({ ...resolved, ...planProjectionOptions(item, {}) }).valid
+  )
+    throw new PlatformError('INVALID_INTENT_PLAN', 'Invalid settings for the pinned workflow');
+  return { item, dropped: settings.dropped.map(({ key }) => key) };
 }
 
 export function createIntentDrafts({
@@ -181,6 +184,15 @@ export function createIntentDrafts({
           'edit_precondition_required',
           'Read the draft before editing it',
           428,
+        );
+      if (
+        input.aidlcSettings !== undefined &&
+        input.scope === undefined &&
+        input.composedGrid === undefined
+      )
+        throw new PlatformError(
+          'selection_required_with_settings',
+          'Save settings with the scope or stage grid',
         );
       if (config !== undefined) {
         requireFields(config, ['kind', 'initial', ...configuration]);
@@ -239,12 +251,12 @@ export function createIntentDrafts({
     if (Object.hasOwn(input, 'composedGrid') && !Object.hasOwn(input, 'policyScope'))
       meta.policyScope = null;
     for (const key of selection) if (Object.hasOwn(input, key)) meta[key] = input[key];
-    const item = await validateSelection(library, {
+    const { item, dropped } = await validateSelection(library, {
       ...meta,
       ...text,
       draftRevision: draft ? input.ifDraftRevision + 1 : 0,
     });
-    return transaction(pool, async (db) => {
+    const saved = await transaction(pool, async (db) => {
       if (!isDeepStrictEqual(before, await read(db, request)))
         throw conditionalFailure('Project or draft changed');
       await pin?.assertCurrent(db);
@@ -256,6 +268,7 @@ export function createIntentDrafts({
       );
       return result;
     });
+    return dropped.length ? { ...saved, aidlcSettingsDropped: dropped } : saved;
   }
   function supports(meta) {
     if (meta.configurationPending) return meta.status === 'DRAFT';

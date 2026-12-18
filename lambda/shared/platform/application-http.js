@@ -67,6 +67,7 @@ export function createApplicationHttp({
   }
   const intentDto = (meta) => ({
     ...mapIntent(meta),
+    ...(meta.aidlcSettingsDropped && { aidlcSettingsDropped: meta.aidlcSettingsDropped }),
     ...storedIntentCapabilities(meta, platform),
   });
   const ensureProjection = (meta) =>
