@@ -1,3 +1,4 @@
+import { commitGateFiles } from './intent-gate-files.js';
 import { stageFor } from './intent-cursor.js';
 import {
   buildHumanTaskRow,
@@ -60,6 +61,74 @@ const matchesAttempt = (stage, gate) =>
 
 const ownsQuestion = (stage, gate) =>
   stage?.stageCallbackId === gate.stageCallbackId && stage.pendingHumanTaskId === gate.humanTaskId;
+
+// Uploads and submitted decisions must address the same live cursor.
+async function hostedGateOwner(db, read, meta, gate, intentRoute) {
+  const sectionReview = gate.batchEvidenceHash || gate.ladderPlanHash;
+  const run = await read(meta.executionId, 'INTENT#' + gate.orchestratorRunId, db);
+  const cursor = run?.section
+    ? run.section.lanes.find((l) => l.state === 'RUNNING' && l.slug === gate.unitSlug)
+    : run;
+  const lane = Boolean(gate.laneGate || (gate.stageCallbackId && gate.unitSlug));
+  if (
+    run?.scope?.route !== intentRoute ||
+    run.scope.projectId !== meta.projectId ||
+    run.scope.intentId !== meta.intentId ||
+    run.scope.orchestratorRunId !== meta.orchestratorRunId ||
+    (sectionReview
+      ? run.section?.index !== gate.sectionIndex
+      : !cursor ||
+        stageFor(run, cursor).stageInstanceId !== gate.stageInstanceId ||
+        (lane && run.section?.index !== gate.sectionIndex)) ||
+    (lane
+      ? meta.status !== 'RUNNING' || meta.pendingHumanTaskId
+      : meta.status !== 'WAITING' || meta.pendingHumanTaskId !== gate.humanTaskId)
+  )
+    throw forbidden();
+  return (
+    gate.kind === 'question' && !!gate.stageCallbackId && gate.stageCallbackId === cursor?.callback
+  );
+}
+
+export async function requireFileGate(
+  db,
+  { read, library, roles },
+  meta,
+  reviewer,
+  humanTaskId,
+  route,
+) {
+  const gate = await read(meta.intentId, 'HUMAN#' + humanTaskId, db);
+  if (
+    !gate ||
+    gate.status !== 'pending' ||
+    gate.humanTaskId !== humanTaskId ||
+    gate.orchestratorRunId !== meta.orchestratorRunId
+  )
+    throw conditionalFailure('Gate is no longer pending');
+  await checkEditWindow(db, meta);
+  const question = await hostedGateOwner(db, read, meta, gate, route);
+  const section = gate.batchEvidenceHash || gate.ladderPlanHash;
+  if (!question && !section && !gate.validationEvidenceHash) throw forbidden();
+  let stage;
+  if (gate.stageInstanceId) {
+    stage = await read(meta.intentId, 'STAGE#' + gate.stageInstanceId, db);
+    if (
+      !stage ||
+      (question && !ownsQuestion(stage, gate)) ||
+      (gate.stageAttempt != null && !matchesAttempt(stage, gate))
+    )
+      throw conditionalFailure();
+  }
+  await requireStageDecision(
+    db,
+    { library, roles },
+    { ...reviewer, meta },
+    [gate.stageInstanceId],
+    section ? gate : null,
+  );
+  return { gate, stage };
+}
 
 export function createHumanTaskRepository({
   library,
@@ -251,30 +320,7 @@ export function createHumanTaskRepository({
             throw forbidden();
           let question = false;
           if (review.intentRoute) {
-            const run = await read(input.executionId, 'INTENT#' + gate.orchestratorRunId, db);
-            const cursor = run?.section
-              ? run.section.lanes.find((l) => l.state === 'RUNNING' && l.slug === gate.unitSlug)
-              : run;
-            const lane = Boolean(gate.laneGate || (gate.stageCallbackId && gate.unitSlug));
-            if (
-              run?.scope?.route !== review.intentRoute ||
-              run.scope.projectId !== meta.projectId ||
-              run.scope.intentId !== meta.intentId ||
-              run.scope.orchestratorRunId !== meta.orchestratorRunId ||
-              (sectionReview
-                ? run.section?.index !== gate.sectionIndex
-                : !cursor ||
-                  stageFor(run, cursor).stageInstanceId !== gate.stageInstanceId ||
-                  (lane && run.section?.index !== gate.sectionIndex)) ||
-              (lane
-                ? meta.status !== 'RUNNING' || meta.pendingHumanTaskId
-                : meta.status !== 'WAITING' || meta.pendingHumanTaskId !== input.humanTaskId)
-            )
-              throw forbidden();
-            question =
-              gate.kind === 'question' &&
-              !!gate.stageCallbackId &&
-              gate.stageCallbackId === cursor?.callback;
+            question = await hostedGateOwner(db, read, meta, gate, review.intentRoute);
             if (question && !validQuestionAnswer(input))
               throw new PlatformError(
                 'INVALID_GATE_ANSWER',
@@ -320,8 +366,9 @@ export function createHumanTaskRepository({
           (runId && (meta.orchestratorRunId !== runId || !active(meta)))
         )
           return null;
+        let stage;
         if (callback || gate.stageAttempt != null || input.ifStageAttempt !== undefined) {
-          const stage = await read(input.executionId, `STAGE#${gate.stageInstanceId}`, db);
+          stage = await read(input.executionId, 'STAGE#' + gate.stageInstanceId, db);
           if (
             !stage ||
             (callback && !ownsQuestion(stage, gate)) ||
@@ -354,8 +401,12 @@ export function createHumanTaskRepository({
           (!offeredSectionMode(gate, input) || !(await reviewedPlan(db, meta, gate, read)))
         )
           return null;
+        const files = review?.intentRoute
+          ? await commitGateFiles(db, put, meta, gate, stage, review.attachmentIds, clock())
+          : null;
         const updated = {
           ...gate,
+          ...(files?.length && { attachments: files }),
           status: input.status,
           answer: input.answer ?? null,
           answeredBy: input.answeredBy ?? null,
@@ -369,7 +420,15 @@ export function createHumanTaskRepository({
           }),
         };
         const saved = await put(db, updated);
-        if (meta.hostedLanesParked) await saveMeta(db, { ...meta, hostedLanesParked: false });
+        if (files || meta.hostedLanesParked)
+          await saveMeta(db, {
+            ...meta,
+            ...(meta.hostedLanesParked && { hostedLanesParked: false }),
+            ...(files && {
+              attachmentRevision: (meta.attachmentRevision ?? 0) + 1,
+              answerAttachments: [...(meta.answerAttachments ?? []), ...files],
+            }),
+          });
         if (runId)
           await db.query(
             'INSERT INTO workflow_outbox(id,execution_id,run_id,signal_name,payload) VALUES($1,$2,$3,$4,$5)',

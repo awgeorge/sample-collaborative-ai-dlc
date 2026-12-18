@@ -1,3 +1,4 @@
+import { pinAnswerFiles } from './intent-gate-files.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { conditionalFailure, requireFields, requireIdentifier } from '../contracts.js';
@@ -34,7 +35,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
     requireIdentifier(profile, 'profile');
     return current(
       scope,
-      async ({ db, run, cursor, stage, row }) => {
+      async ({ db, meta, run, cursor, stage, row }) => {
         if (
           !cursor.callback ||
           row.callbackClosed ||
@@ -81,6 +82,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
             callback: cursor.callback,
             issuedAt: now,
             deadline: later(now, 3600000),
+            answerFiles: await pinAnswerFiles(db, meta, stage, read),
             state: 'queued',
             availableAt: now,
           },
@@ -205,6 +207,7 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         approvalGuidance,
         meta,
         hostedGitHub: Boolean(run.github),
+        answerFiles: job.answerFiles?.map(({ ref: _ref, ...descriptor }) => descriptor),
         issueFiles: run.plan.issueFiles?.map(
           ({ attachmentId, filename, mimeType, size, sha256 }) => ({
             attachmentId,

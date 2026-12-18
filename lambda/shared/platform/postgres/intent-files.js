@@ -1,9 +1,18 @@
+import { lockReviewer } from './stage-decisions.js';
+import { requireFileGate } from './human-tasks.js';
 import { validateAttachmentDescriptor } from '../../attachment-validation.js';
 import { matchesType } from '../intent-file-content.js';
 import { checkContent } from '../intent-checkpoint.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_ATTACHMENTS, MAX_ATTACHMENT_TOTAL_BYTES } from '../../intent-attachment-keys.js';
+import {
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  executionAttachments,
+  supportsGateAttachments,
+  attachmentQuestionIndexError,
+  GATE_ATTACHMENT_TTL_MS,
+} from '../../intent-attachment-keys.js';
 import { conditionalFailure, PlatformError, requireFields } from '../contracts.js';
 import { transaction } from './database.js';
 import { requireSpaceAccess } from './access.js';
@@ -11,7 +20,7 @@ import { requireSpaceAccess } from './access.js';
 // Retain the original record prefix and plan.issueFiles for pinned runs.
 const key = (id) => 'ISSUE-FILE#' + id;
 const list = (meta) => ({
-  attachments: meta.attachments ?? [],
+  attachments: executionAttachments(meta),
   attachmentRevision: meta.attachmentRevision ?? 0,
 });
 const missing = () => new PlatformError('ATTACHMENT_NOT_FOUND', 'Attachment not found', 404);
@@ -24,6 +33,8 @@ const imported = (attachment) => ({ status: 'imported', attachment });
 // leaves a recoverable cleanup target, never a dangling public file.
 export function createIntentFiles({
   drafts,
+  library,
+  roles,
   pool,
   blobs,
   issues,
@@ -42,26 +53,51 @@ export function createIntentFiles({
     if (write && meta.status !== 'DRAFT') throw conditionalFailure('Only drafts can change files');
     return meta;
   }
+  async function mutation(db, scope) {
+    if (scope.humanTaskId === undefined) return { meta: await access(db, scope, true) };
+    const reviewer = await lockReviewer(db, scope.projectId, scope.userId);
+    const meta = await lock(db, scope.intentId);
+    if (
+      meta.projectId !== scope.projectId ||
+      meta.intentId !== scope.intentId ||
+      !drafts?.supports(meta) ||
+      !supportsGateAttachments(meta)
+    )
+      throw conditionalFailure('This run does not support gate uploads');
+    const { gate, stage } = await requireFileGate(
+      db,
+      { read, library, roles },
+      meta,
+      reviewer,
+      scope.humanTaskId,
+      drafts.route,
+    );
+    return { meta, gate, stage };
+  }
   async function pendingUploads(db, meta) {
     const { rows } = await db.query(
-      "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'ISSUE-FILE#%' AND data ? 'upload' AND data->>'cleanupAfter'>$2",
-      [meta.intentId, clock()],
+      "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'ISSUE-FILE#%' AND (data ? 'upload' OR data ? 'gateRunId') AND data->>'cleanupAfter'>$2 AND NOT (data ? 'retiring') AND (NOT (data ? 'gateRunId') OR data->>'gateRunId'=$3)",
+      [meta.intentId, clock(), meta.orchestratorRunId ?? null],
     );
-    return rows.map(({ data }) => data.file);
+    return rows.map(({ data }) => data);
   }
   async function requireSettled(db, meta) {
     if ((await pendingUploads(db, meta)).length)
       throw conditionalFailure('Wait for pending file uploads or remove them before starting.');
   }
   async function fits(db, meta, incoming) {
-    const files = [...list(meta).attachments, ...(await pendingUploads(db, meta)), ...incoming];
+    const files = [
+      ...list(meta).attachments,
+      ...(await pendingUploads(db, meta)).map((r) => r.file),
+      ...incoming,
+    ];
     return (
       files.length <= MAX_ATTACHMENTS &&
       files.reduce((sum, file) => sum + file.size, 0) <= MAX_ATTACHMENT_TOTAL_BYTES
     );
   }
   async function reserve(scope, input) {
-    requireFields(input, ['attachments']);
+    requireFields(input, ['attachments', 'questionIndex']);
     if (
       !Array.isArray(input.attachments) ||
       !input.attachments.length ||
@@ -86,14 +122,26 @@ export function createIntentFiles({
       return { filename: value.filename, mimeType: value.mimeType, size: value.size };
     });
     return transaction(pool, async (db) => {
-      const meta = await access(db, scope, true);
+      const { meta, gate, stage } = await mutation(db, scope);
       if (!drafts?.supports(meta)) throw conditionalFailure();
+      const invalidQuestion = attachmentQuestionIndexError(gate, input.questionIndex);
+      if (invalidQuestion) throw new PlatformError('INVALID_QUESTION_INDEX', invalidQuestion);
       if (!(await fits(db, meta, descriptors)))
         throw conditionalFailure('The intent allows 50 files and 25 MB in total.');
       const uploads = [];
       const cleanupAfter = new Date(Date.parse(clock()) + 300000).toISOString();
       for (const descriptor of descriptors) {
-        const file = { ...descriptor, attachmentId: ids(), uploadedBy: scope.userId };
+        const file = {
+          ...descriptor,
+          attachmentId: ids(),
+          uploadedBy: scope.userId,
+          ...(gate && {
+            humanTaskId: gate.humanTaskId,
+            questionIndex: input.questionIndex ?? null,
+            ...(stage && { stageAttempt: stage.attempt ?? 0 }),
+            ...(descriptor.mimeType === 'image/svg+xml' && { previewSupported: false }),
+          }),
+        };
         await put(
           db,
           {
@@ -102,6 +150,7 @@ export function createIntentFiles({
             projectId: scope.projectId,
             file,
             upload: true,
+            ...(gate && { gateRunId: meta.orchestratorRunId }),
             cleanupAfter,
           },
           true,
@@ -131,10 +180,18 @@ export function createIntentFiles({
   async function upload(scope, id, mimeType, bytes) {
     const digest = hash(bytes);
     const persist = async (db, stored) => {
-      const meta = await access(db, scope, true);
+      const { meta, stage } = await mutation(db, scope);
       const record = await reservation(db, scope, id);
       const { file } = record;
-      if (!drafts?.supports(meta) || file.uploadedBy !== scope.userId || file.source)
+      if (
+        file.humanTaskId !== scope.humanTaskId ||
+        (file.humanTaskId &&
+          (record.gateRunId !== meta.orchestratorRunId ||
+            file.stageAttempt !== (stage ? (stage.attempt ?? 0) : undefined))) ||
+        !drafts?.supports(meta) ||
+        file.uploadedBy !== scope.userId ||
+        file.source
+      )
         throw missing();
       if (file.mimeType !== mimeType)
         throw new PlatformError(
@@ -147,7 +204,7 @@ export function createIntentFiles({
       if (record.sha256 && digest !== record.sha256)
         throw conditionalFailure('Upload content changed');
       if (!record.upload) {
-        await committed(db, meta, id);
+        await readable(db, meta, id);
         return true;
       }
       if (record.cleanupAfter <= clock()) throw conditionalFailure('Upload expired');
@@ -169,8 +226,18 @@ export function createIntentFiles({
         throw conditionalFailure();
       const saved = { ...file, uploadedAt: clock() };
       const { upload: _upload, cleanupAfter: _expires, ...sealed } = record;
-      await put(db, { ...sealed, file: saved, ref: stored.ref });
-      await change(db, meta, [...list(meta).attachments, saved]);
+      await put(db, {
+        ...sealed,
+        file: saved,
+        ref: stored.ref,
+        ...(file.humanTaskId && {
+          cleanupAfter: new Date(
+            Date.parse(saved.uploadedAt) + GATE_ATTACHMENT_TTL_MS,
+          ).toISOString(),
+        }),
+      });
+      if (file.humanTaskId) await bump(db, meta);
+      else await change(db, meta, [...list(meta).attachments, saved]);
       return true;
     };
     if (await transaction(pool, (db) => persist(db))) return;
@@ -179,14 +246,17 @@ export function createIntentFiles({
   }
   async function change(db, meta, attachments) {
     meta.attachments = attachments;
-    meta.attachmentRevision = (meta.attachmentRevision ?? 0) + 1;
-    await saveMeta(db, meta);
+    await bump(db, meta);
     return list(meta);
   }
-  async function committed(db, meta, attachmentId) {
+  async function bump(db, meta) {
+    meta.attachmentRevision = (meta.attachmentRevision ?? 0) + 1;
+    await saveMeta(db, meta);
+  }
+  async function committed(db, meta, attachmentId, existing) {
     const file = meta.attachments?.find((f) => f.attachmentId === attachmentId);
     if (!file) throw missing();
-    const record = await read(meta.intentId, key(attachmentId), db);
+    const record = existing ?? (await read(meta.intentId, key(attachmentId), db));
     if (
       !record?.ref ||
       record.cleanupAfter ||
@@ -292,19 +362,66 @@ export function createIntentFiles({
     return transaction(pool, (db) => reserveOrCommit(db, stored));
   }
 
+  async function fileList(db, meta, humanTaskId) {
+    if (humanTaskId === undefined) return list(meta);
+    const gate = await read(meta.intentId, 'HUMAN#' + humanTaskId, db);
+    if (
+      !supportsGateAttachments(meta) ||
+      gate?.orchestratorRunId !== meta.orchestratorRunId ||
+      gate.status !== 'pending'
+    )
+      throw missing();
+    const attachments = (await pendingUploads(db, meta))
+      .filter((r) => r.ref && r.file.humanTaskId === humanTaskId)
+      .map((r) => r.file);
+    return { attachments, attachmentRevision: meta.attachmentRevision ?? 0 };
+  }
+  async function readable(db, meta, id) {
+    const record = await read(meta.intentId, key(id), db);
+    if (
+      !record?.ref ||
+      record.retiring ||
+      record.projectId !== meta.projectId ||
+      record.file.attachmentId !== id
+    )
+      throw missing();
+    const { humanTaskId } = record.file;
+    if (!humanTaskId) return committed(db, meta, id, record);
+    const gate = await read(meta.intentId, 'HUMAN#' + humanTaskId, db);
+    if (!gate || gate.orchestratorRunId !== record.gateRunId) throw missing();
+    // Superseded answers remain downloadable from their own saved history.
+    if (
+      record.cleanupAfter
+        ? record.cleanupAfter <= clock() ||
+          gate.status !== 'pending' ||
+          record.gateRunId !== meta.orchestratorRunId
+        : !gate.attachments?.some((f) => isDeepStrictEqual(record.file, f))
+    )
+      throw missing();
+    return record;
+  }
+  const lookup = (scope, id) =>
+    transaction(pool, async (db) => readable(db, await access(db, scope), id));
   async function download(scope, id) {
-    const lookup = () =>
-      transaction(pool, async (db) => committed(db, await access(db, scope), id));
-    const { ref, sha256, file } = await lookup();
+    const { ref, sha256, file } = await lookup(scope, id);
     const bytes = await blobs.get(scope, ref, { maxBytes: file.size });
-    if (bytes.length !== file.size || hash(bytes) !== sha256 || (await lookup()).ref !== ref)
+    if (
+      bytes.length !== file.size ||
+      hash(bytes) !== sha256 ||
+      (await lookup(scope, id)).ref !== ref
+    )
       throw missing();
     return { filename: file.filename, mimeType: file.mimeType, bytes };
   }
   async function remove(scope, id, revision) {
     return transaction(pool, async (db) => {
-      const meta = await access(db, scope, true);
+      const { meta } = await mutation(db, scope);
       const pendingFile = await reservation(db, scope, id);
+      if (
+        pendingFile.file.humanTaskId !== scope.humanTaskId ||
+        (scope.humanTaskId && pendingFile.gateRunId !== meta.orchestratorRunId)
+      )
+        throw missing();
       if (pendingFile.upload) {
         if (pendingFile.file.uploadedBy !== scope.userId) throw missing();
         await put(db, { ...pendingFile, cleanupAfter: clock() });
@@ -312,6 +429,12 @@ export function createIntentFiles({
       }
       if (revision !== meta.attachmentRevision)
         throw conditionalFailure('Attachments changed. Refresh before removing.');
+      if (scope.humanTaskId) {
+        if (!pendingFile.ref || !(pendingFile.cleanupAfter > clock())) throw missing();
+        await put(db, { ...pendingFile, cleanupAfter: clock() });
+        await bump(db, meta);
+        return fileList(db, meta, scope.humanTaskId);
+      }
       const record = await committed(db, meta, id);
       await put(db, { ...record, cleanupAfter: clock() });
       return change(
@@ -365,6 +488,8 @@ export function createIntentFiles({
     download,
     remove,
     cleanup,
-    list: (scope) => transaction(pool, async (db) => list(await access(db, scope))),
+    info: async (scope, id) => (await lookup(scope, id)).file,
+    list: (scope) =>
+      transaction(pool, async (db) => fileList(db, await access(db, scope), scope.humanTaskId)),
   };
 }

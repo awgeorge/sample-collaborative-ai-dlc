@@ -35,7 +35,7 @@ const laneScope = (stage) =>
 // Only the stage command's pinned inputs cross the pool boundary. The
 // worker reads answers and current process state through the signed store.
 function command(
-  { meta, dispatch, validationGateId, approvalGuidance, hostedGitHub, issueFiles },
+  { meta, dispatch, validationGateId, approvalGuidance, hostedGitHub, issueFiles, answerFiles },
   copilot,
 ) {
   ensure(meta.agentCli === (copilot ? 'copilot' : 'codex'));
@@ -55,10 +55,11 @@ function command(
         ),
     );
   }
+  if (answerFiles?.length) ensure(copilot && answerFiles.every((file) => file.humanTaskId));
   const payload = {
     ...planProjectionOptions(meta, {}),
     ...dispatch.ownership,
-    attachments: issueFiles ?? [],
+    attachments: [...(issueFiles ?? []), ...(answerFiles ?? [])],
     stageId: dispatch.stage.stageId,
     ...(hostedGitHub && { hostedGitHub: true }),
     ...laneScope(dispatch.stage),

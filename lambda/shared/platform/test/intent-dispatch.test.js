@@ -608,7 +608,60 @@ it.for([false, true])(
       expect(await f.step()).toEqual({ state: 'WAITING' });
       if (hosted) expect(github.writes).toEqual([]);
       await f.connect(1);
-      await f.answer('main');
+      if (hosted) {
+        // This fixture schedules an already-created execution. Supply the
+        // run capability and pending gate file normally created by the API.
+        const { pendingHumanTaskId: humanTaskId } = await f.read();
+        const attachmentId = randomUUID();
+        const bytes = Buffer.from('private answer reference');
+        const file = {
+          attachmentId,
+          filename: 'answer.txt',
+          mimeType: 'text/plain',
+          size: bytes.length,
+          humanTaskId,
+          stageAttempt: 0,
+          questionIndex: 0,
+        };
+        const stored = await platform.blobs.put(f.scope, bytes, { objectId: attachmentId });
+        const sk = 'ISSUE-FILE#' + attachmentId;
+        const gateRunId = f.scope.orchestratorRunId;
+        await pool.query(
+          'INSERT INTO process_records(execution_id,record_key,data) VALUES($1,$2,$3)',
+          [
+            f.executionId,
+            sk,
+            {
+              executionId: f.executionId,
+              sk,
+              projectId: f.scope.projectId,
+              gateRunId,
+              file,
+              ...stored,
+              cleanupAfter: new Date(Date.now() + 60000).toISOString(),
+            },
+          ],
+        );
+        await pool.query('UPDATE executions SET data=data || $2::jsonb WHERE execution_id=$1', [
+          f.executionId,
+          { gateAttachmentsRunId: gateRunId },
+        ]);
+        const result = await f.execution.answerHumanTask(
+          {
+            executionId: f.executionId,
+            humanTaskId,
+            status: 'answered',
+            answer: { decision: 'main' },
+            answeredBy: f.userId,
+          },
+          {
+            projectId: f.scope.projectId,
+            intentRoute: f.scope.route,
+            attachmentIds: [attachmentId],
+          },
+        );
+        expect(result.gate.attachments).toEqual([file]);
+      } else await f.answer('main');
       await f.step();
       await f.step();
       await collect();
@@ -619,6 +672,7 @@ it.for([false, true])(
         expect(github.writes).toHaveLength(1);
         expect(github.git(repo, ['ls-tree', '-r', '--name-only', branch])).not.toContain('.aidlc');
         expect(f.observations.map((row) => row.hasReference)).toEqual([true, true]);
+        expect(f.observations.map((row) => row.hasAnswerFile)).toEqual([false, true]);
         expect(github.git(repo, ['show', branch + ':readme'])).toBe(repo + ' readme');
         expect(JSON.parse(github.git(repo, ['show', branch + ':response']))).toMatchObject({
           answered: true,

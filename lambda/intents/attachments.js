@@ -1,6 +1,7 @@
 import { DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { Logger } from '@aws-lambda-powertools/logger';
 import {
+  GATE_ATTACHMENT_TTL_MS,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -17,7 +18,8 @@ export { MAX_ATTACHMENT_BYTES, attachmentCommittedKey, validateAttachmentDescrip
 const logger = new Logger({ persistentKeys: { component: 'intent-attachments' } });
 
 export const ATTACHMENT_UPLOAD_TTL_SECONDS = 300;
-export const GATE_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+export { GATE_ATTACHMENT_TTL_MS };
+
 export const GATE_ATTACHMENTS_UNSUPPORTED = Object.freeze({
   error:
     'This execution has not confirmed support for gate attachments. Answer with text, or restart the execution on the current version to attach files.',
@@ -52,24 +54,7 @@ export const attachmentCapacityError = (meta, incoming) => {
   return null;
 };
 
-// Question positions refer to the gate's immutable question list, just like answers[].
-// Omitted/null positions keep existing files scoped to the whole gate.
-export const attachmentQuestionIndexError = (gate, questionIndex) => {
-  if (questionIndex == null) return null;
-  let questions;
-  try {
-    questions = typeof gate?.questions === 'string' ? JSON.parse(gate.questions) : gate?.questions;
-  } catch {
-    questions = null;
-  }
-  return gate?.kind === 'question' &&
-    Array.isArray(questions) &&
-    Number.isInteger(questionIndex) &&
-    questionIndex >= 0 &&
-    questionIndex < questions.length
-    ? null
-    : 'questionIndex must identify a question in this gate';
-};
+export { attachmentQuestionIndexError } from '../shared/intent-attachment-keys.js';
 
 // Only committed files reserved for this gate may become
 // inputs. Browser-supplied filenames, object keys and versions are never trusted.

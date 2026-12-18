@@ -16,7 +16,7 @@ export function createWorkflowHttp({ platform, workflow, intentRoute, log }) {
       requireFields(input, ['answer', 'status', 'steering', 'attachmentIds']);
       if (
         input.attachmentIds != null &&
-        (!Array.isArray(input.attachmentIds) || input.attachmentIds.length)
+        (!Array.isArray(input.attachmentIds) || (!intentRoute && input.attachmentIds.length))
       )
         throw new PlatformError(
           'GATE_ATTACHMENTS_UNAVAILABLE',
@@ -37,6 +37,7 @@ export function createWorkflowHttp({ platform, workflow, intentRoute, log }) {
         {
           projectId: scope.projectId,
           steering: input.steering?.trim(),
+          ...(intentRoute && { attachmentIds: input.attachmentIds ?? [] }),
           intentRoute: intentRoute ?? workflow.intentRoute,
         },
       );

@@ -1,3 +1,4 @@
+import { pinAnswerFiles } from '../postgres/intent-gate-files.js';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { createAzuriteBlobStore } from '../azure/blob.js';
 import { createGitHubIssues } from '../intent-github-issues.js';
@@ -2124,4 +2125,168 @@ it('releases capacity on cancellation and retires interrupted uploads after expi
   expect(
     (await reserve(Array.from({ length: 5 }, () => ({ ...note, size: 5 * 1024 * 1024 })))).status,
   ).toBe(200);
+});
+
+async function questionFiles(onTestFinished) {
+  const f = await hostedRun();
+  const storage = await fileHost(onTestFinished);
+  const call = api(f.userId, true, storage.host);
+  await f.step();
+  await f.step();
+  const { humanTaskId } = await platform.execution.createHumanTask({
+    ...f.worker(),
+    kind: 'question',
+    prompt: 'Which design?',
+    questions: [{ prompt: 'Color?' }, { prompt: 'Layout?' }],
+  });
+  const base = f.resource + '/attachments';
+  const path = base + '?humanTaskId=' + humanTaskId;
+  const reserve = (questionIndex, as = call) =>
+    as(base + '/upload', 'POST', { humanTaskId, questionIndex, attachments: [note] });
+  const upload = async (index) => {
+    const result = await reserve(index);
+    expect(result.status, result.body?.error).toBe(200);
+    const [file] = result.body.uploads;
+    expect((await call(file.url, 'PUT', 'notes', file.contentType)).status).toBe(204);
+    return file;
+  };
+  const answer = (attachmentIds) =>
+    call(f.resource + '/gates/' + humanTaskId + '/answer', 'POST', {
+      answer: 'blue',
+      attachmentIds,
+    });
+  return { ...f, ...storage, call, humanTaskId, base, path, reserve, upload, answer };
+}
+
+it('binds selected files to the submitted question and preserves them on the immutable answer', async ({
+  onTestFinished,
+}) => {
+  const f = await questionFiles(onTestFinished);
+  expect((await f.call(f.resource)).body.intent.gateAttachmentsSupported).toBe(true);
+  expect((await f.reserve(2)).status).toBe(400);
+  expect((await f.reserve(0, api(other, true, f.host))).status).toBe(403);
+  const a = await f.upload(1);
+  const b = await f.upload();
+  const { attachments, attachmentRevision } = (await f.call(f.path)).body;
+  expect(attachmentRevision).toBe(2);
+  expect(attachments).toContainEqual(
+    expect.objectContaining({
+      humanTaskId: f.humanTaskId,
+      attachmentId: a.attachmentId,
+      questionIndex: 1,
+    }),
+  );
+  expect((await f.call(f.base)).body.attachments).toEqual([]);
+  expect((await f.answer([a.attachmentId, a.attachmentId])).status).toBe(400);
+  expect((await f.answer([a.attachmentId, randomUUID()])).status).toBe(409);
+  expect((await f.call(f.path)).body.attachments).toHaveLength(2);
+  const responses = await Promise.all([f.answer([a.attachmentId]), f.answer([a.attachmentId])]);
+  expect(responses.map((r) => r.status).toSorted()).toEqual([200, 409]);
+  const answer = responses.find((r) => r.status === 200).body;
+  expect(answer.attachments).toMatchObject([
+    { attachmentId: a.attachmentId, stageAttempt: 0, questionIndex: 1 },
+  ]);
+  expect((await f.signals()).filter((s) => s.signal_name === 'human-task-answered')).toHaveLength(
+    1,
+  );
+  expect((await f.call(f.base)).body.attachments).toEqual(answer.attachments);
+  expect((await f.call(f.base + '?download=' + b.attachmentId)).status).toBe(404);
+  expect((await f.reserve()).status).toBe(409);
+  f.advance(86400001);
+  await f.host.controllerActivities.intentWorkflow.files.cleanup();
+  const info = await f.call(f.base + '?download=' + a.attachmentId);
+  expect((await f.call(info.body.url)).body.toString()).toBe('notes');
+  expect(JSON.stringify(answer)).not.toContain('"ref":');
+});
+
+it('rejects stale gate removals, expired uploads and writes after cancellation', async ({
+  onTestFinished,
+}) => {
+  const f = await questionFiles(onTestFinished);
+  const file = await f.upload(0);
+  const remove = (revision) =>
+    f.call(
+      f.base +
+        '/' +
+        file.attachmentId +
+        '?humanTaskId=' +
+        f.humanTaskId +
+        '&attachmentRevision=' +
+        revision,
+      'DELETE',
+    );
+  expect((await remove(0)).status).toBe(409);
+  expect((await remove(1)).status).toBe(200);
+  expect((await f.answer([file.attachmentId])).status).toBe(409);
+  const stale = await f.upload();
+  f.advance(86400001);
+  expect((await f.answer([stale.attachmentId])).status).toBe(409);
+  expect((await f.call(f.path)).body.attachments).toEqual([]);
+  const [late] = (await f.reserve()).body.uploads;
+  expect((await f.post('cancel')).status).toBe(200);
+  expect((await f.call(late.url, 'PUT', 'notes', late.contentType)).status).toBe(409);
+});
+
+it('keeps simultaneous lane files separate and removes retired attempts from worker inputs on rewind', async ({
+  onTestFinished,
+}) => {
+  const f = await hostedLanes({ reviewBuild: true });
+  const { host } = await fileHost(onTestFinished);
+  const call = api(f.userId, true, host);
+  const files = f.resource + '/attachments';
+  await f.answer('approve', 'a');
+  await f.answer('approve');
+  await f.answer('gated');
+  const branches = f.dispatch.mock.calls.slice(-2).map(([c]) => c);
+  await Promise.all(branches.map((c) => f.complete(c)));
+  await f.drive();
+  const b = await f.pending('b');
+  const c = await f.pending('c');
+  const reserve = (task) =>
+    call(files + '/upload', 'POST', { humanTaskId: task.humanTaskId, attachments: [note] });
+  const [file] = (await reserve(b)).body.uploads;
+  expect(
+    (await call(file.url.replace(b.humanTaskId, c.humanTaskId), 'PUT', 'notes', file.contentType))
+      .status,
+  ).toBe(404);
+  expect((await call(file.url, 'PUT', 'notes', file.contentType)).status).toBe(204);
+  expect((await call(files + '?humanTaskId=' + c.humanTaskId)).body.attachments).toEqual([]);
+  const approve = (task) =>
+    call(f.resource + '/gates/' + task.humanTaskId + '/answer', 'POST', {
+      answer: { decision: 'approve' },
+      attachmentIds: [file.attachmentId],
+    });
+  expect((await approve(c)).status).toBe(409);
+  expect((await approve(b)).status).toBe(200);
+  await f.drive();
+  await f.answer('approve', 'c');
+  const jobs = f.dispatch.mock.calls.slice(-2).map(([job]) => job);
+  const inputs = async (stage) =>
+    pinAnswerFiles(
+      pool,
+      await platform.execution.getExecution(f.scope.intentId),
+      stage,
+      async (executionId, sk) =>
+        (
+          await pool.query(
+            'SELECT data FROM process_records WHERE execution_id=$1 AND record_key=$2',
+            [executionId, sk],
+          )
+        ).rows[0]?.data,
+    );
+  const forUnit = (unit) => inputs(jobs.find((job) => job.stage.unitSlug === unit).stage);
+  expect(await forUnit('b')).toMatchObject([
+    { humanTaskId: b.humanTaskId, attachmentId: file.attachmentId },
+  ]);
+  expect(await forUnit('c')).toBeUndefined();
+  await Promise.all(jobs.map((job) => f.complete(job)));
+  await f.drive();
+  const rewind = await f.post('rewind', { fromStageId: f.first.stageId });
+  expect(rewind.status, rewind.body.error).toBe(202);
+  expect((await call(files)).body.attachments).toEqual([]);
+  expect(await forUnit('b')).toBeUndefined();
+  expect((await call(files + '/' + file.attachmentId + '/content')).body.toString()).toBe('notes');
+  expect(
+    (await platform.execution.getHumanTask(f.scope.intentId, b.humanTaskId)).attachments,
+  ).toMatchObject([{ attachmentId: file.attachmentId }]);
 });

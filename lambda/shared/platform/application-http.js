@@ -4,7 +4,12 @@ import { mapIntent, mapSteering } from '../intent-dto.js';
 import { artifactHistoryDto, artifactVersionDto } from '../artifact-dto.js';
 import { spacePermissions } from '../space-role-policy.js';
 import { projectInput, projectRepositories } from './project-input.js';
-import { isExecutionReadOnly, PlatformError, requireFields } from './contracts.js';
+import {
+  isExecutionReadOnly,
+  PlatformError,
+  requireFields,
+  requireIdentifier,
+} from './contracts.js';
 import { readHttpJson, readHttpBytes } from './http.js';
 import { createMembershipHttp } from './membership-http.js';
 import { createStageResponsibilityReader } from './stage-responsibility-http.js';
@@ -280,11 +285,18 @@ export function createApplicationHttp({
     if (!intentMatch) return null;
     const intentId = segment(intentMatch[1]);
     const part = intentMatch[2] ?? '';
-    if (launch?.files && part.startsWith('attachments') && !params.has('humanTaskId')) {
+    if (launch?.files && part.startsWith('attachments')) {
       const files = launch.files;
       const scope = { projectId, intentId, userId: user.userId };
+      if (params.has('humanTaskId'))
+        scope.humanTaskId = requireIdentifier(params.get('humanTaskId'), 'humanTaskId');
       if (part === 'attachments/upload' && method === 'POST') {
-        const uploads = await files.reserve(scope, await readHttpJson(request));
+        const { humanTaskId, ...input } = await readHttpJson(request);
+        if (scope.humanTaskId)
+          throw new PlatformError('INVALID_GATE', 'Supply the gate in the upload request body');
+        if (humanTaskId !== undefined)
+          scope.humanTaskId = requireIdentifier(humanTaskId, 'humanTaskId');
+        const uploads = await files.reserve(scope, input);
         const base = `/projects/${encodeURIComponent(projectId)}/intents/${encodeURIComponent(intentId)}/attachments`;
         return result({
           uploads: uploads.map((file) => ({
@@ -292,13 +304,18 @@ export function createApplicationHttp({
             transport: 'application',
             contentType: file.mimeType,
             fields: {},
-            url: base + '/' + file.attachmentId + '/content',
+            url:
+              base +
+              '/' +
+              file.attachmentId +
+              '/content' +
+              (humanTaskId ? '?humanTaskId=' + encodeURIComponent(humanTaskId) : ''),
           })),
         });
       }
-      if (part === 'attachments/import' && method === 'GET')
+      if (!scope.humanTaskId && part === 'attachments/import' && method === 'GET')
         return result(await files.importFiles(scope));
-      if (part === 'attachments/import' && method === 'POST') {
+      if (!scope.humanTaskId && part === 'attachments/import' && method === 'POST') {
         const input = await readHttpJson(request);
         requireFields(input, ['attachmentId']);
         if (typeof input.attachmentId !== 'string' || !/^[a-f0-9]{64}$/.test(input.attachmentId))
@@ -306,10 +323,11 @@ export function createApplicationHttp({
         return result(await files.importFiles(scope, input.attachmentId));
       }
       if (part === 'attachments' && method === 'GET') {
-        const state = await files.list(scope);
-        if (!params.has('download')) return result(state);
-        const file = state.attachments.find((f) => f.attachmentId === params.get('download'));
-        if (!file) throw new PlatformError('ATTACHMENT_NOT_FOUND', 'Attachment not found', 404);
+        if (!params.has('download')) return result(await files.list(scope));
+        const file = await files.info(
+          scope,
+          requireIdentifier(params.get('download'), 'attachmentId'),
+        );
         return result({
           transport: 'application',
           expiresIn: 0,

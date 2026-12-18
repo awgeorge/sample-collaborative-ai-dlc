@@ -1,3 +1,4 @@
+import { refreshAnswerFiles } from './intent-gate-files.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   deliveryKey,
@@ -296,6 +297,7 @@ export function createIntentRewind({
         for (const { data } of old.rows) await archiveRecord(db, put, scope, data, restartId, now);
         if (restart.dag) await put(db, restart.dag.plan);
       }
+      await refreshAnswerFiles(db, next);
       // Corrections bound to retired gates or stages must not be consumed
       // as new instructions on the replacement attempt.
       const pending = await db.query(

@@ -1,3 +1,4 @@
+import { supportsGateAttachments } from '../intent-attachment-keys.js';
 import {
   storedIntentDetail,
   mapHumanTask,
@@ -28,7 +29,7 @@ export function storedIntentCapabilities(meta, platform) {
   return {
     executionEnabled: Boolean(hosted),
     readOnly,
-    gateAttachmentsSupported: false,
+    gateAttachmentsSupported: Boolean(hosted && supportsGateAttachments(meta)),
     ...(hosted && {
       hostedCopilot: {
         model: meta.cliModels?.copilot ?? drafts.model,

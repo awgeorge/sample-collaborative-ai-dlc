@@ -1,3 +1,4 @@
+import { refreshAnswerFiles } from './intent-gate-files.js';
 import { resetStage } from './intent-restart.js';
 import { beginGitPublication } from './intent-github.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -445,6 +446,7 @@ export function createIntentSections({
       actor: gate.answeredBy,
     });
     for (const prior of rows) await resetStage(db, put, run.scope, prior, restartId, clock());
+    if (await refreshAnswerFiles(db, meta)) await saveMeta(db, meta);
     for (const lane of lanes) {
       await unit(context, lane, 'PENDING', {
         mergedAt: null,

@@ -55,8 +55,21 @@ append('user.message', { content: resume ? 'second' : 'first' });
 writeFileSync(join(home, 'debug.log'), token);
 const manifest = '.aidlc/references/manifest.json';
 const hasReference = existsSync(manifest);
+const references = hasReference ? JSON.parse(readFileSync(manifest)).attachments : [];
+const answerFile = references.find((item) => item.humanTaskId);
+if (
+  answerFile &&
+  (!resume ||
+    answerFile.questionIndex !== 0 ||
+    !prompt.includes(answerFile.id) ||
+    !prompt.includes('Files supplied with this answer') ||
+    statSync(answerFile.path).mode & 0o222 ||
+    readFileSync(answerFile.path, 'utf8') !== 'private answer reference' ||
+    prompt.includes('private answer reference'))
+)
+  throw Error('invalid answer file');
 if (hasReference) {
-  const [reference] = JSON.parse(readFileSync(manifest)).attachments;
+  const [reference] = references;
   if (
     !reference.path.endsWith('-sample_notes.txt') ||
     statSync(reference.path).mode & 0o222 ||
@@ -72,6 +85,7 @@ writeFileSync(
   JSON.stringify({
     digest,
     hasReference,
+    hasAnswerFile: Boolean(answerFile),
     sessionId,
     answered: prompt.includes('main'),
     model: args[args.indexOf('--model') + 1],
@@ -93,15 +107,15 @@ try {
   const { tools } = await client.listTools();
   if (tools.length !== relay.tools.length || tools.some(({ name }) => !relay.tools.includes(name)))
     throw Error('unexpected tools');
-  if (hasReference) {
-    const [reference] = JSON.parse(readFileSync(manifest)).attachments;
+  for (const reference of references) {
     const output = await client.callTool({
       name: 'read_attachment',
       arguments: { attachmentId: reference.id },
     });
     if (
       output.isError ||
-      JSON.parse(output.content[0].text).untrustedText !== 'private issue reference' ||
+      JSON.parse(output.content[0].text).untrustedText !==
+        (reference.humanTaskId ? 'private answer reference' : 'private issue reference') ||
       !args.includes('--deny-tool=read') ||
       !args.includes('--allow-tool=aidlc(read_attachment)')
     )

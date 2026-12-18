@@ -93,6 +93,8 @@ export function createIntentWorkflowRepository({
     blobs &&
     createIntentFiles({
       drafts,
+      library,
+      roles,
       pool,
       blobs,
       issues: intentLaunch?.issues,
@@ -140,6 +142,7 @@ export function createIntentWorkflowRepository({
       );
       if (existing.rowCount) throw conditionalFailure('Only new intents can start');
     }
+    if (launchClientId && files) meta.gateAttachmentsRunId = scope.orchestratorRunId;
     if (!restart && meta.attachments?.length) {
       if (!files) throw conditionalFailure();
       await files.capture(db, meta, plan);
