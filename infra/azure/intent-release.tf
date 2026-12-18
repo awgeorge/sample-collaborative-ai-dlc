@@ -11,7 +11,7 @@ variable "intent_publication" {
 }
 
 variable "intent_applications" {
-  description = "Deployment binding for three separately provisioned, stopped private intent Functions sites."
+  description = "Deployment binding for three stopped private intent Functions sites."
   type = object({
     controller_hostname = string
     hub_name            = string
@@ -82,16 +82,12 @@ locals {
       for name, value in local.intent_controller_settings : name => value
       if !contains(["AZURE_INTENT_CONTROLLER_ENABLED", "INTENT_SESSION_POOL_ORIGIN", "INTENT_RUNTIME_VERSION"], name)
       }, {
-      PLATFORM_PROVIDER                     = "azure"
-      "AZURE_INTENT_${upper(role)}_ENABLED" = "false"
-      AZURE_WORKFLOW_VERSION                = app.workflow_version
-      AZURE_RUNTIME_PROFILE                 = app.runtime_profile
-      AZURE_POSTGRES_URL                    = "postgres://${identity.name}@${azurerm_postgresql_flexible_server.platform.fqdn}/${azurerm_postgresql_flexible_server_database.platform.name}"
-      AzureWebJobsStorage__credential       = "managedidentity"
-      AzureWebJobsStorage__clientId         = identity.client_id
-      }, role == "broker" ? {
+      AZURE_WORKFLOW_VERSION = app.workflow_version
+      AZURE_RUNTIME_PROFILE  = app.runtime_profile
+      AZURE_POSTGRES_URL     = "postgres://${identity.name}@${azurerm_postgresql_flexible_server.platform.fqdn}/${azurerm_postgresql_flexible_server_database.platform.name}"
+      }, local.intent_bootstrap[role], role == "broker" ? {
       AZURE_KEY_VAULT_URL           = azurerm_key_vault.broker.vault_uri
-      AZURE_COPILOT_TOKEN_VAULT_URL = "https://${var.name}-tokens.vault.azure.net/"
+      AZURE_COPILOT_TOKEN_VAULT_URL = var.intent_host == null ? "https://${var.name}-tokens.vault.azure.net/" : azurerm_key_vault.quorum_tokens[key].vault_uri
       } : {
       AZURE_BLOB_ENDPOINT = azurerm_storage_account.artifacts.primary_blob_endpoint
       }, role == "controller" ? {
@@ -101,11 +97,16 @@ locals {
       AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionName = "IntentStorage"
       IntentStorage__credential                                                       = "managedidentity"
       IntentStorage__clientId                                                         = identity.client_id
-      IntentStorage__blobServiceUri                                                   = "https://${app.storage_account}.blob.core.windows.net/"
-      IntentStorage__queueServiceUri                                                  = "https://${app.storage_account}.queue.core.windows.net/"
-      IntentStorage__tableServiceUri                                                  = "https://${app.storage_account}.table.core.windows.net/"
-      } : {
-      COPILOT_OAUTH_CLIENT_ID = app.oauth_client_id
+      } : { COPILOT_OAUTH_CLIENT_ID = app.oauth_client_id },
+      role != "controller" ? {} : var.intent_host == null ? {
+        IntentStorage__blobServiceUri  = "https://${app.storage_account}.blob.core.windows.net/"
+        IntentStorage__queueServiceUri = "https://${app.storage_account}.queue.core.windows.net/"
+        IntentStorage__tableServiceUri = "https://${app.storage_account}.table.core.windows.net/"
+        } : {
+        AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount = tostring(var.intent_host.partition_count)
+        IntentStorage__blobServiceUri                                                   = azurerm_storage_account.intent["jobs"].primary_blob_endpoint
+        IntentStorage__queueServiceUri                                                  = azurerm_storage_account.intent["jobs"].primary_queue_endpoint
+        IntentStorage__tableServiceUri                                                  = azurerm_storage_account.intent["jobs"].primary_table_endpoint
     })
   }])
 }
@@ -128,5 +129,5 @@ output "intent_deployment" {
       route_sha256      = sha256(jsonencode(local.intent_settings))
     }
   })])
-  depends_on = [azurerm_private_endpoint.intent, azurerm_role_assignment.intent_executor, azurerm_role_assignment.intent_key, azurerm_role_assignment.intent_releases, azurerm_role_assignment.quorum_release_reader]
+  depends_on = [azurerm_function_app_flex_consumption.intent, azurerm_private_endpoint.intent, azurerm_role_assignment.intent_executor, azurerm_role_assignment.intent_key, azurerm_role_assignment.intent_releases, azurerm_role_assignment.quorum_release_reader]
 }

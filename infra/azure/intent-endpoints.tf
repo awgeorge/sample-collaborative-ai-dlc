@@ -1,5 +1,5 @@
 variable "intent_private_endpoints" {
-  description = "Generated default hostnames of separately provisioned private intent gateway and broker apps in this platform resource group. No schemes or paths."
+  description = "Generated default hostnames of private intent gateway and broker apps in this platform resource group. No schemes or paths."
   type = object({
     gateway = string
     broker  = string
@@ -36,15 +36,17 @@ resource "azurerm_private_endpoint" "intent" {
   }
   lifecycle {
     postcondition {
-      condition = self.private_service_connection[0].status == "Approved" && anytrue(flatten([
-        for zone in self.private_dns_zone_configs : [
+      condition = self.private_service_connection[0].status == "Approved" && alltrue([
+        # Managed sites must also support the private OneDeploy endpoint.
+        for hostname in(var.intent_host == null ? [each.value] : [each.value, replace(each.value, "/^([^.]+)[.]/", "$1.scm.")]) :
+        anytrue(flatten([for zone in self.private_dns_zone_configs : [
           for record in zone.record_sets :
           record.type == "A" &&
-          trimsuffix(lower(record.fqdn), ".") == replace(each.value, ".azurewebsites.net", ".privatelink.azurewebsites.net") &&
+          trimsuffix(lower(record.fqdn), ".") == replace(hostname, ".azurewebsites.net", ".privatelink.azurewebsites.net") &&
           contains(record.ip_addresses, self.private_service_connection[0].private_ip_address)
-        ]
-      ]))
-      error_message = "The intent endpoint must be approved and its own private address must match the site's exact DNS record."
+        ]]))
+      ])
+      error_message = "An approved endpoint and matching private A records are required for each intent site and its managed SCM endpoint."
     }
   }
 }

@@ -171,7 +171,7 @@ override_resource {
   override_during = plan
   values = {
     private_service_connection = { status = "Approved", private_ip_address = "10.240.0.6" }
-    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-gateway.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.6"] }] }]
+    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-gateway.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.6"] }, { type = "A", fqdn = "aidlctest-intent-gateway.scm.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.6"] }] }]
   }
 }
 override_resource {
@@ -179,7 +179,7 @@ override_resource {
   override_during = plan
   values = {
     private_service_connection = { status = "Approved", private_ip_address = "10.240.0.7" }
-    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-broker.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.7"] }] }]
+    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-broker.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.7"] }, { type = "A", fqdn = "aidlctest-intent-broker.scm.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.7"] }] }]
   }
 }
 override_resource {
@@ -187,6 +187,43 @@ override_resource {
   override_during = plan
   values = {
     private_dns_zone_configs = [{ record_sets = [{ type = "A", ip_addresses = ["10.240.0.8", "10.240.0.9"] }] }]
+  }
+}
+
+
+override_resource {
+  target          = azurerm_key_vault.quorum_tokens["private"]
+  override_during = plan
+  values = {
+    id        = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-tokens"
+    vault_uri = "https://aidlctest-tokens.vault.azure.net/"
+  }
+}
+
+override_resource {
+  target          = azurerm_function_app_flex_consumption.intent["gateway"]
+  override_during = plan
+  values = {
+    id               = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-intent-gateway"
+    default_hostname = "aidlctest-intent-gateway.azurewebsites.net"
+  }
+}
+
+override_resource {
+  target          = azurerm_function_app_flex_consumption.intent["broker"]
+  override_during = plan
+  values = {
+    id               = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-intent-broker"
+    default_hostname = "aidlctest-intent-broker.azurewebsites.net"
+  }
+}
+
+override_resource {
+  target          = azurerm_function_app_flex_consumption.intent["controller"]
+  override_during = plan
+  values = {
+    id               = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-intent-controller"
+    default_hostname = "aidlctest-intent-controller.azurewebsites.net"
   }
 }
 
@@ -308,6 +345,48 @@ run "intent_publish_before_pool" {
   }
 }
 
+override_resource {
+  target          = azurerm_storage_account.artifacts
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects", primary_blob_endpoint = "https://aidlctestobjects.blob.core.windows.net/" }
+}
+override_resource {
+  target          = azurerm_role_definition.quorum_journal[0]
+  override_during = plan
+  values          = { role_definition_resource_id = "/subscriptions/11111111-1111-1111-1111-111111111111/providers/Microsoft.Authorization/roleDefinitions/88888888-0000-0000-0000-000000000099" }
+}
+override_resource {
+  target          = azurerm_storage_container.intent_releases["private"]
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects/blobServices/default/containers/intent-releases" }
+}
+override_resource {
+  target          = azurerm_user_assigned_identity.intent_pull["private"]
+  override_during = plan
+  values = {
+    id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-pull"
+    client_id    = "00000000-0000-0000-0000-000000000004"
+    principal_id = "99999999-0000-0000-0000-000000000004"
+  }
+}
+override_resource {
+  target          = azurerm_postgresql_flexible_server.platform
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-postgres", fqdn = "aidlctest-postgres.postgres.database.azure.com" }
+}
+override_resource {
+  target          = azurerm_key_vault.broker
+  override_during = plan
+  values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker", vault_uri = "https://aidlctest-broker.vault.azure.net/" }
+}
+override_resource {
+  target          = azurerm_private_endpoint.intent["controller"]
+  override_during = plan
+  values = {
+    private_service_connection = { status = "Approved", private_ip_address = "10.240.0.10" }
+    private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-controller.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.10"] }, { type = "A", fqdn = "aidlctest-intent-controller.scm.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.10"] }] }]
+  }
+}
 run "intent_private_release" {
   command = plan
   variables {
@@ -323,51 +402,9 @@ run "intent_private_release" {
     }
   }
   override_resource {
-    target          = azurerm_storage_account.artifacts
-    override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects", primary_blob_endpoint = "https://aidlctestobjects.blob.core.windows.net/" }
-  }
-  override_resource {
-    target          = azurerm_role_definition.quorum_journal[0]
-    override_during = plan
-    values          = { role_definition_resource_id = "/subscriptions/11111111-1111-1111-1111-111111111111/providers/Microsoft.Authorization/roleDefinitions/88888888-0000-0000-0000-000000000099" }
-  }
-  override_resource {
-    target          = azurerm_storage_container.intent_releases["private"]
-    override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Storage/storageAccounts/aidlctestobjects/blobServices/default/containers/intent-releases" }
-  }
-  override_resource {
-    target          = azurerm_user_assigned_identity.intent_pull["private"]
-    override_during = plan
-    values = {
-      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aidlctest-intent-pull"
-      client_id    = "00000000-0000-0000-0000-000000000004"
-      principal_id = "99999999-0000-0000-0000-000000000004"
-    }
-  }
-  override_resource {
-    target          = azurerm_postgresql_flexible_server.platform
-    override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.DBforPostgreSQL/flexibleServers/aidlctest-postgres", fqdn = "aidlctest-postgres.postgres.database.azure.com" }
-  }
-  override_resource {
-    target          = azurerm_key_vault.broker
-    override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.KeyVault/vaults/aidlctest-broker", vault_uri = "https://aidlctest-broker.vault.azure.net/" }
-  }
-  override_resource {
     target          = azurerm_resource_group_template_deployment.intent["private"]
     override_during = plan
     values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
-  }
-  override_resource {
-    target          = azurerm_private_endpoint.intent["controller"]
-    override_during = plan
-    values = {
-      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.10" }
-      private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-controller.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.10"] }] }]
-    }
   }
   assert {
     condition = (
@@ -420,6 +457,14 @@ run "private_intent_storage" {
       length(data.azurerm_user_assigned_identity.intent_host) == 0 &&
       length(azurerm_user_assigned_identity.intent_host) == 3 &&
       length(output.intent_database_principals) == 3 &&
+      output.intent_host_bootstrap.controller_hostname == "aidlctest-intent-controller.azurewebsites.net" &&
+      output.intent_host_bootstrap.intent_private_endpoints.gateway == "aidlctest-intent-gateway.azurewebsites.net" &&
+      output.intent_host_bootstrap.storage_account == "aidlctestijobs" &&
+      length(azurerm_function_app_flex_consumption.intent) == 3 &&
+      alltrue([for role, site in azurerm_function_app_flex_consumption.intent :
+        !site.enabled && !site.public_network_access_enabled && site.app_settings["AZURE_INTENT_${upper(role)}_ENABLED"] == "false" &&
+        !contains(keys(site.app_settings), "INTENT_SESSION_POOL_ORIGIN")
+      ]) &&
       toset(keys(azurerm_role_assignment.intent_storage)) == toset(["jobs_queue", "jobs_table", "jobs_blob", "ctrl_blob", "ctrl_table", "gateway_blob", "gateway_table", "broker_blob", "broker_table"]) &&
       alltrue([for name, grant in azurerm_role_assignment.intent_storage :
         grant.scope == azurerm_storage_account.intent[split("_", name)[0]].id &&
@@ -481,4 +526,218 @@ run "reject_intent_host_partitions" {
     intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 17 }
   }
   expect_failures = [var.intent_host]
+}
+
+run "managed_intent_release" {
+  command = plan
+  variables {
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+
+  assert {
+    condition = (
+      length(azurerm_service_plan.intent) == 3 &&
+      alltrue([for plan in azurerm_service_plan.intent : plan.sku_name == "FC1" && plan.os_type == "Linux"]) &&
+      length(azurerm_function_app_flex_consumption.intent) == 3 &&
+      alltrue([for role, site in azurerm_function_app_flex_consumption.intent :
+        site.id == output.intent_deployment.sites["azure-intent-${role}"] &&
+        site.default_hostname == output.intent_deployment.hostnames[role] &&
+        !site.enabled && !site.public_network_access_enabled && site.https_only &&
+        !site.webdeploy_publish_basic_authentication_enabled &&
+        site.runtime_name == "node" && site.runtime_version == "22" && site.maximum_instance_count == 8 &&
+        site.site_config[0].minimum_tls_version == "1.2" && site.site_config[0].scm_minimum_tls_version == "1.2" &&
+        !site.site_config[0].remote_debugging_enabled &&
+        site.identity[0].type == "UserAssigned" && one(site.identity[0].identity_ids) == azurerm_user_assigned_identity.intent_host[role].id &&
+        site.storage_authentication_type == "UserAssignedIdentity" && site.storage_user_assigned_identity_id == azurerm_user_assigned_identity.intent_host[role].id &&
+        site.storage_container_endpoint == "https://${site.app_settings.AzureWebJobsStorage__accountName}.blob.core.windows.net/${role}-package" &&
+        azurerm_storage_container.intent_package[role].container_access_type == "private" &&
+        site.app_settings["AZURE_INTENT_${upper(role)}_ENABLED"] == "false" &&
+        site.app_settings.AzureWebJobsStorage__clientId == azurerm_user_assigned_identity.intent_host[role].client_id &&
+        !contains(keys(site.app_settings), "AzureWebJobsStorage") &&
+        (role == "controller" || alltrue([for name in keys(site.app_settings) : !startswith(name, "IntentStorage") && !startswith(name, "AzureFunctionsJobHost")]))
+      ])
+    )
+    error_message = "Only private stopped Flex sites with their own host storage, identity and approved release binding may receive code."
+  }
+  assert {
+    condition = (
+      length(azurerm_role_assignment.intent_tokens) == 1 &&
+      azurerm_role_assignment.intent_tokens["private"].principal_id == azurerm_user_assigned_identity.intent_host["broker"].principal_id &&
+      azurerm_role_assignment.intent_tokens["private"].scope == azurerm_key_vault.quorum_tokens["private"].id &&
+      azurerm_role_assignment.intent_tokens["private"].role_definition_name == "Key Vault Secrets User" &&
+      length(azurerm_role_assignment.quorum_token_writer) == 0 &&
+      length(azurerm_role_assignment.intent_artifacts) == 2 &&
+      azurerm_role_assignment.intent_artifacts["controller"].role_definition_name == "Storage Blob Data Contributor" &&
+      azurerm_role_assignment.intent_artifacts["gateway"].role_definition_name == "Storage Blob Data Reader" &&
+      length(azurerm_subnet_route_table_association.intent_host) == 3 &&
+      alltrue([for group in azurerm_firewall_policy_rule_collection_group.quorum["private"].application_rule_collection : group.action == "Deny" ? contains(one(group.rule).source_addresses, "10.241.0.0/24") :
+        length(group.rule) == 5 && alltrue([for rule in group.rule : !contains(["intent-controller", "intent-broker", "intent-gateway"], rule.name) ||
+          toset(rule.destination_fqdns) == toset(["login.microsoftonline.com", "cdn.functions.azure.com"])
+        ])
+      ])
+    )
+    error_message = "Keep controller checkpoints, gateway reads, broker token reads and host egress separate from worker access."
+  }
+}
+
+run "reject_managed_wrong_hub" {
+  command = plan
+  variables {
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "unrelatedstorage"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_managed_wrong_site" {
+  command = plan
+  variables {
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+  override_resource {
+    target          = azurerm_function_app_flex_consumption.intent["gateway"]
+    override_during = plan
+    values          = { default_hostname = "aidlctest-intent-gateway-other.azurewebsites.net" }
+  }
+  expect_failures = [azurerm_function_app_flex_consumption.intent["gateway"]]
+}
+
+run "reject_managed_missing_scm" {
+  command = plan
+  variables {
+    intent_host             = { integration_address_space = "10.241.0.0/24", max_instances = 8, partition_count = 6 }
+    intent_publication      = true
+    quorum_worker_publisher = { client_id = "88888888-0000-0000-0000-000000000001", object_id = "88888888-0000-0000-0000-000000000002" }
+    intent_applications = {
+      controller_hostname = "aidlctest-intent-controller.azurewebsites.net"
+      hub_name            = "IntentRunV1"
+      storage_account     = "aidlctestijobs"
+      workflow_version    = "test"
+      runtime_profile     = "intent-copilot"
+      oauth_client_id     = "fixture"
+    }
+  }
+  override_resource {
+    target          = azurerm_resource_group_template_deployment.intent["private"]
+    override_during = plan
+    values          = { output_content = "{\"endpoint\":{\"value\":\"https://aidlctestintent3f349124f910df5255ed0d5ab26bab30d01f8814.fixture.region.azurecontainerapps.io/\"}}" }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent["controller"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.10" }
+      private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctest-intent-controller.privatelink.azurewebsites.net.", ip_addresses = ["10.240.0.10"] }] }]
+    }
+  }
+  expect_failures = [azurerm_private_endpoint.intent["controller"]]
+}
+
+run "reject_partial_managed_binding" {
+  command = plan
+  variables {
+    intent_host = { integration_address_space = "10.241.0.0/24", max_instances = 8 }
+  }
+  expect_failures = [var.intent_host]
+}
+
+run "reject_missing_hub_queue_dns" {
+  command = plan
+  variables {
+    intent_pool              = null
+    intent_private_endpoints = null
+    intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8 }
+  }
+  override_resource {
+    target          = azurerm_private_endpoint.intent_storage["jobs_queue"]
+    override_during = plan
+    values = {
+      private_service_connection = { status = "Approved", private_ip_address = "10.240.0.12" }
+      private_dns_zone_configs   = [{ record_sets = [{ type = "A", fqdn = "aidlctestqjobs.privatelink.queue.core.windows.net.", ip_addresses = ["10.240.0.12"] }] }]
+    }
+  }
+  expect_failures = [azurerm_private_endpoint.intent_storage["jobs_queue"]]
+}
+
+run "managed_hosts_alongside_quorum" {
+  command = plan
+  variables {
+    intent_pool              = null
+    intent_private_endpoints = null
+    intent_host              = { integration_address_space = "10.241.0.0/24", max_instances = 8 }
+    quorum                   = { worker_digest = "sha256:${sha256("quorum")}", max_sessions = 3, copilot_egress = "enterprise" }
+    quorum_host = {
+      hub_name         = "QuorumEditV1"
+      model_audience   = "66666666-6666-6666-6666-666666666666"
+      api_audience     = "77777777-7777-7777-7777-777777777777"
+      api_scope        = "access"
+      admin_role       = "admin"
+      oauth_client_id  = "fixture"
+      workflow_version = "test"
+      runtime_profile  = "quorum-v1"
+      max_instances    = 40
+    }
+    quorum_applications = {
+      application_origin   = "https://app.example.org"
+      oauth_secret_name    = "oauth-client"
+      oauth_secret_version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+  assert {
+    condition = (
+      length(azurerm_key_vault.quorum_tokens) == 1 && length(azurerm_role_assignment.quorum_token_writer) == 1 &&
+      azurerm_role_assignment.quorum_token_writer["private"].principal_id == azurerm_user_assigned_identity.broker.principal_id &&
+      azurerm_role_assignment.intent_tokens["private"].scope == azurerm_role_assignment.quorum_token_reader["private"].scope &&
+      azurerm_storage_account.quorum["jobs"].name != azurerm_storage_account.intent["jobs"].name &&
+      length(azurerm_private_dns_zone.quorum_host) == 3 &&
+      length(azurerm_subnet.quorum_host) == 3 && length(azurerm_subnet.intent_host) == 3 &&
+      length(azurerm_subnet_route_table_association.quorum_host) == 3 &&
+      length(azurerm_subnet_route_table_association.intent_host) == 0
+    )
+    error_message = "Both hosted runtimes share DNS and the token vault while retaining separate subnet, history and release ownership."
+  }
 }

@@ -10,6 +10,7 @@ locals {
     "api.github.com",
     var.intent_pool.copilot_egress == "standard" ? "api.githubcopilot.com" : "api.${var.intent_pool.copilot_egress}.githubcopilot.com",
   ]
+  intent_routed_sites = { for role, site in local.intent_roles : role => site if length(local.intent_egress) > 0 }
   quorum_routed_sites = { for key, site in local.quorum_sites : key => site if length(local.quorum_egress) > 0 }
   quorum_copilot_hosts = length(local.quorum_egress) == 0 ? [] : [
     "api.github.com",
@@ -71,6 +72,10 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
         { for name, hosts in { intent-copilot = local.intent_copilot_hosts, intent-infrastructure = local.quorum_platform_hosts } :
           name => { sources = azurerm_subnet.intent_pool[each.key].address_prefixes, hosts = hosts } if length(local.intent_egress) > 0
         },
+        { for role, site in local.intent_routed_sites : "intent-${role}" => {
+          sources = azurerm_subnet.intent_host[role].address_prefixes
+          hosts   = ["login.microsoftonline.com", "cdn.functions.azure.com"]
+        } },
         # Entra discovery and extension bundles are common to the hosts.
         # Only the consent app exchanges a code at github.com.
         { for key, site in local.quorum_routed_sites : site.name => {
@@ -99,7 +104,7 @@ resource "azurerm_firewall_policy_rule_collection_group" "quorum" {
     action   = "Deny"
     rule {
       name              = "deny-other"
-      source_addresses  = [var.address_space]
+      source_addresses  = concat([var.address_space], [for host in local.intent_host : host.integration_address_space])
       destination_fqdns = ["*"]
       protocols {
         type = "Http"
@@ -154,6 +159,13 @@ resource "azurerm_subnet_route_table_association" "quorum" {
 resource "azurerm_subnet_route_table_association" "quorum_host" {
   for_each       = local.quorum_routed_sites
   subnet_id      = azurerm_subnet.quorum_host[each.key].id
+  route_table_id = azurerm_route_table.quorum["private"].id
+  depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
+}
+
+resource "azurerm_subnet_route_table_association" "intent_host" {
+  for_each       = local.intent_routed_sites
+  subnet_id      = azurerm_subnet.intent_host[each.key].id
   route_table_id = azurerm_route_table.quorum["private"].id
   depends_on     = [azurerm_firewall_policy_rule_collection_group.quorum]
 }

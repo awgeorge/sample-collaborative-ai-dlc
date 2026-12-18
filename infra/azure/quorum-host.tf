@@ -31,13 +31,14 @@ variable "quorum_host" {
 }
 
 locals {
+  token_vault = setunion(toset(keys(local.quorum_host)), toset(keys(local.intent_host)))
   quorum_host = var.quorum_host == null || var.quorum == null ? {} : { private = var.quorum_host }
 }
 
 # User access tokens live apart from the OAuth application secret, PKCE
 # verifiers and unrelated platform secrets. Only the consent broker writes.
 resource "azurerm_key_vault" "quorum_tokens" {
-  for_each                      = local.quorum_host
+  for_each                      = local.token_vault
   name                          = "${var.name}-tokens"
   location                      = var.location
   resource_group_name           = azurerm_resource_group.platform.name
@@ -148,7 +149,7 @@ resource "azurerm_private_dns_zone_virtual_network_link" "quorum_host" {
 
 resource "azurerm_private_endpoint" "quorum_host" {
   for_each = merge(
-    { for key, host in local.quorum_host : "tokens" => { group = "vault", resource = azurerm_key_vault.quorum_tokens[key].id } },
+    { for key in local.token_vault : "tokens" => { group = "vault", resource = azurerm_key_vault.quorum_tokens[key].id } },
     { for key, service in local.quorum_storage_services : key => {
       group = service.service, resource = azurerm_storage_account.quorum[service.account].id
     } }

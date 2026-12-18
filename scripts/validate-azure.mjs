@@ -19,21 +19,22 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 import { drainTarget } from './azure-release-identity.mjs';
 import { copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
+import { intentFunctionTargets } from './package-azure-functions.mjs';
 import { verifyIntentBinding } from './publish-intent-release.mjs';
 import { registryTarget, poolTarget } from './publish-quorum-release.mjs';
 import { journalTarget, validatePoolSettings } from './quorum-release-journal.mjs';
 
-function verifyIntentPlan(plan) {
+function verifyIntentPlan(plan, managed) {
   const binding = plan.output_changes.intent_deployment.after;
   const publisher = plan.output_changes.intent_worker_publication.after;
   assert.deepEqual(registryTarget(binding), registryTarget(publisher));
   assert.equal(binding.publisher_id, publisher.client_id);
-  const resource = plan.resource_changes.find(
+  const template = plan.resource_changes.find(
     (r) => r.type === 'azurerm_resource_group_template_deployment' && r.name === 'intent',
   ).change.after;
-  const pool = JSON.parse(resource.template_content).resources[0];
+  const pool = JSON.parse(template.template_content).resources[0];
   assert.equal(pool.name, new URL(binding.pool_origin).hostname.split('.')[0]);
-  const key = JSON.parse(resource.parameters_content).publicKey.value;
+  const key = JSON.parse(template.parameters_content).publicKey.value;
   assert.equal(
     createHash('sha256').update(key).digest('hex'),
     binding.pool_settings.public_key_sha256,
@@ -43,6 +44,28 @@ function verifyIntentPlan(plan) {
       .asymmetricKeyDetails.namedCurve,
     'prime256v1',
   );
+  const sites = deploymentSites(binding, intentFunctionTargets);
+  const resources = plan.resource_changes.filter(
+    (resource) =>
+      resource.type === 'azurerm_function_app_flex_consumption' && resource.name === 'intent',
+  );
+  assert.equal(resources.length, managed ? sites.length : 0);
+  if (managed) {
+    for (const { target, id, identity } of sites) {
+      const site = resources.find((resource) => resource.change.after.id === id).change.after;
+      const settings = binding.settings[target];
+      assert.deepEqual(site.app_settings, settings);
+      assert.equal(site.storage_user_assigned_identity_id, identity);
+      assert.equal(
+        site.storage_container_endpoint,
+        'https://' +
+          settings.AzureWebJobsStorage__accountName +
+          '.blob.core.windows.net/' +
+          target.slice('azure-intent-'.length) +
+          '-package',
+      );
+    }
+  }
   for (const [role, hostname] of Object.entries(binding.hostnames)) {
     const settings = binding.settings['azure-intent-' + role];
     const flag = 'AZURE_INTENT_' + role.toUpperCase() + '_ENABLED';
@@ -63,6 +86,10 @@ function verifyIntentPlan(plan) {
     worker_digest: binding.worker_digest,
     runtime_version: controller.INTENT_RUNTIME_VERSION,
   });
+  assert.equal(
+    controller.AzureFunctionsJobHost__extensions__durableTask__storageProvider__partitionCount,
+    managed ? '6' : undefined,
+  );
   assert.deepEqual(intentTaskHub(controller), { name: 'IntentRunV1', account: 'aidlctestijobs' });
 }
 
@@ -206,7 +233,7 @@ try {
   );
   await run(['init', '-input=false', '-lockfile=readonly', '-no-color']);
   await run(['validate', '-no-color']);
-  let hostPlan, intentPlan;
+  let hostPlan, intentPlan, managedPlan;
   await run(
     [
       'test',
@@ -218,6 +245,7 @@ try {
     (event) => {
       if (event.test_plan) {
         if (event['@testrun'] === 'quorum_private_host') hostPlan = event.test_plan;
+        if (event['@testrun'] === 'managed_intent_release') managedPlan = event.test_plan;
         if (event['@testrun'] === 'intent_private_release') intentPlan = event.test_plan;
       } else {
         console.log(event['@message']);
@@ -228,7 +256,9 @@ try {
   assert.ok(hostPlan, 'Missing mocked Quorum host plan');
   verifyQuorumPlan(hostPlan);
   assert.ok(intentPlan, 'Missing mocked intent deployment');
-  verifyIntentPlan(intentPlan);
+  verifyIntentPlan(intentPlan, false);
+  assert.ok(managedPlan, 'Missing managed intent deployment');
+  verifyIntentPlan(managedPlan, true);
   console.log('Private intent host settings verified.');
   console.log('Quorum host, controller and consent settings verified.');
 } finally {
