@@ -98,6 +98,8 @@ it('denies expired, broadened or misdirected installation responses and sanitize
   for (const patch of [
     { expires_at: 'expired' },
     { permissions: { contents: 'read' } },
+    { permissions: { contents: 'write', workflows: 'write' } },
+    { permissions: { contents: 'write', metadata: 'write' } },
     { repositories: [] },
     { repositories: [{ id: 123, full_name: 'other/repo' }] },
     {

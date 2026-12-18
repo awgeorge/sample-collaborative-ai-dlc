@@ -73,6 +73,10 @@ export function createIntentGitHubAccess({
         !token ||
         !(Date.parse(expires) > clock()) ||
         permissions?.contents !== contents ||
+        Object.entries(permissions).some(
+          ([name, level]) => name !== 'contents' && !(name === 'metadata' && level === 'read'),
+        ) ||
+        !Array.isArray(repositories) ||
         repositories?.length !== 1 ||
         repositories[0].id !== binding.repositoryId ||
         repositories[0].full_name !== binding.repo
