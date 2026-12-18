@@ -95,7 +95,9 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
   every repository before releasing dependent units. A partial update
   resumes from its saved progress. New GitHub plans schedule draft pull
   requests on success, track merges and conditionally clean up generated
-  branches after all repositories have delivered.
+  branches after all repositories have delivered. Optional GitHub Issues
+  integration imports an open issue and its discussion, posts delivery
+  links and closes the issue after verifying all merges.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
@@ -168,7 +170,7 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Hosted Codex token integration and end-to-end agent execution with live providers.
 - Remaining worker blob/realtime namespaces, runtime MCP/assist,
   derivation/enrichment and controller-wide graph mutations.
-- Remaining gate kinds and drafts, hosted tracker synchronization,
+- Remaining gate kinds and drafts, issue attachments, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
 - Intent/gate attachments and remaining lifecycle/API parity.
@@ -217,6 +219,10 @@ limits and recovery after partial publication. The profile defaults off.
 Before enabling [hosted PR delivery](docs/development/azure-platform.md#hosted-github-pull-requests-and-cleanup),
 update GitHub App permissions and reapply the optional drain SQL to count
 active delivery leases.
+[Hosted GitHub Issues](docs/development/azure-platform.md#hosted-github-issues)
+needs a separate reader App for the API, repository-level opt-in and
+Issues write permission for the private controller. Qualify both Apps
+and the visibility of cross-repository links before activation.
 Restarting a unit stage affects every lane and may reset the whole section.
 Upgrade the API, dashboard, controller, broker, gateway and worker together.
 The
@@ -336,6 +342,13 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted GitHub Issues through `376bf968` passed 365 focused backend tests
+on loopback PostgreSQL and Azurite, 653 dashboard tests and 25 packaging
+and publication tests on 2026-12-18. The dashboard build passed. Tests used
+local Git repositories and simulated provider responses for issue import,
+lost comments and close requests, access denial and target drift between
+merge confirmation and closure. No live issues or cloud resources changed.
 
 Hosted GitHub delivery through `b0ba5416` passed 337 focused backend tests
 on loopback PostgreSQL and Azurite, 462 dashboard tests and 25 packaging

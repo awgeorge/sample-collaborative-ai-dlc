@@ -625,7 +625,7 @@ It returns `501` for unported routes. The separate consent broker supplies only 
 registered personal authorization routes.
 
 Remaining work includes remaining REST/graph migration, hosted release import/publication,
-hosted tracker synchronization and hosted Codex credential integration,
+other hosted tracker providers and hosted Codex credential integration,
 other canonical graph domains, intent/gate attachments, gate/answer collaboration
 mutations and deployed Yjs/Web PubSub qualification; native
 methodology and managed-environment qualification; complete multi-lane/Git
@@ -1188,13 +1188,64 @@ per repository. The dashboard distinguishes retained branches from a
 failed cleanup that will retry.
 
 **Upgrade.** Grant the installed App Pull requests read/write alongside
-Contents read/write. Keep REST and GraphQL access on the private controller.
+Contents read/write. Keep Git and PR writes on the private controller.
 Reapply `infra/azure/intent-drain.sql` in a drained maintenance window
 before enabling the updated API and controller. The view counts active
 delivery leases as jobs and excludes idle reviews. The existing record
 schema and Durable orchestration history stay compatible. Keep the same
 controller route, platform binding and repository bindings available for
 outstanding requests.
+
+### Hosted GitHub Issues
+
+**Opt in by repository.** The default GitHub profile has no tracker access.
+For selected entries in `INTENT_GITHUB_REPOSITORIES`, add a positive numeric
+`issueReaderInstallationId` alongside the existing controller `installationId`.
+Use the same project and repository bindings on both hosts. The repository
+must also belong to the space. Review who can see the issue before enabling
+this feature. Comments include the dashboard link, branch names and PR links
+for all changed repositories, including other repositories in the space.
+
+- Install a separate read-only GitHub App on the selected repositories.
+  Give it [Issues read access](https://docs.github.com/en/rest/issues/issues#list-repository-issues).
+  Set `INTENT_GITHUB_READER_APP_ID` and `INTENT_GITHUB_READER_KEY_ID` on the
+  dashboard API. The second setting is a versioned Key Vault RSA key URI.
+  Grant the API identity signing access only to the reader key for GitHub.
+  It needs HTTPS access to `api.github.com`. Use the API's exact HTTPS
+  `APPLICATION_ORIGIN` for links back to the intent.
+- Grant the private controller's existing GitHub App Issues read/write
+  on the approved repositories for [comments](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)
+  and [closure](https://docs.github.com/en/rest/issues/issues#update-an-issue).
+  Keep its signing key private to the controller. Each issue operation
+  requests an installation token restricted to Issues on one repository.
+  Worker sessions need no new permissions.
+
+**Import.** A space member with write access can use **Start from an issue**
+on a new intent to select an open issue. The existing picker imports the title,
+description and available discussion into an editable draft. Review the text
+before starting. Tracker attachment import is unavailable on this host.
+The API verifies the issue, rejects PRs and saves its GitHub node identity
+separately from the public source link. Changing or clearing a draft source
+requires the current draft revision. A changed binding prevents startup
+until the source is configured again. Existing runs keep their saved plans.
+
+**Synchronization.** The controller posts a delivery comment once every
+changed repository has a confirmed PR. No-change runs leave the issue alone.
+An unmerged or closed PR keeps the issue open. After all merges, the controller
+rechecks each target before posting the merge confirmation and before closing
+the issue. It checks the original issue identity and the starter's access
+before writing. A rewind leaves earlier comments in place. Each run has
+its own markers. Keep the hidden comments intact for recovery.
+
+The controller checks up to 500 discussion entries before retrying a comment.
+An incomplete scan prevents another post. A lost close response is reconciled
+by reading the issue state. Authorization or missing-resource responses can
+stop synchronization immediately. Other failures retry after a new delivery
+check, up to ten failed attempts per step. The dashboard shows retry or
+blocked status and the activity history records the outcome. A blocked issue
+update preserves workflow success and allows verified branch cleanup.
+Check the issue, App permissions and bindings before reconciling a blocked
+update manually. No separate webhook, SQL migration or timer is required.
 
 ### Durable Functions intent orchestration
 
@@ -2723,11 +2774,11 @@ session-scoped query cache.
 
 ### Implementation versus deployment qualification
 
-| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind, GitHub branch integration, PR delivery, merge tracking and cleanup, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
-| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, GitHub App permissions and delivery, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                 |
-| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, hosted tracker synchronization, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Category                                                         | Status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Implemented and locally exercised                                | PostgreSQL transactions, signed store/graph reads and fenced file writes, scoped application/history/catalog reads, release registry/contents/previews and decision history, discovery/access requests, canonical human artifact edits, intent and Quorum SDK replay, hosted cancellation, listener recovery, parallel scheduling, multi-lane rewind, GitHub branch integration, PR delivery, merge tracking, cleanup and GitHub Issues synchronization, isolated stage dispatch and cold checkpoint recovery, model dispatch receipts, deadline scheduling, signed one-turn workers, restricted egress plans and simulated worker and Functions releases, deterministic projections/backfill, project corpus and discussion graphs, discussion transfers, Yjs storage/permissions, explicit dashboard restrictions and historical import fences |
+| Implemented but still requiring real configuration/qualification | Entra/MSAL sign-in against the chosen tenant, per-user Copilot OAuth/entitlement, GitHub App permissions, issue import and delivery, managed Blob/Key Vault identities and signing, Web PubSub routing/reconnect, private Yjs hosting, intent image, private sites, task hub, endpoints, drain, activation and rollback, Quorum session routing and isolation, private registry and Functions publication and the separate Terraform foundation                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Missing implementation, not merely an unrun cloud check          | Hosted Codex redemption, other hosted tracker providers, issue attachments, runtime derivation/enrichment, remaining graph mutations/assist operations, other worker namespaces, hosted release import/publication, remaining gate kinds, outbound notifications, managed environments, native workspaces, complete delivery/recovery operations, AWS extraction and operational backup/restore                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 Hosted agent execution remains disabled. No cloud qualification, provisioning
 or paid inference was performed for these read and migration paths.
