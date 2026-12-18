@@ -1011,6 +1011,12 @@ in total. Text must be UTF-8. File signature and encoding checks cannot
 detect malware. Treat files as untrusted and check what may be shared with
 space members and Copilot before uploading or importing files.
 
+When a Copilot author requests a PDF, DOCX or XLSX by ID, the worker uses
+MarkItDown to extract text and tables on demand. Scans need a text layer.
+Attach important charts and images separately and describe them in the prompt.
+The [governed tool limits](#governed-copilot-intent-stages) apply to both
+initial files and files supplied with answers.
+
 **Upload protocol.** Under `/projects/{projectId}/intents/{intentId}`,
 POST `attachments/upload` with an `attachments` array of `filename`,
 `mimeType` and `size` descriptors. Each reservation returns a relative
@@ -1468,10 +1474,15 @@ artifacts separately from the public API and Quorum release.
 1. Run `node scripts/package-intent-worker.mjs` to generate
    `lambda/agentcore/.build/intent-worker`. Use only that context for the
    Linux AMD64 image. The generated `runtime-version` hashes the Dockerfile,
-   bundles, prompts and CLI manifests. Set `INTENT_RUNTIME_VERSION` on the
-   controller to that lowercase SHA-256 value. Pin the finished image separately
-   by its OCI digest. The runtime version checks compatibility and cannot
-   attest to the running image.
+   bundles, prompts, CLI manifests, document helper and hashed Python lock.
+   Set `INTENT_RUNTIME_VERSION` on the controller to that lowercase SHA-256
+   value. Pin the finished image separately by its OCI digest.
+   The runtime version checks compatibility and cannot
+   attest to the running image. The image installs Python 3.13 and the
+   locked binary wheels at build time. Publish the gateway and worker as
+   one release. If either side lacks extraction support, the tool keeps
+   the earlier workspace-only response for documents. No data migration
+   is required.
 2. Run `node scripts/package-azure-functions.mjs --intent` for three independent
    Functions ZIPs and `sha256.json` under `lambda/dist/intent`. Each ZIP loads
    its own entry point. Give each site its own managed identity and host storage.
@@ -1831,10 +1842,26 @@ stage ownership and provenance. Extra properties, explicit links, direct
 MCP servers and built-in shell, file and URL tools stay disabled.
 For jobs with pinned files, authors also get `read_attachment`
 through the private gateway. It takes a manifest ID and optional offset.
-It returns untrusted UTF-8 text in pages of up to 8,000 characters, including
-HTML and SVG as text, or PNG, JPEG and WebP images up to 1 MiB. Larger
-images, PDFs and Office files are available only in the workspace.
-Required gates and sensors still apply.
+It returns untrusted text in pages of up to 8,000 UTF-16 code units.
+Pass `nextOffset` as `offset` until it is null. HTML and SVG stay text.
+PNG, JPEG and WebP images up to 1 MiB can be viewed directly. Larger images
+stay in the workspace. Required gates and sensors still apply.
+
+For PDF, DOCX and XLSX, the trusted proxy requests a private descriptor
+with `x-aidlc-markitdown: 1`. The gateway checks the active job and reads
+the pinned Blob on every request. The proxy verifies the local file against
+the returned ID, type, size and SHA-256. It pipes the bytes to a fixed
+converter with a minimal environment and rechecks authorization and the
+descriptor after conversion. Only the paged Markdown reaches the model.
+The proxy caches one result in memory and still checks access on every page.
+
+Read documents one at a time. Extraction stops after 15 seconds or 10 CPU
+seconds. The worker rejects empty output, output over 1 MiB and text
+that matches the credential checks. Office archives may contain up to
+1,024 entries and expand to 32 MiB. Conversion errors hide parser details.
+The helper uses specific stream converters,
+Python I/O guards and process resource limits. Keep worker network isolation
+and session boundaries in place.
 
 A resume restores only the matching session's event stream and usage
 baseline in a fresh CLI home. The portable conversation is limited to
@@ -1849,6 +1876,12 @@ loopback provider. The platform dispatch test uses OpenSSL for a disposable
 loopback certificate and exercises the real worker and proxy with a
 deterministic substitute executable. These tests do not exercise Azure
 routing, managed identity permissions, GitHub entitlement or live inference.
+
+To exercise the real converters locally, use a Python 3.13 virtual environment
+with `python -m pip install --only-binary=:all: --require-hashes -r lambda/agentcore/intent-documents.txt`.
+Run `python -B lambda/agentcore/test/intent-document.py` for generated
+PDF, DOCX and XLSX inputs and refusal cases. The lock refresh command is in
+`lambda/agentcore/intent-documents.in`.
 
 ### Parallel review
 

@@ -101,7 +101,8 @@ upgrade across all PostgreSQL hosts. Cloning applies neither migration.
 - [Hosted intent and gate attachments](docs/development/azure-platform.md#hosted-intent-and-gate-attachments)
   support manual uploads to drafts, individual questions and reviews.
   Each dispatch restores pinned files as read-only workspace references.
-  Copilot authors can inspect text and small raster images by ID.
+  Copilot authors can inspect text and small raster images by ID and request
+  MarkItDown extraction for PDF, DOCX and XLSX through the same governed tool.
 - Opt-in governed Copilot stages with a separate private Functions broker,
   single-use redemption, scoped question/output/artifact tools and recovery
   into a fresh CLI home. Optional Terraform defines a private intent pool,
@@ -177,7 +178,7 @@ not delete an Entra identity. Imported PR history remains read-only.
 - Remaining gate kinds and drafts, other hosted trackers,
   other hosted Git providers and autonomous stage approvals.
 - Upstream import/build orchestration and hosted release publication.
-- Remaining lifecycle/API parity and hosted PDF and Office text extraction.
+- Remaining lifecycle/API parity.
 - Managed environments, native methodology, complete multi-lane/Git/tracker
   delivery/recovery and associated operational controls.
 - AWS extraction, complete data/identity migration, operational backup/restore,
@@ -350,6 +351,14 @@ The manual workflow has no deployment authority in this code-only scope.
   gates are actually satisfied.
 
 ## Validation evidence and economical restart
+
+Hosted MarkItDown extraction through `7552c593` passed 376 focused backend
+tests with local PostgreSQL and Azurite, 117 dashboard tests, 33 packaging
+checks and two offline CLI checks on 2026-12-18. The dashboard build passed.
+The bundled proxy extracted generated PDF, DOCX and XLSX files with the
+real Python converters. Eight refusal cases passed. Linux AMD64 wheel
+hashes were checked locally. Docker was unavailable, so the image build
+and deployed behavior still need verification.
 
 Hosted manual and gate uploads through `0c2da263` passed 425 focused
 backend tests on fresh local PostgreSQL and Azurite, 262 dashboard tests,
