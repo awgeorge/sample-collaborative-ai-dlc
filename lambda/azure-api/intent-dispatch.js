@@ -46,6 +46,7 @@ function command({ meta, dispatch, validationGateId, approvalGuidance }, copilot
     requestedCli: meta.agentCli,
     resumeFrom: dispatch.resumeHumanTaskId,
     validationRound: dispatch.validationRound,
+    retry: dispatch.retry,
     validationGateId,
     approvalGuidance,
   };

@@ -1,3 +1,4 @@
+import { createIntentSections } from './intent-sections.js';
 import { cursorFor, stageFor, sameLane } from './intent-cursor.js';
 import { isDeepStrictEqual } from 'node:util';
 import { buildStageRow, buildEventRow, executionTypeStateIndex } from '../../v2-process-keys.js';
@@ -199,6 +200,12 @@ export function createIntentWorkflowRepository({
     const before = await transaction(pool, inspectDraft);
     if (before.existing) return before.existing;
     const plan = await loadIntentPlan(library, before.draft);
+    if (plan.unitProducerId && before.draft.repos?.length)
+      throw new PlatformError(
+        'UNSUPPORTED_INTENT_PLAN',
+        'Hosted lane integration requires a repository merge provider',
+        409,
+      );
     const scope = intentScope({
       projectId,
       intentId,
@@ -236,7 +243,11 @@ export function createIntentWorkflowRepository({
       if (meta.orchestratorRunId !== scope.orchestratorRunId) return { state: 'SUPERSEDED' };
       if (terminal.includes(meta.status)) return { state: meta.status };
       const context = { db, meta, run };
-      if (run.section && !callback) return work(context);
+      if (
+        !callback &&
+        (run.section || (!run.callback && run.plan.stages[run.index]?.parallelSection != null))
+      )
+        return work(context);
       const cursor = cursorFor(run, callback);
       if (!cursor) return running;
       return work(await loadCursor(context, cursor));
@@ -412,6 +423,26 @@ export function createIntentWorkflowRepository({
   }
   async function retireGate({ db, meta, stage, run }, supersededBy) {
     const { executionId, pendingHumanTaskId: id } = meta;
+    if (run.section) {
+      const pending = await db.query(
+        "SELECT data FROM process_records WHERE execution_id=$1 AND record_key LIKE 'HUMAN#%' AND data->>'orchestratorRunId'=$2 AND data->>'status'='pending'",
+        [executionId, run.scope.orchestratorRunId],
+      );
+      for (const { data: gate } of pending.rows)
+        await put(db, {
+          ...gate,
+          status: 'superseded',
+          supersededAt: clock(),
+          supersededBy,
+          ...executionTypeStateIndex({
+            executionId,
+            type: 'HUMAN',
+            state: 'superseded',
+            id: gate.humanTaskId,
+          }),
+        });
+      return;
+    }
     if (id) {
       const gate = await read(executionId, 'HUMAN#' + id, db);
       if (
@@ -440,7 +471,10 @@ export function createIntentWorkflowRepository({
       throw conditionalFailure();
     await retireGate(context, status === 'CANCELLED' ? 'cancel' : 'worker-failure');
     if (status === 'CANCELLED') await signal(db, scope, 'intent-cancelled');
-    else await signal(db, scope, 'intent-stage-completed', run.callback);
+    else
+      await signal(db, scope, 'intent-stage-completed', context.cursor?.callback ?? run.callback);
+    if (status === 'FAILED' && context.cursor?.slug)
+      return sections.failed(context, 'Isolated worker failed or timed out');
     return finish(
       { ...context, meta: { ...meta, pendingHumanTaskId: null } },
       status,
@@ -452,6 +486,7 @@ export function createIntentWorkflowRepository({
     const { db, meta, run, cursor, row, stage } = context;
     await checkEditWindow(db, meta);
     const { executionId, orchestratorRunId } = meta;
+    if (!cursor) return run.section ? sections.schedule(context) : sections.enter(context);
     if (!cursor.callback) {
       if (meta.status !== 'CREATED') throw conditionalFailure();
       if (!run.predecessor)
@@ -467,7 +502,7 @@ export function createIntentWorkflowRepository({
     const { stageInstanceId } = stage;
     if (!row.callbackClosed)
       return cursor.dispatched ? waiting : { dispatch: dispatchFor(run, stage, cursor) };
-    if (row.state === 'FAILED') return finish(context, 'FAILED', 'Stage failed');
+    if (row.state === 'FAILED') return sections.failed(context, 'Stage failed');
     const task = {
       executionId,
       projectId: meta.projectId,
@@ -500,6 +535,8 @@ export function createIntentWorkflowRepository({
       ensembleEvidence: result.ensembleEvidence ?? null,
       changedInputs: result.changedInputs ?? [],
     };
+    if (stage.stageId === run.plan.unitProducerId && !(await sections.promote(context)))
+      return finish(context, 'FAILED', 'Missing, changed or invalid unit dependency plan');
     if (stage.humanValidation === 'required')
       return {
         gate: {
@@ -523,28 +560,65 @@ export function createIntentWorkflowRepository({
     } catch (error) {
       // Closed callbacks cannot supply missing evidence on a later retry.
       if (error.code !== 'CONDITION_FAILED') throw error;
-      return finish(context, 'FAILED', 'Stage evidence did not satisfy the pinned checks');
+      return sections.failed(context, 'Stage evidence did not satisfy the pinned checks');
     }
     // An unrelated gate conflict must never turn into automatic approval.
     if (gateError) throw gateError;
     if (evidence.findings.some((f) => f.severity === 'blocking'))
-      return finish(context, 'FAILED', 'Stage preconditions blocked completion');
+      return sections.failed(context, 'Stage preconditions blocked completion');
     return advance(context);
   }
 
-  function advance(context) {
-    context.run.index++;
-    context.run.round = 0;
-    delete context.run.validationGateId;
-    return context.run.index === context.run.plan.stages.length
-      ? finish(context, 'SUCCEEDED')
+  async function advance(context) {
+    const { run, cursor, stage } = context;
+    if (cursor?.slug) {
+      cursor.index++;
+      return sections.startStage(context);
+    }
+    if (stage && stage.stageId === run.plan.unitProducerId && !(await sections.promote(context)))
+      return finish(context, 'FAILED', 'Reviewed unit dependency plan changed');
+    run.index++;
+    run.round = 0;
+    delete run.validationGateId;
+    if (run.index === run.plan.stages.length) return finish(context, 'SUCCEEDED');
+    return run.plan.stages[run.index].parallelSection != null
+      ? sections.enter(context)
       : claim(context);
   }
+
+  const sections = createIntentSections({
+    read,
+    put,
+    clock,
+    saveMeta,
+    loadCursor,
+    inspect,
+    claim,
+    finish,
+    advance,
+    retireGate,
+    archiveStageOutputs,
+    ids,
+  });
 
   async function step(input, { activities, dispatch }) {
     const scope = intentScope(input);
     const action = await current(scope, inspect);
     if (action.state) return action;
+    if (action.merge) {
+      const result = dispatch.integrate
+        ? await dispatch.integrate(action.merge)
+        : { ok: !action.merge.lane && !action.merge.repos.length, integrationResults: [] };
+      return current(scope, (context) => sections.integrate(context, action.merge, result));
+    }
+    if (action.review) {
+      const { task, prompt, kind, options } = action.review;
+      if (!(await read(scope.intentId, 'HUMAN#' + task.humanTaskId)))
+        await activities.openEngineGate({ ...task, kind: 'approval', prompt, [kind]: options });
+      const answer = await activities.resumeHumanTask(task);
+      if (answer.pending) return waiting;
+      return current(scope, (context) => sections.reviewed(context, action.review, answer.gate));
+    }
     // External calls are outside the transaction. Each is idempotent for
     // the captured callback and the final transition rechecks that callback.
     if (action.dispatch) {
@@ -599,7 +673,7 @@ export function createIntentWorkflowRepository({
     }
     const { attempt: _attempt, ...task } = gate ?? question;
     const answer = await activities.resumeHumanTask(task);
-    if (answer.pending) return waiting;
+    if (answer.pending) return task.unitSlug ? running : waiting;
     let revise = false;
     if (gate) {
       const decision = await activities.recordStageApproval(gate);

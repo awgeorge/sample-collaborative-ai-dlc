@@ -1,3 +1,4 @@
+import { artifact as sampleArtifact } from './artifact-fixture.js';
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtemp, realpath, rm, mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -64,7 +65,7 @@ afterAll(async () => {
   await pool?.end();
 });
 
-async function setup(copilotCommand, tlsRoot, bundle) {
+async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}]) {
   const endpoints = bundle && hostedIntentEndpoints(bundle.env);
   const copilotEndpoint = endpoints?.copilotEndpoint ?? 'https://broker.invalid/api/intent/copilot';
   const provider = copilotCommand
@@ -74,7 +75,7 @@ async function setup(copilotCommand, tlsRoot, bundle) {
   if (copilotCommand) vi.stubEnv('RUNTIME_MCP_CREDENTIALS', 'gateway_only');
   const f = copilotCommand
     ? await copilotFixture(platform, pool)
-    : await intentFixture(platform, [{}, {}], {
+    : await intentFixture(platform, stages, {
         agentCli: 'codex',
         cliModels: { codex: 'pinned' },
       });
@@ -268,6 +269,7 @@ async function setup(copilotCommand, tlsRoot, bundle) {
   const dispatcher = make();
   f.scope.route = dispatcher.route;
   f.dispatch.mockImplementation(dispatcher);
+  f.dispatch.integrate = dispatcher.integrate;
   const tick = async (overrides) => {
     await pool.query(
       "UPDATE process_records SET data=data || $2::jsonb WHERE execution_id=$1 AND record_key LIKE 'INTENT_JOB#%' AND data->>'state'<>'done'",
@@ -664,4 +666,94 @@ it('publishes a replay-safe workspace join after verified scoped blob reads', as
   ]);
   expect((await integrate({ ...input, lane: { ...lane, sha256: base.sha256 } })).ok).toBe(false);
   expect((await integrate({ ...input, repos: ['repo'] })).ok).toBe(false);
+});
+
+it('dispatches signed isolated lanes and restores their joined workspace in the downstream worker', async () => {
+  const f = await setup(undefined, undefined, undefined, [
+    { produces: ['unit-of-work-dependency'] },
+    { forEach: 'unit-of-work' },
+    {},
+  ]);
+  const snapshots = new Map();
+  f.execute.mockImplementation(async (payload, { store, env }) => {
+    const {
+      executionId,
+      stageInstanceId,
+      stageCallbackId,
+      orchestratorRunId,
+      workspaceDir,
+      stageId,
+      unitSlug,
+    } = payload;
+    const ownership = { stageInstanceId, stageCallbackId, orchestratorRunId };
+    const input = { executionId, stageInstanceId, ownership };
+    snapshots.set(unitSlug ?? stageId, (await readdir(workspaceDir)).toSorted());
+    if (unitSlug) {
+      expect(payload.sectionIndex).toBe(1);
+      const plan = await store.getUnitPlan(executionId);
+      expect(plan.units.some((u) => u.slug === unitSlug)).toBe(true);
+      await writeFile(join(workspaceDir, unitSlug), unitSlug);
+    } else if (stageId === f.placements[0].stageId) {
+      const thread = randomUUID(),
+        sessions = join(env.V2_CODEX_STORE_DIR, 'sessions');
+      await mkdir(sessions);
+      await writeFile(
+        join(sessions, 'rollout-' + thread + '.jsonl'),
+        JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n',
+      );
+      await store.updateStageState({
+        ...input,
+        state: 'RUNNING',
+        cli: 'codex',
+        cliSessionId: thread,
+      });
+      await writeFile(join(workspaceDir, 'plan'), 'reviewed');
+    }
+    await store.updateStageState({ ...input, state: 'SUCCEEDED' });
+    return { ok: true, state: 'SUCCEEDED', stageInstanceId };
+  });
+  async function settle() {
+    for (let i = 0; i < 30; i++) {
+      const outcome = await f.step();
+      if (outcome.state !== 'RUNNING') return outcome.state;
+    }
+    throw new Error('Controller failed to settle');
+  }
+  async function processJobs() {
+    for (let i = 0; i < 60; i++) {
+      const result = await f.tick();
+      if (result === 'idle') return;
+      if (result === 'pending') await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error('Isolated worker did not finish');
+  }
+  await f.start();
+  await processJobs();
+  const dag = [
+    '```yaml',
+    'units:',
+    ...['a', 'b', 'c'].map((n) => '  - name: ' + n + '\n    depends_on: []'),
+    '```',
+  ].join('\n');
+  await platform.knowledge.createArtifact(f.scope, {
+    ...sampleArtifact('dag', f.worker().stageInstanceId, dag),
+    artifactType: 'unit-of-work-dependency',
+  });
+  expect(await settle()).toBe('WAITING');
+  await f.answer('approve');
+  await settle();
+  await processJobs();
+  expect(await settle()).toBe('WAITING');
+  await f.answer('approve');
+  await settle();
+  await f.answer('autonomous');
+  await settle();
+  await processJobs();
+  expect(f.errors).toEqual([]);
+  expect(await settle()).toBe('WAITING');
+  await processJobs();
+  expect(await settle()).toBe('SUCCEEDED');
+  expect(snapshots.get('b')).toEqual(['a', 'plan']);
+  expect(snapshots.get('c')).toEqual(['a', 'plan']);
+  expect(snapshots.get(f.placements[2].stageId)).toEqual(['a', 'b', 'c', 'plan']);
 });

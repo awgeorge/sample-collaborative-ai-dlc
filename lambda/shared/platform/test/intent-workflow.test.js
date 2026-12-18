@@ -1,3 +1,4 @@
+import { artifact } from './artifact-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { app } from '@azure/functions';
 import { registerPlatformApi } from '../../../azure-api/functions.js';
@@ -212,12 +213,12 @@ it('cannot advance or issue a validation gate without the pinned sensor evidence
   expect(f.dispatch).toHaveBeenCalledOnce();
 });
 
-it('refuses fan-out plans before creating an outbox message', async () => {
+it('rejects missing unit dependency evidence without dispatching a template', async () => {
   const f = await fixture([{ produces: ['unit-of-work-dependency'] }, { forEach: 'unit-of-work' }]);
-  await expect(f.intent.schedule(f.scope)).rejects.toMatchObject({
-    code: 'UNSUPPORTED_INTENT_PLAN',
-  });
-  expect(await platform.outbox.claim({ executionId: f.executionId })).toEqual([]);
+  await f.start();
+  await f.complete();
+  expect(await f.step()).toEqual({ state: 'FAILED' });
+  expect(f.dispatch).toHaveBeenCalledOnce();
 });
 
 it('does not repeat a consumed approval after a lost receipt acknowledgement', async () => {
@@ -612,4 +613,214 @@ it('runs the worker timer only for the matching intent task hub and dispatcher',
   expect(() => h.register({ dispatchIntent, taskHub: { ...h.taskHub, name: 'OtherHub' } })).toThrow(
     'route',
   );
+});
+
+async function drive(f) {
+  for (let n = 0; n < 40; n++) {
+    const outcome = await f.step();
+    if (outcome.state !== 'RUNNING') return outcome.state;
+  }
+  throw new Error('No stable wait');
+}
+async function completeLane(f, call, state = 'SUCCEEDED') {
+  const { stageInstanceId, stageCallbackId } = call.ownership;
+  await f.execution.updateStageState({
+    executionId: f.executionId,
+    stageInstanceId,
+    ownership: call.ownership,
+    state,
+  });
+  return f.intent.completeStage(f.scope, { stageInstanceId, stageCallbackId, state });
+}
+async function lanes(meta = {}, lane = {}, after = []) {
+  const f = await fixture(
+    [{ produces: ['unit-of-work-dependency'] }, { forEach: 'unit-of-work', ...lane }, ...after],
+    meta,
+  );
+  await f.start();
+  const content = [
+    '```yaml',
+    'units:',
+    ...['base', 'left', 'right', 'tail'].map(
+      (name, i) =>
+        '  - name: ' + name + '\n    depends_on: [' + ['', 'base', 'base', 'left, right'][i] + ']',
+    ),
+    '```',
+  ].join('\n');
+  await platform.knowledge.createArtifact(f.scope, {
+    ...artifact('units', f.worker().stageInstanceId, content),
+    artifactType: 'unit-of-work-dependency',
+  });
+  await f.complete();
+  expect(await drive(f)).toBe('WAITING');
+  expect(f.dispatch).toHaveBeenCalledOnce();
+  expect((await f.execution.getUnitPlan(f.executionId)).batches).toEqual([
+    ['base'],
+    ['left', 'right'],
+    ['tail'],
+  ]);
+  await f.answer('approve');
+  expect(await drive(f)).toBe('WAITING');
+  expect(f.call().stage).toMatchObject({ unitSlug: 'base', sectionIndex: 1 });
+  return f;
+}
+async function fanout(f, mode = 'gated') {
+  await f.complete();
+  expect(await drive(f)).toBe('WAITING');
+  expect((await f.read()).pendingHumanTaskId).toBeTruthy();
+  await f.answer('approve');
+  expect(await drive(f)).toBe('WAITING');
+  await f.answer(mode);
+  expect(await drive(f)).toBe('WAITING');
+}
+
+it('schedules only ready lanes, gates integration by wave, and joins before the next stage', async () => {
+  const f = await lanes({}, {}, [{}]);
+  await fanout(f);
+  const [left, right] = f.dispatch.mock.calls.slice(2).map(([c]) => c);
+  expect([left.stage.unitSlug, right.stage.unitSlug]).toEqual(['left', 'right']);
+  expect(left.stage.stageInstanceId).not.toBe(right.stage.stageInstanceId);
+  await completeLane(f, right);
+  await drive(f);
+  expect(f.dispatch).toHaveBeenCalledTimes(4);
+  expect((await f.read()).pendingHumanTaskId).toBeNull();
+  await completeLane(f, left);
+  await drive(f);
+  expect((await f.read()).status).toBe('WAITING');
+  await f.answer('approve');
+  await drive(f);
+  expect(f.call().stage.unitSlug).toBe('tail');
+  await f.complete();
+  await drive(f);
+  await f.answer('approve');
+  await drive(f);
+  expect(f.call().stage.stageId).toBe(f.placements[2].stageId);
+  await f.complete();
+  expect(await drive(f)).toBe('SUCCEEDED');
+  expect((await f.execution.listUnits(f.executionId)).map((l) => l.state)).toEqual(
+    Array(4).fill('MERGED'),
+  );
+});
+
+it('keeps lane questions independent and resumes exactly the answered callback', async () => {
+  const f = await lanes();
+  await fanout(f, 'autonomous');
+  const [left, right] = f.dispatch.mock.calls.slice(2).map(([c]) => c);
+  const ask = async (call) => {
+    const { unitSlug, sectionIndex, stageInstanceId } = call.stage;
+    const task = await f.execution.createHumanTask({
+      executionId: f.executionId,
+      ownership: call.ownership,
+      kind: 'question',
+      prompt: 'Which choice?',
+      stageInstanceId,
+      unitSlug,
+      sectionIndex,
+    });
+    await f.intent.completeStage(f.scope, {
+      state: 'WAITING_FOR_HUMAN',
+      stageCallbackId: call.ownership.stageCallbackId,
+      stageInstanceId,
+    });
+    return task;
+  };
+  const [a, b] = await Promise.all([ask(left), ask(right)]);
+  expect((await f.read()).status).toBe('RUNNING');
+  expect(await drive(f)).toBe('WAITING');
+  await f.execution.answerHumanTask({
+    executionId: f.executionId,
+    humanTaskId: b.humanTaskId,
+    status: 'answered',
+    answer: 'yes',
+    answeredBy: 'reviewer',
+  });
+  await drive(f);
+  expect(f.dispatch).toHaveBeenCalledTimes(5);
+  expect(f.call()).toMatchObject({
+    stage: { unitSlug: 'right' },
+    resumeHumanTaskId: b.humanTaskId,
+  });
+  expect(f.call().ownership.stageCallbackId).not.toBe(right.ownership.stageCallbackId);
+  expect((await f.execution.getHumanTask(f.executionId, a.humanTaskId)).status).toBe('pending');
+  await f.execution.resumeStageRow(f.worker());
+  await f.complete();
+  await drive(f);
+  expect((await f.execution.getUnit(f.executionId, 1, 'right')).state).toBe('MERGED');
+  expect(f.dispatch).toHaveBeenCalledTimes(5);
+  await f.intent.cancel(f.scope);
+  expect((await f.execution.getHumanTask(f.executionId, a.humanTaskId)).status).toBe('superseded');
+  expect((await f.execution.getHumanTask(f.executionId, b.humanTaskId)).status).toBe('answered');
+});
+
+it('limits the runnable set and blocks dependents on incomplete multi-repository evidence', async () => {
+  const f = await lanes({ maxParallelUnits: 1, repos: ['a', 'b'] });
+  f.dispatch.integrate = vi.fn(async ({ unitSlug }) => ({
+    ok: true,
+    integrationResults: (unitSlug === 'right' ? ['a'] : ['a', 'b']).map((repo) => ({
+      repo,
+      merged: true,
+    })),
+  }));
+  await fanout(f, 'autonomous');
+  expect(f.dispatch).toHaveBeenCalledTimes(3);
+  expect(f.call().stage.unitSlug).toBe('left');
+  await f.complete();
+  await drive(f);
+  expect(f.call().stage.unitSlug).toBe('right');
+  await f.complete();
+  expect(await drive(f)).toBe('FAILED');
+  expect((await f.execution.getUnit(f.executionId, 1, 'tail')).state).toBe('BLOCKED');
+  expect(f.dispatch).toHaveBeenCalledTimes(4);
+});
+
+it('requires lane validation in autonomous mode and records separate stage approvals', async () => {
+  const f = await lanes({}, { humanValidation: 'required' });
+  const approve = async (slug) => {
+    const task = (await f.execution.getExecutionRecords(f.executionId)).humanTasks.find(
+      (t) => t.status === 'pending' && t.unitSlug === slug,
+    );
+    expect(task).toMatchObject({ kind: 'validation', laneGate: true, sectionIndex: 1 });
+    await f.execution.answerHumanTask({
+      executionId: f.executionId,
+      humanTaskId: task.humanTaskId,
+      status: 'answered',
+      answer: { decision: 'approve' },
+      answeredBy: 'reviewer',
+    });
+    await drive(f);
+  };
+  await f.complete();
+  await drive(f);
+  await approve('base');
+  await f.answer('approve');
+  await drive(f);
+  await f.answer('autonomous');
+  await drive(f);
+  const branches = f.dispatch.mock.calls.slice(2).map(([c]) => c);
+  await Promise.all(branches.map((c) => completeLane(f, c)));
+  await drive(f);
+  await approve('right');
+  expect(f.dispatch).toHaveBeenCalledTimes(4);
+  await approve('left');
+  expect(f.call().stage.unitSlug).toBe('tail');
+  expect((await f.execution.getExecutionRecords(f.executionId)).receipts).toHaveLength(4);
+});
+
+it('retries only the reviewed wave and fences its original callbacks', async () => {
+  const f = await lanes();
+  await fanout(f);
+  const originals = f.dispatch.mock.calls.slice(2).map(([c]) => c);
+  await Promise.all(originals.map((c) => completeLane(f, c)));
+  await drive(f);
+  const skeleton = await f.execution.getUnit(f.executionId, 1, 'base');
+  await f.answer('request-changes');
+  expect(await drive(f)).toBe('WAITING');
+  expect(f.dispatch).toHaveBeenCalledTimes(6);
+  for (const c of originals) {
+    const row = await f.execution.getStage(f.executionId, c.stage.stageInstanceId);
+    expect(row.attempt).toBe(1);
+    expect(row.stageCallbackId).not.toBe(c.ownership.stageCallbackId);
+    await expect(completeLane(f, c)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  }
+  expect(await f.execution.getUnit(f.executionId, 1, 'base')).toEqual(skeleton);
 });

@@ -1,3 +1,4 @@
+import { stageFor } from './intent-cursor.js';
 import {
   buildHumanTaskRow,
   buildSteeringRow,
@@ -251,20 +252,29 @@ export function createHumanTaskRepository({
           let question = false;
           if (review.intentRoute) {
             const run = await read(input.executionId, 'INTENT#' + gate.orchestratorRunId, db);
+            const cursor = run?.section
+              ? run.section.lanes.find((l) => l.state === 'RUNNING' && l.slug === gate.unitSlug)
+              : run;
+            const lane = Boolean(gate.laneGate || (gate.stageCallbackId && gate.unitSlug));
             if (
               run?.scope?.route !== review.intentRoute ||
               run.scope.projectId !== meta.projectId ||
               run.scope.intentId !== meta.intentId ||
               run.scope.orchestratorRunId !== meta.orchestratorRunId ||
-              run.plan.stages[run.index].stageInstanceId !== gate.stageInstanceId ||
-              meta.status !== 'WAITING' ||
-              meta.pendingHumanTaskId !== input.humanTaskId
+              (sectionReview
+                ? run.section?.index !== gate.sectionIndex
+                : !cursor ||
+                  stageFor(run, cursor).stageInstanceId !== gate.stageInstanceId ||
+                  (lane && run.section?.index !== gate.sectionIndex)) ||
+              (lane
+                ? meta.status !== 'RUNNING' || meta.pendingHumanTaskId
+                : meta.status !== 'WAITING' || meta.pendingHumanTaskId !== input.humanTaskId)
             )
               throw forbidden();
             question =
               gate.kind === 'question' &&
               !!gate.stageCallbackId &&
-              gate.stageCallbackId === run.callback;
+              gate.stageCallbackId === cursor?.callback;
             if (question && !validQuestionAnswer(input))
               throw new PlatformError(
                 'INVALID_GATE_ANSWER',

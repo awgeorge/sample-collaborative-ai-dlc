@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { buildExecutionPlan } from '../v2-execution-plan.js';
+import { buildExecutionPlan, UNIT_DAG_ARTIFACT } from '../v2-execution-plan.js';
 import { planProjectionOptions } from '../intent-projection.js';
 import { loadPinnedLibrary } from './authorization.js';
 import { requireFields, requireIdentifier, PlatformError } from './contracts.js';
@@ -24,7 +24,7 @@ export const intentRunVersion = (meta) =>
   intentKey({ ...meta, route: meta.intentRoute }, 'dashboard-version');
 
 const unsupported = () =>
-  new PlatformError('UNSUPPORTED_INTENT_PLAN', 'Expected a pinned sequential workflow', 409);
+  new PlatformError('UNSUPPORTED_INTENT_PLAN', 'Expected a supported pinned workflow', 409);
 
 // Resolve the execution's selection once, before publishing the start. Never
 // turn a parallel section into a single invocation of its template stage.
@@ -48,7 +48,6 @@ export async function loadIntentPlan(library, meta) {
     plan.workflowId !== meta.workflowId ||
     plan.workflowVersion !== meta.workflowVersion ||
     !plan.stages.length ||
-    plan.summary.perUnitStages ||
     plan.stages.some(
       (stage) =>
         stage.notImplemented ||
@@ -59,5 +58,16 @@ export async function loadIntentPlan(library, meta) {
     )
   )
     throw unsupported();
+  if (plan.summary.perUnitStages) {
+    const producers = plan.stages.filter(
+      (s) =>
+        s.parallelSection == null &&
+        s.outputArtifacts.some((o) => (o.artifact ?? o) === UNIT_DAG_ARTIFACT),
+    );
+    if (producers.length !== 1 || meta.prStrategy === 'pr-per-unit') throw unsupported();
+    const [producer] = producers;
+    producer.humanValidation = 'required';
+    plan.unitProducerId = producer.stageId;
+  }
   return plan;
 }

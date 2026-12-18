@@ -16,6 +16,9 @@ export function dispatchFor(run, stage, cursor = run) {
       stageCallbackId: cursor.callback,
     },
     validationRound: cursor.round,
+    ...(cursor.feedback && {
+      retry: { reason: 'Section review requested changes', guidance: cursor.feedback },
+    }),
     resumeHumanTaskId: cursor.resumeHumanTaskId ?? null,
     idempotencyKey: intentKey(run.scope, cursor.callback),
   };
