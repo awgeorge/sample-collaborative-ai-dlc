@@ -1,6 +1,8 @@
 import { readCheckpointFile } from './checkpoint-file.js';
 import { constants } from 'node:fs';
-import { lstat, open, opendir, mkdir, writeFile, realpath } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { lstat, open, opendir, mkdir, writeFile, realpath, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   checkpointEntries,
@@ -11,6 +13,51 @@ import {
 import { RUNTIME_EXCLUDES, ensureRuntimeExcludes } from './git-engine.js';
 import { repoTargetDirs } from './repo-paths.js';
 import { buildCloneUrl } from '../shared/git-providers.js';
+
+const runGit = promisify(execFile);
+
+// Only newly created files are subject to .gitignore. Use an empty index
+// outside the workspace, with no remote, hooks or ambient credentials.
+async function filterHostedFiles(root, repos, source, entries) {
+  const keep = new Set(source.entries.map(([name]) => name));
+  const workspaceDir = path.join(root, 'workspace');
+  const privateDir = await mkdtemp(path.join(root, 'index-'));
+  try {
+    const options = {
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: privateDir,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+      },
+      timeout: 15000,
+      maxBuffer: checkpointLimit,
+    };
+    await runGit('git', ['init', '--template=', '--bare', privateDir], options);
+    for (const { targetDir } of repoTargetDirs({ repos, workspaceDir })) {
+      const { stdout } = await runGit(
+        'git',
+        [
+          '--git-dir=' + privateDir,
+          '--work-tree=' + targetDir,
+          'ls-files',
+          '-z',
+          '--others',
+          '--exclude-standard',
+        ],
+        { ...options, cwd: targetDir },
+      );
+      for (const file of stdout.split('\0')) {
+        if (file) keep.add(path.relative(root, path.join(targetDir, file)));
+      }
+    }
+  } finally {
+    await rm(privateDir, { recursive: true, force: true });
+  }
+  return entries.filter(
+    ([name, kind]) => kind === 'dir' || name.startsWith('conversation/') || keep.has(name),
+  );
+}
 
 // Only preserve object data and checkout state. Rebuild remotes from the
 // pinned repositories. Never copy hooks, helper configuration or reflogs.
@@ -34,6 +81,7 @@ export async function captureIntentCheckpoint({
   cli,
   cliSessionId,
   secrets,
+  github,
 }) {
   const entries = [];
   let remaining = checkpointLimit;
@@ -48,6 +96,7 @@ export async function captureIntentCheckpoint({
       for await (const item of dir) {
         const leaf = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(item.name);
         const relative = name.relative + '/' + leaf;
+        if (github && leaf.toLowerCase() === '.git') throw new Error('Unexpected Git metadata');
         if (ignored(relative)) continue;
         const full = path.join(parent, leaf);
         const stat = await lstat(full);
@@ -77,7 +126,7 @@ export async function captureIntentCheckpoint({
     stageInstanceId,
     cli: cliSessionId ? cli : null,
     cliSessionId: cliSessionId ?? null,
-    entries,
+    entries: github ? await filterHostedFiles(root, github.repos, github.source, entries) : entries,
   };
   return validateCheckpoint(checkpoint, dispatchId, secrets);
 }
@@ -92,10 +141,12 @@ export async function restoreIntentCheckpoint({
   repos = [],
   repoProviders,
   gitProvider,
+  hostedGitHub = false,
 }) {
   if (checkpoint) validateCheckpoint(checkpoint, sourceId);
   if (
     Boolean(checkpoint) !== Boolean(sourceId) ||
+    (hostedGitHub && (!checkpoint || !repos.length)) ||
     (resume && (!checkpoint?.cliSessionId || checkpoint.stageInstanceId !== stageInstanceId))
   )
     throw new Error('Missing intent conversation');
@@ -120,6 +171,10 @@ export async function restoreIntentCheckpoint({
       });
   }
   for (const { repo, url, targetDir } of repoTargetDirs({ repos, workspaceDir })) {
+    if (hostedGitHub) {
+      if (!(await lstat(targetDir)).isDirectory()) throw new Error('Missing hosted repository');
+      continue;
+    }
     const git = path.join(targetDir, '.git');
     if (!gitDirs.delete(git)) throw new Error('Missing checkpoint repository');
     const remote = new URL(

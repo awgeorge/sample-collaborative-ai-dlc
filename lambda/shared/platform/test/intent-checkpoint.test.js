@@ -192,3 +192,55 @@ it('joins concurrent workspace deltas without carrying conversation, reverting s
   ])
     expect(() => mergeIntentWorkspace({ base, head, lane: conflict, dispatchId })).toThrow();
 });
+
+it('restores controller-owned GitHub snapshots without remotes and retains tracked ignored files', async () => {
+  const root = await fresh();
+  const multiple = ['team/a', 'team/b'];
+  const entries = [['workspace/team', 'dir', '']];
+  for (const repo of multiple) {
+    entries.push(
+      ['workspace/' + repo, 'dir', ''],
+      ['workspace/' + repo + '/.gitignore', 'file', Buffer.from('*.log\n').toString('base64')],
+      ['workspace/' + repo + '/tracked.log', 'file', 'YQ=='],
+    );
+  }
+  const checkpoint = {
+    version: 1,
+    dispatchId,
+    stageInstanceId,
+    cli: null,
+    cliSessionId: null,
+    entries,
+  };
+  const { workspaceDir } = await restoreIntentCheckpoint({
+    root,
+    checkpoint,
+    sourceId: dispatchId,
+    stageInstanceId,
+    repos: multiple,
+    hostedGitHub: true,
+  });
+  for (const repo of multiple) {
+    const dir = join(workspaceDir, repo);
+    expect(await readdir(dir)).not.toContain('.git');
+    await writeFile(join(dir, 'tracked.log'), 'edited');
+    await writeFile(join(dir, 'untracked.log'), 'ignored');
+    await writeFile(join(dir, 'source'), 'keep');
+  }
+  const capture = () =>
+    captureIntentCheckpoint({
+      root,
+      dispatchId,
+      stageInstanceId,
+      github: { repos: multiple, source: checkpoint },
+    });
+  const result = await capture();
+  for (const repo of multiple) {
+    const names = result.entries.map(([name]) => name);
+    expect(names).toContain('workspace/' + repo + '/source');
+    expect(names).toContain('workspace/' + repo + '/tracked.log');
+    expect(names).not.toContain('workspace/' + repo + '/untracked.log');
+  }
+  await mkdir(join(workspaceDir, multiple[1], '.git'));
+  await expect(capture()).rejects.toThrow('Unexpected Git metadata');
+});

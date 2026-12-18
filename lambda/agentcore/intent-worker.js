@@ -191,6 +191,7 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
       repos: payload.repos,
       repoProviders: payload.repoProviders,
       gitProvider: payload.gitProvider,
+      hostedGitHub: payload.hostedGitHub,
     });
     if (
       payload.resumeFrom &&
@@ -225,6 +226,16 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
               ...createRemoteCatalog(remote),
               openEngineGraph: createRemoteGraphAccess(remote),
               ...runtime.deps,
+              // The controller has already supplied a verified tree. Defer
+              // publication to the sealed checkpoint and keep write sensors
+              // conservative (unknown file provenance scans all paths).
+              ...(payload.hostedGitHub && {
+                ensureWorkspaceSource: async () => ({ restored: false }),
+                commitAndPushAll: async () => ({ ok: true, committed: false, results: [] }),
+                syncLaneWithIntent: async () => {
+                  throw invalid();
+                },
+              }),
               env,
               cliTimeoutMs: Math.max(1, runtime.expiresAt - Date.now()),
             },
@@ -251,6 +262,7 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
         cli: row.cli,
         cliSessionId: row.cliSessionId,
         secrets,
+        ...(payload.hostedGitHub && { github: { repos: payload.repos, source: checkpoint } }),
       });
       if (!input.copilotEndpoint) await checkConversation(saved, paths.conversationDir);
       session.assertAvailable();
