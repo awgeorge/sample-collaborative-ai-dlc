@@ -1,3 +1,4 @@
+import { createPlatformAuthorization } from '../authorization.js';
 import { createCollaborationAccess } from '../collaboration.js';
 import { PostgresStore } from '../../../yjs-server/postgres-store.js';
 import { createPlatformCollaborationServer } from '../../../yjs-server/platform-service.js';
@@ -845,6 +846,31 @@ it('backs up only pending review text without deciding, sending guidance or waki
   );
 });
 
+it('reopens the same feedback after listener recovery and fences a replaced stage callback', async () => {
+  const f = await openReview();
+  const { intentId } = f.scope;
+  const access = createCollaborationAccess(platform, { secret: randomUUID() });
+  const target = {
+    docName: 'intent-review-' + intentId + '-' + f.humanTaskId,
+    scope: 'intent:' + intentId,
+    sub: f.userId,
+  };
+  const input = { feedback: 'Clarify the assumptions' };
+  expect((await f.save(input)).status).toBe(200);
+  expect((await f.post('recover')).status).toBe(202);
+  expect(await f.step()).toEqual({ state: 'WAITING' });
+  expect(f.dispatch).toHaveBeenCalledTimes(1);
+  expect((await access.lookup(target)).write).toBe(true);
+  expect(await f.read()).toMatchObject({ status: 'pending', draftFeedback: input.feedback });
+  await pool.query(
+    'UPDATE process_records SET data=data || $3::jsonb WHERE execution_id=$1 AND record_key=$2',
+    [intentId, 'STAGE#' + f.worker().stageInstanceId, { stageCallbackId: randomUUID() }],
+  );
+  expect((await access.lookup(target)).read).toBe(false);
+  expect((await f.save({ feedback: 'Wrong callback' })).status).toBe(409);
+  expect((await f.read()).draftFeedback).toBe(input.feedback);
+});
+
 it('discards a cancelled review and rejects late feedback even from its author', async () => {
   const f = await openReview();
   const input = { feedback: 'Still deciding' };
@@ -974,18 +1000,31 @@ it.for(['question', 'review'])(
     ];
     const workflow = { placements, cedarPolicies: generateStagePolicies(placements) };
     let effectiveRoles = ['developer'];
+    const library = { loadLibrary: async () => ({ workflow }) };
+    const roles = {
+      members: async () => [
+        { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
+        { userId: f.userId, membershipRole: 'member', effectiveRoles },
+      ],
+    };
     const execution = createPostgresExecutionRepository(pool, {
       binding: platform.binding,
       intentLaunch,
-      library: { loadLibrary: async () => ({ workflow }) },
-      roles: {
-        members: async () => [
-          { userId: owner, membershipRole: 'owner', effectiveRoles: ['product-owner'] },
-          { userId: f.userId, membershipRole: 'member', effectiveRoles },
-        ],
-      },
+      library,
+      roles,
     });
-    const as = api(f.userId, true, { ...platform, execution });
+    const service = { ...platform, execution, library, roles };
+    service.authorization = createPlatformAuthorization(service);
+    const as = api(f.userId, true, service);
+    const access = createCollaborationAccess(service, { secret: randomUUID() });
+    const room = () =>
+      access.lookup({
+        docName:
+          'intent-' + (review ? 'review' : 'sq') + '-' + f.scope.intentId + '-' + f.humanTaskId,
+        scope: 'intent:' + f.scope.intentId,
+        sub: f.userId,
+      });
+    expect(await room()).toMatchObject({ read: true, write: true });
     const input = review ? { feedback: 'partial' } : questionDraft('partial');
     const decision = review
       ? { status: 'rejected', answer: { decision: 'request-changes', ...input } }
@@ -993,6 +1032,7 @@ it.for(['question', 'review'])(
     expect((await f.save(input, as)).status).toBe(200);
     expect((await as(f.path + '/answer', 'POST', decision)).status).toBe(403);
     effectiveRoles = [];
+    expect(await room()).toMatchObject({ read: true, write: false });
     expect(
       (await f.save(review ? { feedback: 'denied' } : questionDraft('denied'), as)).status,
     ).toBe(403);
