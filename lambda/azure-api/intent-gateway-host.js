@@ -22,7 +22,7 @@ function privatePost(route, handle) {
 }
 
 export function createIntentGatewayHandlers({ platform, pool, oauthClientId, publicKeyFor }) {
-  const { authorizeEngine } = createIntentCopilotAuthorization({
+  const { authorizeEngine, authorizeAttachment } = createIntentCopilotAuthorization({
     pool,
     binding: platform.binding,
     oauthClientId,
@@ -35,6 +35,7 @@ export function createIntentGatewayHandlers({ platform, pool, oauthClientId, pub
         publicKeyFor,
         isRetired: platform.grants.isRetired,
         authorizeGrant: authorizeEngine,
+        authorizeAttachment,
       }),
     ),
     mcp: privatePost(

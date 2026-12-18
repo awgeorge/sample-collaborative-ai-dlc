@@ -259,9 +259,11 @@ async function setup(copilotCommand, tlsRoot, bundle, stages = [{}, {}], repos) 
     ...platform.blobs,
     put: async (...args) => {
       if (tlsRoot) {
-        const entry = JSON.parse(args[1]).checkpoint.entries.find(
-          ([name]) => name === 'workspace/response',
+        const { checkpoint } = JSON.parse(args[1]);
+        expect(checkpoint.entries.some(([name]) => name.startsWith('workspace/.aidlc/'))).toBe(
+          false,
         );
+        const entry = checkpoint.entries.find(([name]) => name === 'workspace/response');
         if (entry) observations.push(JSON.parse(Buffer.from(entry[2], 'base64')));
       }
       const ref = await platform.blobs.put(...args);
@@ -560,6 +562,28 @@ it.for([false, true])(
       if (hosted) {
         onTestFinished(github.cleanup);
         githubBindings.push(...github.bindings);
+        const attachmentId = randomUUID();
+        const bytes = Buffer.from('private issue reference');
+        const file = {
+          attachmentId,
+          filename: 'sample notes.txt',
+          mimeType: 'text/plain',
+          size: bytes.length,
+        };
+        const stored = await platform.blobs.put(f.scope, bytes, { objectId: attachmentId });
+        const sk = 'ISSUE-FILE#' + attachmentId;
+        await pool.query(
+          'INSERT INTO process_records(execution_id,record_key,data) VALUES($1,$2,$3)',
+          [
+            f.executionId,
+            sk,
+            { executionId: f.executionId, sk, projectId: f.scope.projectId, file, ...stored },
+          ],
+        );
+        await pool.query('UPDATE executions SET data=data || $2::jsonb WHERE execution_id=$1', [
+          f.executionId,
+          { attachments: [file] },
+        ]);
         f.dispatch.repository = f.make({ githubAccess: github.access }).repository;
       }
       const drive = async () => {
@@ -593,6 +617,8 @@ it.for([false, true])(
       if (hosted) {
         const branch = intentGitBranch(f.scope);
         expect(github.writes).toHaveLength(1);
+        expect(github.git(repo, ['ls-tree', '-r', '--name-only', branch])).not.toContain('.aidlc');
+        expect(f.observations.map((row) => row.hasReference)).toEqual([true, true]);
         expect(github.git(repo, ['show', branch + ':readme'])).toBe(repo + ' readme');
         expect(JSON.parse(github.git(repo, ['show', branch + ':response']))).toMatchObject({
           answered: true,

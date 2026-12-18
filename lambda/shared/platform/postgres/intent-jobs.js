@@ -205,6 +205,15 @@ export function createIntentJobs({ pool, clock, ids, put, read, current, load, a
         approvalGuidance,
         meta,
         hostedGitHub: Boolean(run.github),
+        issueFiles: run.plan.issueFiles?.map(
+          ({ attachmentId, filename, mimeType, size, sha256 }) => ({
+            attachmentId,
+            filename,
+            mimeType,
+            size,
+            sha256,
+          }),
+        ),
         dispatch: dispatchFor(run, stage, cursor),
         checkpoint: cursor.checkpoint,
         validationGateId: cursor.validationGateId,

@@ -1,3 +1,4 @@
+import { issueInputChunk } from './intent-issue-input.js';
 import { createStoreGateway } from '../engine-data/store-gateway.js';
 import { createNamespaceDispatch } from '../engine-data/gateway-common.js';
 import { verifyGatewayGrant } from '../gateway-grant.js';
@@ -28,6 +29,8 @@ export function createEngineDataHttp({
   publicKeyFor,
   isRetired,
   authorizeGrant,
+  authorizeAttachment,
+  blobs,
   audit = () => {},
 }) {
   if (typeof publicKeyFor !== 'function' || typeof isRetired !== 'function' || !execution)
@@ -77,6 +80,22 @@ export function createEngineDataHttp({
     try {
       const event = await readHttpJson(request, 5 * 1024 * 1024);
       requireFields(event, ['op', 'args', 'grant']);
+      if (event.op === 'blob.readAttachmentChunk' && authorizeAttachment && blobs) {
+        try {
+          const grant = await verify(event.grant);
+          const result = await issueInputChunk({
+            grant,
+            blobs,
+            args: event.args,
+            authorize: (id) => authorizeAttachment(grant, id),
+          });
+          return response(200, { ok: true, result });
+        } catch {
+          return response(403, {
+            error: { code: 'ATTACHMENT_UNAVAILABLE', message: 'Attachment unavailable' },
+          });
+        }
+      }
       return response(200, await gateway(event));
     } catch (error) {
       return error instanceof PlatformError

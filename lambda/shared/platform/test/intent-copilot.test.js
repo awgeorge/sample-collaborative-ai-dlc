@@ -328,3 +328,76 @@ it('limits bootstrap reads to the current job and checks lease and membership fo
   await f.role('viewer');
   expect(await read('store.getExecution')).toMatchObject(denied);
 });
+
+it('serves only pinned file chunks to the active job and fences revocation during a read', async () => {
+  const f = await sent();
+  const attachmentId = randomUUID();
+  const bytes = Buffer.alloc(1024 * 1024 + 3, 0x61);
+  const pin = {
+    attachmentId,
+    ref: 'private',
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+  await pool.query(
+    "UPDATE process_records SET data=jsonb_set(data,'{plan,issueFiles}',$2::jsonb) WHERE execution_id=$1 AND record_key=$3",
+    [f.executionId, JSON.stringify([pin]), 'INTENT#' + f.scope.orchestratorRunId],
+  );
+  let reads = 0,
+    revoke = false,
+    corrupt = false;
+  const { engine } = createIntentGatewayHandlers({
+    platform: {
+      ...platform,
+      blobs: {
+        async get(scope, ref) {
+          expect(scope.executionId).toBe(f.executionId);
+          expect(ref).toBe(pin.ref);
+          reads++;
+          if (revoke) await f.role('viewer');
+          return corrupt ? Buffer.alloc(bytes.length) : bytes;
+        },
+      },
+    },
+    pool,
+    oauthClientId: f.oauthClientId,
+    publicKeyFor: async () => publicKey,
+  });
+  const request = (input = {}, grant = f.grant) =>
+    engine(
+      new Request('https://gateway.invalid/api/intent/engine', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          grant,
+          op: 'blob.readAttachmentChunk',
+          args: [{ attachmentId, offset: 0, ...input }],
+        }),
+      }),
+    );
+  expect((await request()).status).toBe(403);
+  expect((await f.request()).status).toBe(200);
+  for (const input of [{ attachmentId: randomUUID() }, { offset: -1 }, { ref: 'foreign' }])
+    expect((await request(input)).status).toBe(403);
+  expect((await request({}, await f.issue({ stageCallbackId: randomUUID() }))).status).toBe(403);
+  expect(reads).toBe(0);
+  const response = await request({ offset: 1024 * 1024 });
+  expect(JSON.parse(response.body)).toMatchObject({
+    ok: true,
+    result: {
+      attachmentId,
+      offset: 1024 * 1024,
+      nextOffset: null,
+      versionId: pin.sha256,
+      bytesBase64: 'YWFh',
+    },
+  });
+  expect(response.body).not.toContain(pin.ref);
+  corrupt = true;
+  expect((await request()).status).toBe(403);
+  corrupt = false;
+  revoke = true;
+  expect((await request()).status).toBe(403);
+  expect((await request()).status).toBe(403);
+  expect(reads).toBe(3);
+});

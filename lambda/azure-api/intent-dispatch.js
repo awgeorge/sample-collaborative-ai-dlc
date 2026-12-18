@@ -34,16 +34,31 @@ const laneScope = (stage) =>
 
 // Only the stage command's pinned inputs cross the pool boundary. The
 // worker reads answers and current process state through the signed store.
-function command({ meta, dispatch, validationGateId, approvalGuidance, hostedGitHub }, copilot) {
+function command(
+  { meta, dispatch, validationGateId, approvalGuidance, hostedGitHub, issueFiles },
+  copilot,
+) {
   ensure(meta.agentCli === (copilot ? 'copilot' : 'codex'));
   if (copilot)
     ensure(
       isPinnedCopilotModel(meta.cliModels?.copilot) && !hasDirectMcpServers(meta.mcpServersByTier),
     );
   ensure(!meta.sparseCheckout);
+  if (meta.attachments?.length || issueFiles?.length) {
+    ensure(
+      copilot &&
+        issueFiles?.length === meta.attachments?.length &&
+        issueFiles.every((file, i) =>
+          ['attachmentId', 'filename', 'mimeType', 'size'].every(
+            (key) => file[key] === meta.attachments[i][key],
+          ),
+        ),
+    );
+  }
   const payload = {
     ...planProjectionOptions(meta, {}),
     ...dispatch.ownership,
+    attachments: issueFiles ?? [],
     stageId: dispatch.stage.stageId,
     ...(hostedGitHub && { hostedGitHub: true }),
     ...laneScope(dispatch.stage),
@@ -68,7 +83,6 @@ function command({ meta, dispatch, validationGateId, approvalGuidance, hostedGit
     'conversationLanguage',
     'mcpServersByTier',
     'customRules',
-    'attachments',
     'repos',
     'branch',
     'baseBranch',

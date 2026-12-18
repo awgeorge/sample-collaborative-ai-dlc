@@ -1,3 +1,4 @@
+import { prepareIssueFiles } from './intent-attachments.js';
 import { randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
@@ -31,6 +32,7 @@ import {
   createRemoteProcessStore,
   createRemoteGraphAccess,
   createRemoteCatalog,
+  createRemoteBlobs,
 } from './engine-data-client.js';
 
 const invalid = () => new Error('Invalid isolated stage');
@@ -202,10 +204,20 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
       throw invalid();
     signal.throwIfAborted();
     const runtime = await runtimeFor({ input, paths, directory, signal });
-    let session;
+    let session, references;
     try {
       signal.throwIfAborted();
       const { secrets } = runtime;
+      if (payload.attachments?.length) {
+        if (!input.copilotEndpoint) throw invalid();
+        references = await prepareIssueFiles({
+          workspaceDir: paths.workspaceDir,
+          attachments: payload.attachments,
+          blobs: createRemoteBlobs(remote),
+          secrets,
+        });
+        signal.throwIfAborted();
+      }
       const env = {
         AIDLC_MCP_GATEWAY_URL: input.mcpEndpoint,
         RUNTIME_MCP_CREDENTIALS: 'gateway_only',
@@ -226,6 +238,7 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
               ...createRemoteCatalog(remote),
               openEngineGraph: createRemoteGraphAccess(remote),
               ...runtime.deps,
+              ...(references && { materializeAttachments: references.materializeAttachments }),
               // The controller has already supplied a verified tree. Defer
               // publication to the sealed checkpoint and keep write sensors
               // conservative (unknown file provenance scans all paths).
@@ -277,7 +290,7 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
       try {
         await session?.release();
       } finally {
-        await runtime.dispose?.();
+        await Promise.all([runtime.dispose?.(), references?.dispose()]);
       }
     }
   } finally {

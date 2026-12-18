@@ -62,7 +62,10 @@ export async function captureIntentCopilot(db, meta, now, { revision, launchClie
 // The job record is the single-use receipt. Never store a grant or token.
 export function createIntentCopilotAuthorization({ pool, binding, oauthClientId, now = Date.now }) {
   requireIdentifier(oauthClientId, 'oauthClientId');
-  function check({ scope, claim }, { revision, leaseUntil, session, operation } = {}) {
+  function check(
+    { scope, claim },
+    { revision, leaseUntil, session, operation, attachmentId } = {},
+  ) {
     return transaction(pool, async (db) => {
       const { executionId, stageCallbackId, orchestratorRunId } = scope;
       const engine = operation !== undefined;
@@ -172,6 +175,12 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
         !(expiresAt > now())
       )
         throw denied();
+      if (attachmentId !== undefined) {
+        const file = run.plan.issueFiles?.find((file) => file.attachmentId === attachmentId);
+        if (!file || !job.redeemedAt || !(job.leaseUntil > now()) || meta.status !== 'RUNNING')
+          throw denied();
+        return file;
+      }
       if (revision !== undefined) {
         if (!Number.isSafeInteger(leaseUntil) || leaseUntil > expiresAt || leaseUntil <= now())
           throw denied();
@@ -187,6 +196,13 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
     authorizeInvocation: (request) => check(request),
     consumeInvocation: (request, revision, leaseUntil) => check(request, { revision, leaseUntil }),
     authorizeEngine: (scope, operation) => check({ scope }, { operation }),
+    authorizeAttachment: (scope, attachmentId, session) =>
+      check(
+        { scope },
+        session
+          ? { session, attachmentId }
+          : { operation: 'blob.readAttachmentChunk', attachmentId },
+      ),
     authorizeTool: (scope, session) => check({ scope }, { session }),
   };
 }

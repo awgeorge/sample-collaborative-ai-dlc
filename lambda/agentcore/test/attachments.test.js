@@ -261,3 +261,48 @@ describe('attachment reference materialization', () => {
     },
   );
 });
+
+describe('isolated intent references', () => {
+  it('rejects forged files, path traversal and preexisting runtime directories without publishing partial input', async () => {
+    const { prepareIssueFiles } = await import('../intent-attachments.js');
+    const { randomUUID, createHash } = await import('node:crypto');
+    const { symlink, readdir } = await import('node:fs/promises');
+    const root = await mkdtemp(path.join(tmpdir(), 'hosted-references-'));
+    const file = {
+      attachmentId: randomUUID(),
+      filename: 'notes.txt',
+      mimeType: 'text/plain',
+      size: 4,
+      sha256: createHash('sha256').update('good').digest('hex'),
+    };
+    const blobs = {
+      readAttachmentChunk: vi.fn(async ({ attachmentId, offset }) => ({
+        attachmentId,
+        offset,
+        nextOffset: null,
+        totalBytes: 4,
+        versionId: file.sha256,
+        bytesBase64: Buffer.from('fake').toString('base64'),
+      })),
+    };
+    const prepare = (attachments) => prepareIssueFiles({ workspaceDir: root, blobs, attachments });
+    try {
+      for (const files of [
+        [file, file],
+        [{ ...file, filename: '../notes.txt' }],
+        [{ ...file, attachmentId: '../../evil' }],
+      ])
+        await expect(prepare(files)).rejects.toThrow();
+      expect(blobs.readAttachmentChunk).not.toHaveBeenCalled();
+      await symlink(root, path.join(root, '.aidlc'));
+      await expect(prepare([file])).rejects.toThrow();
+      expect(blobs.readAttachmentChunk).not.toHaveBeenCalled();
+      await unlink(path.join(root, '.aidlc'));
+      await expect(prepare([file])).rejects.toThrow();
+      expect(blobs.readAttachmentChunk).toHaveBeenCalledOnce();
+      expect(await readdir(path.join(root, '.aidlc'))).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

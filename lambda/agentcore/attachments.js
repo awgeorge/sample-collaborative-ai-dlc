@@ -45,7 +45,11 @@ const chunkError = () =>
 // chunk must continue exactly where the previous one ended, at the version and
 // total the attachment metadata committed; a gap, overlap, version change or
 // short read fails the whole materialization instead of writing a wrong file.
-export const readAttachmentChunks = async (blobs, attachment) => {
+export const readAttachmentChunks = async (
+  blobs,
+  attachment,
+  versionId = attachment.s3VersionId,
+) => {
   const chunks = [];
   let offset = 0;
   let totalBytes = null;
@@ -59,7 +63,7 @@ export const readAttachmentChunks = async (blobs, attachment) => {
     const end = offset + bytes.length;
     if (
       chunk?.attachmentId !== attachment.attachmentId ||
-      chunk.versionId !== attachment.s3VersionId ||
+      chunk.versionId !== versionId ||
       chunk.offset !== offset ||
       chunk.totalBytes !== totalBytes ||
       !Number.isInteger(totalBytes) ||
@@ -110,7 +114,6 @@ export const materializeAttachments = async ({
     await rm(dir, { recursive: true, force: true });
     return { dir: null, manifestPath: null, attachments: [] };
   }
-  const parentDir = path.dirname(dir);
   try {
     // The manifest is a local recovery marker, not an authority or integrity boundary.
     const manifest = attachmentReferences(attachments);
@@ -138,27 +141,36 @@ export const materializeAttachments = async ({
   } catch {
     // Missing, partial, or stale materialization is rebuilt below.
   }
+  const remote = env.ENGINE_DATA_FUNCTION ? (blobs ?? blobAccessFor({ env })) : null;
+  return writeAttachmentFiles(workspaceDir, attachments, async (attachment) => {
+    if (
+      !attachment?.s3Key ||
+      !attachment?.attachmentId ||
+      !attachment?.s3VersionId ||
+      (!remote && !bucket)
+    ) {
+      throw new Error('Attachment metadata is missing its immutable object version');
+    }
+    return remote
+      ? await readAttachmentChunks(remote, attachment)
+      : await readDirect(client, bucket, attachment);
+  });
+};
+
+// The caller owns a private workspace and supplies a version-checked reader.
+export async function writeAttachmentFiles(workspaceDir, attachments, read) {
+  const dir = path.join(workspaceDir, ATTACHMENTS_DIR);
+  const parentDir = path.dirname(dir);
   const manifest = attachmentReferences(attachments);
   await mkdir(parentDir, { recursive: true });
   const tempDir = path.join(parentDir, `references.tmp-${randomUUID()}`);
   await rm(tempDir, { recursive: true, force: true });
   await mkdir(tempDir, { recursive: true });
   let renamed = false;
-  const remote = env.ENGINE_DATA_FUNCTION ? (blobs ?? blobAccessFor({ env })) : null;
   try {
     for (const [index, attachment] of attachments.entries()) {
-      if (
-        !attachment?.s3Key ||
-        !attachment?.attachmentId ||
-        !attachment?.s3VersionId ||
-        (!remote && !bucket)
-      ) {
-        throw new Error('Attachment metadata is missing its immutable object version');
-      }
       const filePath = path.join(tempDir, path.basename(manifest[index].path));
-      const body = remote
-        ? await readAttachmentChunks(remote, attachment)
-        : await readDirect(client, bucket, attachment);
+      const body = await read(attachment);
       await writeFile(filePath, body);
       await chmod(filePath, 0o444);
     }
@@ -179,7 +191,7 @@ export const materializeAttachments = async ({
   } finally {
     if (!renamed) await rm(tempDir, { recursive: true, force: true });
   }
-};
+}
 
 // Serializes local attachment metadata as untrusted prompt data, never file content.
 export const attachmentPromptManifest = (

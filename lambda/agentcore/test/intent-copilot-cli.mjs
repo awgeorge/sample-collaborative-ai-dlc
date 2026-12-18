@@ -1,6 +1,13 @@
 // Deterministic provider executable for the isolated-worker integration test.
 // Use the worker's actual stdio relay, proxy and tool catalog.
-import { readFileSync, existsSync, mkdirSync, appendFileSync, writeFileSync } from 'node:fs';
+import {
+  statSync,
+  readFileSync,
+  existsSync,
+  mkdirSync,
+  appendFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -46,11 +53,25 @@ if (!resume) {
 }
 append('user.message', { content: resume ? 'second' : 'first' });
 writeFileSync(join(home, 'debug.log'), token);
+const manifest = '.aidlc/references/manifest.json';
+const hasReference = existsSync(manifest);
+if (hasReference) {
+  const [reference] = JSON.parse(readFileSync(manifest)).attachments;
+  if (
+    !reference.path.endsWith('-sample_notes.txt') ||
+    statSync(reference.path).mode & 0o222 ||
+    readFileSync(reference.path, 'utf8') !== 'private issue reference' ||
+    (!resume && !prompt.includes(reference.id)) ||
+    prompt.includes('private issue reference')
+  )
+    throw Error('invalid references');
+}
 const digest = createHash('sha256').update(token).digest('hex');
 writeFileSync(
   'response',
   JSON.stringify({
     digest,
+    hasReference,
     sessionId,
     answered: prompt.includes('main'),
     model: args[args.indexOf('--model') + 1],
