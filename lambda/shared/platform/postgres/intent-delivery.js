@@ -13,10 +13,16 @@ const cleaned = (r) => ['retained', 'removed'].includes(r.cleanup);
 
 function targets(run) {
   const { pins, heads } = run.github;
-  return run.plan.github.map(({ repo, baseBranch }, i) => {
+  return run.plan.github.map(({ projectId, repo, baseBranch }, i) => {
     const pin = pins[i],
       head = heads[i];
-    if (pin.repo !== repo || head.repo !== repo || run.github.pending) throw conditionalFailure();
+    if (
+      projectId !== run.scope.projectId ||
+      pin.repo !== repo ||
+      head.repo !== repo ||
+      run.github.pending
+    )
+      throw conditionalFailure();
     return {
       repoId: repo,
       provider: 'github',
@@ -117,6 +123,7 @@ export function createIntentDelivery({ pool, binding, load, read, put, ids, cloc
          AND p.data#>>'{scope,route}'=$1 AND p.data->>'availableAt'<=$2
          AND e.data->'platform'=$3::jsonb AND e.status='SUCCEEDED'
          AND e.data#>>'{migration,historical}' IS DISTINCT FROM 'true'
+         AND p.data->>'executionId'=p.execution_id AND p.data->>'sk'=p.record_key
          AND p.record_key='DELIVERY#'||(e.data->>'orchestratorRunId')
          ORDER BY p.data->>'availableAt',p.execution_id LIMIT 1 FOR UPDATE OF e,p SKIP LOCKED`,
         [route, now, binding],

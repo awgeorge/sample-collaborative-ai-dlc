@@ -927,13 +927,22 @@ async function verifyDelivery(f, github, branch, repos) {
   const delivery = async () => (await f.execution.getExecutionRecords(f.executionId)).deliveries[0];
   expect(await delivery()).toMatchObject({ phase: 'publishing', status: 'in_progress' });
   expect(await f.intent.reconcileDelivery('other', {})).toBe('idle');
-  let concurrent;
-  remote.access.mockImplementationOnce(async (...args) => {
-    concurrent = await tick();
+  // Race another controller while the first is exchanging the PR write
+  // grant. Once the lease expires only the new owner can POST or save.
+  const concurrent = [];
+  const staleAccess = async (...args) => {
+    if (args[3] === 'write') {
+      concurrent.push(await tick());
+      await deliveryDue(f);
+      concurrent.push(await tick());
+    }
     return remote.access(...args);
+  };
+  await expect(f.make({ githubAccess: staleAccess }).reconcileDelivery()).rejects.toMatchObject({
+    code: 'CONDITION_FAILED',
   });
-  expect(await tick()).toBe('done');
-  expect(concurrent).toBe('idle');
+  expect(concurrent).toEqual(['idle', 'done']);
+  expect(remote.pulls).toHaveLength(1);
   github.faults.lostCreate = repos[1];
   expect(await tick()).toBe('retry');
   expect(await delivery()).toMatchObject({ phase: 'publishing', status: 'partial' });
@@ -956,6 +965,8 @@ async function verifyDelivery(f, github, branch, repos) {
   expect(await tick()).toBe('done');
   expect((await delivery()).phase).toBe('cleanup');
   expect(remote.pulls).toHaveLength(2);
+  const unrelated = branch + '--s1-unit-other';
+  github.git(repos[0], ['update-ref', 'refs/heads/' + unrelated, github.head(repos[0], branch)]);
   github.faults.lostDelete = repos[0];
   expect(await tick()).toBe('retry');
   expect(await tick()).toBe('done');
@@ -971,6 +982,8 @@ async function verifyDelivery(f, github, branch, repos) {
     repositories: [{ cleanup: 'removed' }, { cleanup: 'removed' }],
   });
   expect(remote.deleted).toEqual(repos);
+  expect(github.head(repos[0], unrelated)).toBe(remote.pulls[0].head.sha);
+  github.git(repos[0], ['update-ref', '-d', 'refs/heads/' + unrelated]);
   for (const repo of repos) {
     expect(github.head(repo, branch)).toBeNull();
     expect(github.git(repo, ['for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main');
