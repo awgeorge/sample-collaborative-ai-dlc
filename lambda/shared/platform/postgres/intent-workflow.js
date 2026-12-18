@@ -10,6 +10,7 @@ import { intentKey, intentScope, intentSignalId, loadIntentPlan } from '../inten
 import { requireSpaceAccess } from './access.js';
 import { requireActiveIntentRelease } from './intent-drain.js';
 import { createIntentDrafts } from './intent-drafts.js';
+import { createIntentLifecycle } from './intent-lifecycle.js';
 import { captureIntentCopilot } from './intent-copilot.js';
 import { createIntentJobs, dispatchFor } from './intent-jobs.js';
 import { transaction } from './database.js';
@@ -38,6 +39,7 @@ async function signal(db, scope, name, callback) {
 // report its completion. The worker's stage row alone never advances the plan.
 export function createIntentWorkflowRepository({
   binding,
+  roles,
   insertExecution,
   inventory,
   intentLaunch,
@@ -322,9 +324,14 @@ export function createIntentWorkflowRepository({
     });
   }
 
-  async function finish({ db, meta }, status, failureReason) {
+  async function finish({ db, meta, actor }, status, failureReason) {
     const now = clock();
-    await saveMeta(db, { ...meta, status, completedAt: now, failureReason: failureReason ?? null });
+    const saved = await saveMeta(db, {
+      ...meta,
+      status,
+      completedAt: now,
+      failureReason: failureReason ?? null,
+    });
     await put(
       db,
       buildEventRow({
@@ -332,13 +339,13 @@ export function createIntentWorkflowRepository({
         eventId: ids(),
         now,
         type: 'v2.execution.' + status.toLowerCase(),
-        actor: 'orchestrator',
+        actor: actor ?? 'orchestrator',
         summary:
           failureReason ?? (status === 'CANCELLED' ? 'Workflow cancelled' : 'Workflow completed'),
       }),
       true,
     );
-    return { state: status };
+    return actor ? saved : { state: status };
   }
 
   // Retire only an unanswered task. An answer which won the lock stays in
@@ -350,7 +357,11 @@ export function createIntentWorkflowRepository({
   async function abort(context, status) {
     const { db, meta, stage, run } = context;
     const { scope } = run;
-    if (!['CREATED', 'RUNNING', 'WAITING'].includes(meta.status)) throw conditionalFailure();
+    if (
+      !['CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
+      !(status === 'CANCELLED' && meta.status === 'FAILED')
+    )
+      throw conditionalFailure();
     const { executionId, pendingHumanTaskId: id } = meta;
     if (id) {
       const gate = await read(executionId, 'HUMAN#' + id, db);
@@ -561,6 +572,17 @@ export function createIntentWorkflowRepository({
         saveMeta,
       }),
     start: intentLaunch && start,
+    lifecycle:
+      intentLaunch &&
+      createIntentLifecycle({
+        pool,
+        roles,
+        library,
+        intentLaunch,
+        lock,
+        read,
+        abort,
+      }),
     workers,
     schedule,
     cancel,

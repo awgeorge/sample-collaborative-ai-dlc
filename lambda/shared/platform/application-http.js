@@ -276,6 +276,18 @@ export function createApplicationHttp({
       if (!state) throw new PlatformError('ARTIFACT_NOT_FOUND', 'Artifact not found', 404);
       return result(state);
     }
+    if (method === 'POST' && part === 'cancel') {
+      if (!launch?.lifecycle) return unavailable();
+      await access(projectId, user, 'write');
+      const input = await readHttpJson(request);
+      const cancelled = await launch.lifecycle.cancel({
+        projectId,
+        intentId,
+        userId: user.userId,
+        input,
+      });
+      return result(intentDto(cancelled));
+    }
     if (method === 'POST' && part === 'start') {
       if (!launch) return unavailable();
       await access(projectId, user, 'write');

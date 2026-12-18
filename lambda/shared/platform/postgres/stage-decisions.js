@@ -52,8 +52,19 @@ export async function requireStageDecision(
     const byKey = new Map(rows.map((row) => [row.record_key, row.stage_id]));
     stageIds = keys.map((key) => byKey.get(key));
   }
+  return requireWorkflowDecision(db, roles, { meta, userId, member }, resolved.workflow, stageIds);
+}
+
+export async function requireWorkflowDecision(
+  db,
+  roles,
+  { meta, userId, member },
+  workflow,
+  stageIds,
+) {
+  const role = member.membershipRole;
   const allowed = await evaluateStageAccess({
-    workflow: resolved.workflow,
+    workflow,
     stageIds,
     userId,
     role,

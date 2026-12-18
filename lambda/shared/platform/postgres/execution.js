@@ -704,6 +704,7 @@ export function createPostgresExecutionRepository(
     ...repo,
     intentWorkflow: createIntentWorkflowRepository({
       binding,
+      roles,
       insertExecution,
       inventory,
       intentLaunch,

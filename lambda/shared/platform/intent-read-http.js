@@ -17,6 +17,7 @@ import { buildExecutionPlan } from '../v2-execution-plan.js';
 import { planProjectionOptions } from '../intent-projection.js';
 import { envelopeBytes } from '../artifact-content-page.js';
 import { isExecutionReadOnly, PlatformError } from './contracts.js';
+import { intentRunVersion } from './intent-workflow.js';
 
 const unpriced = makePriceResolver(null);
 const detailLimit = 4 * 1024 * 1024;
@@ -28,7 +29,12 @@ export function storedIntentCapabilities(meta, platform) {
     executionEnabled: Boolean(hosted),
     readOnly,
     gateAttachmentsSupported: false,
-    ...(hosted && { hostedCopilot: { model: meta.cliModels?.copilot ?? drafts.model } }),
+    ...(hosted && {
+      hostedCopilot: {
+        model: meta.cliModels?.copilot ?? drafts.model,
+        ...(meta.orchestratorRunId && { runVersion: intentRunVersion(meta) }),
+      },
+    }),
   };
 }
 

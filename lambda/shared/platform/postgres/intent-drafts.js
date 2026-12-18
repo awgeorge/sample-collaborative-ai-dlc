@@ -273,7 +273,9 @@ export function createIntentDrafts({
   function supports(meta) {
     if (meta.configurationPending) return meta.status === 'DRAFT';
     return (
-      ['DRAFT', 'CREATED', 'RUNNING', 'WAITING'].includes(meta.status) &&
+      ['DRAFT', 'CREATED', 'RUNNING', 'WAITING', 'FAILED', 'CANCELLED', 'SUCCEEDED'].includes(
+        meta.status,
+      ) &&
       !!meta.methodologyRelease &&
       !meta.methodologyReleaseTest &&
       meta.intentRoute === intentLaunch.route &&

@@ -19,6 +19,10 @@ export function intentKey(scope, ...parts) {
 
 export const intentSignalId = (scope, name, callback = null) => intentKey(scope, name, callback);
 
+// A browser can compare runs without receiving a controller or callback ID.
+export const intentRunVersion = (meta) =>
+  intentKey({ ...meta, route: meta.intentRoute }, 'dashboard-version');
+
 const unsupported = () =>
   new PlatformError('UNSUPPORTED_INTENT_PLAN', 'Expected a pinned sequential workflow', 409);
 

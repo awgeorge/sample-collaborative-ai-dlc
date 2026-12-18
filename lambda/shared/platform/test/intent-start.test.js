@@ -633,3 +633,101 @@ it('rejects unauthorized projects and forged release settings on direct creation
     body: { status: 'DRAFT', executionEnabled: true },
   });
 });
+
+async function hostedRun() {
+  const { request, signals } = await prepared();
+  const { userId, projectId, intentId } = request;
+  await connect(userId);
+  const call = api(userId);
+  const resource = '/projects/' + projectId + '/intents/' + intentId;
+  const start = await call(resource + '/start', 'POST', request.input);
+  expect(start.status).toBe(200);
+  const { runVersion } = start.body.hostedCopilot;
+  expect(runVersion).toMatch(/^[a-f0-9]{64}$/);
+  const meta = await platform.execution.getExecution(intentId);
+  const scope = {
+    projectId,
+    intentId,
+    orchestratorRunId: meta.orchestratorRunId,
+    route: intentLaunch.route,
+  };
+  const dispatch = vi.fn(async () => ({ accepted: true }));
+  const step = () =>
+    controller.step(scope, { activities: platform.controllerActivities, dispatch });
+  const post = (part, input = {}, as = call) =>
+    as(resource + '/' + part, 'POST', { ifRunVersion: runVersion, ...input });
+  const worker = () => {
+    const { stage, ownership } = dispatch.mock.calls.at(-1)[0];
+    return { executionId: intentId, stageInstanceId: stage.stageInstanceId, ownership };
+  };
+  const complete = async (state = 'SUCCEEDED') => {
+    const { stageInstanceId, ownership } = worker();
+    await platform.execution.updateStageState({ ...worker(), state });
+    await controller.completeStage(scope, {
+      state,
+      stageInstanceId,
+      stageCallbackId: ownership.stageCallbackId,
+    });
+    return step();
+  };
+  return {
+    call,
+    post,
+    resource,
+    scope,
+    step,
+    worker,
+    complete,
+    signals,
+    runVersion,
+    dispatch,
+    userId,
+  };
+}
+
+it('cancels only the displayed hosted run and fences pending and late work', async () => {
+  const f = await hostedRun();
+  expect((await f.post('cancel', {}, api(f.userId, false))).status).toBe(501);
+  expect((await f.post('cancel', {}, api(other))).status).toBe(403);
+  expect((await f.post('cancel', { ifRunVersion: 'stale' })).status).toBe(409);
+  expect((await f.post('cancel', { actor: owner })).status).toBe(400);
+  await f.step();
+  await f.step();
+  expect((await f.post('cancel')).status).toBe(409);
+  const task = await platform.execution.createHumanTask({
+    ...f.worker(),
+    kind: 'question',
+    prompt: 'Which choice?',
+  });
+  const cancelled = await Promise.all([f.post('cancel'), f.post('cancel')]);
+  for (const result of cancelled)
+    expect(result).toMatchObject({
+      status: 200,
+      body: { status: 'CANCELLED', pendingHumanTaskId: null },
+    });
+  expect((await f.signals()).filter((s) => s.signal_name === 'intent-cancelled')).toHaveLength(1);
+  const history = await platform.execution.getExecutionRecords(f.scope.intentId);
+  expect(history.humanTasks[0]).toMatchObject({
+    humanTaskId: task.humanTaskId,
+    status: 'superseded',
+  });
+  expect(history.events.filter((e) => e.eventType === 'v2.execution.cancelled')).toMatchObject([
+    { actor: f.userId },
+  ]);
+  await expect(
+    platform.execution.updateStageState({ ...f.worker(), state: 'SUCCEEDED' }),
+  ).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  expect(await f.step()).toEqual({ state: 'CANCELLED' });
+});
+
+it('closes a failed hosted attempt or cancels an undelivered start', async () => {
+  const failed = await hostedRun();
+  await failed.step();
+  await failed.step();
+  expect(await failed.complete('FAILED')).toEqual({ state: 'FAILED' });
+  expect((await failed.post('cancel')).body.status).toBe('CANCELLED');
+  const fresh = await hostedRun();
+  expect((await fresh.post('cancel')).body.status).toBe('CANCELLED');
+  expect(await fresh.step()).toEqual({ state: 'CANCELLED' });
+  expect(fresh.dispatch).not.toHaveBeenCalled();
+});
