@@ -942,10 +942,10 @@ export function validateHistoryBundle(bundle) {
     }
   for (const row of d.documents) {
     equal(row.data?.documentId, row.document_id, 'document identity');
-    if (row.document_id.startsWith('intent-sq-') && row.data.snapshotKey)
-      fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     const scope = requiredScopeForYjsDoc(row.document_id);
     if (!scope) fail('Unrecognized document scope');
+    if (row.document_id.startsWith('intent-sq-') && row.data.snapshotKey)
+      fail('Unsubmitted answers cannot be transferred', 'QUESTION_DRAFT_NOT_PORTABLE', 409);
     equal(row.scope_id, `scope#${scope}`, 'document scope');
     for (const field of ['ownerId', 'ownerAddress', 'leaseToken', 'leaseUntil'])
       if (row.data[field] !== undefined) fail('Live document ownership cannot be imported');

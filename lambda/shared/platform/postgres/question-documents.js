@@ -27,7 +27,8 @@ export async function retireQuestionDraft(db, meta, gate, now) {
 export async function cleanupQuestionDrafts(pool, blobs) {
   const { rows } = await pool.query(
     `SELECT document_id,scope_id,data->>'snapshotKey' AS ref FROM document_leases
-     WHERE document_id LIKE 'intent-sq-%' AND data ? 'deletedAt' AND data ? 'snapshotKey'
+     WHERE document_id LIKE 'intent-sq-%' AND data->>'deletedAt' IS NOT NULL
+       AND data->>'snapshotKey' IS NOT NULL
      ORDER BY data->>'deletedAt' LIMIT 50`,
   );
   let failed = false;
@@ -36,7 +37,7 @@ export async function cleanupQuestionDrafts(pool, blobs) {
       await blobs.remove({ projectId: 'collaboration', intentId: scope_id }, ref);
       await pool.query(
         `UPDATE document_leases SET data=data - 'snapshotKey' - 'snapshotBytes' - 'snapshotVersion'
-         WHERE document_id=$1 AND data ? 'deletedAt' AND data->>'snapshotKey'=$2`,
+         WHERE document_id=$1 AND data->>'deletedAt' IS NOT NULL AND data->>'snapshotKey'=$2`,
         [document_id, ref],
       );
     } catch {

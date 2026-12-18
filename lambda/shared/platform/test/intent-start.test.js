@@ -765,7 +765,7 @@ const structuredQuestions = JSON.stringify([
   { text: 'Colour?', type: 'single', options: [{ label: 'Green' }, { label: 'Blue' }] },
   { text: 'Features?', type: 'multi', options: [{ label: 'Offline' }] },
 ]);
-const draft = (freeText) => ({
+const questionDraft = (freeText) => ({
   answers: [{ selectedOptions: [1] }, { selectedOptions: [], freeText }],
   agentNote: 'Shared note',
 });
@@ -786,7 +786,7 @@ async function openQuestion() {
 
 it('restores a shared question draft without answering, steering or waking the worker', async () => {
   const f = await openQuestion();
-  const input = draft('first');
+  const input = questionDraft('first');
   const before = await f.signals();
   expect((await f.save(input, api(f.userId, false))).status).toBe(501);
   expect((await f.save(input, api(other))).status).toBe(403);
@@ -795,20 +795,20 @@ it('restores a shared question draft without answering, steering or waking the w
     draftAnswer: input,
     answer: null,
   });
-  expect((await f.save(draft('second'), api(owner))).status).toBe(200);
+  expect((await f.save(questionDraft('second'), api(owner))).status).toBe(200);
   const detail = await api(f.userId)(f.resource);
   expect(detail.body.gates).toContainEqual(
-    expect.objectContaining({ humanTaskId: f.humanTaskId, draftAnswer: draft('second') }),
+    expect.objectContaining({ humanTaskId: f.humanTaskId, draftAnswer: questionDraft('second') }),
   );
   expect(await f.signals()).toEqual(before);
   expect(await f.read()).toMatchObject({
     draftSavedBy: owner,
-    draftAnswer: draft('second'),
+    draftAnswer: questionDraft('second'),
     status: 'pending',
   });
   const [answer, racing] = await Promise.all([
     f.call(f.path + '/answer', 'POST', { answer: { answers: input.answers } }),
-    f.save(draft('late')),
+    f.save(questionDraft('late')),
   ]);
   expect(answer).toMatchObject({ status: 200, body: { draftAnswer: null, status: 'answered' } });
   expect([200, 409]).toContain(racing.status);
@@ -824,13 +824,13 @@ it('restores a shared question draft without answering, steering or waking the w
 
 it('keeps invalid drafts and retired attempts out of the question record', async () => {
   const f = await openQuestion();
-  const input = draft('saved');
+  const input = questionDraft('saved');
   expect((await f.save(input)).status).toBe(200);
   for (const invalid of [
     { answers: [] },
     { ...input, agentNote: 'x'.repeat(20001) },
-    draft('x'.repeat(20001)),
-    draft('invalid\0text'),
+    questionDraft('x'.repeat(20001)),
+    questionDraft('invalid\0text'),
     { ...input, answeredBy: other },
     { ...input, attachmentIds: [] },
     ...[[0, 1], [0, 0], [2], [-1]].map((selectedOptions) => ({
@@ -847,6 +847,41 @@ it('keeps invalid drafts and retired attempts out of the question record', async
     (await pool.query('SELECT data FROM document_leases WHERE document_id=$1', [docName])).rows[0]
       .data.deletedAt,
   ).toBeTruthy();
+});
+
+it('requires the current question attempt and still fences older gates by callback', async () => {
+  const f = await openQuestion();
+  const { intentId } = f.scope;
+  const { stageInstanceId } = f.worker();
+  const access = createCollaborationAccess(platform, { secret: randomUUID() });
+  const target = {
+    docName: 'intent-sq-' + intentId + '-' + f.humanTaskId,
+    scope: 'intent:' + intentId,
+    sub: f.userId,
+  };
+  const patchStage = (fields) =>
+    pool.query(
+      'UPDATE process_records SET data=data || $3::jsonb WHERE execution_id=$1 AND record_key=$2',
+      [intentId, 'STAGE#' + stageInstanceId, fields],
+    );
+  const { attempt } = await platform.execution.getStage(intentId, stageInstanceId);
+  expect((await f.read()).stageAttempt).toBe(attempt);
+  await patchStage({ attempt: attempt + 1 });
+  expect((await f.save(questionDraft('stale attempt'))).status).toBe(409);
+  expect((await access.lookup(target)).read).toBe(false);
+
+  await patchStage({ attempt });
+  await pool.query(
+    "UPDATE process_records SET data=data-'stageAttempt' WHERE execution_id=$1 AND record_key=$2",
+    [intentId, 'HUMAN#' + f.humanTaskId],
+  );
+  const saved = questionDraft('existing callback');
+  expect((await f.save(saved)).status).toBe(200);
+  expect((await access.lookup(target)).write).toBe(true);
+  await patchStage({ stageCallbackId: randomUUID() });
+  expect((await f.save(questionDraft('stale callback'))).status).toBe(409);
+  expect((await access.lookup(target)).read).toBe(false);
+  expect((await f.read()).draftAnswer).toEqual(saved);
 });
 
 it('permits a contributor to draft while reserving submission for a decision maker', async () => {
@@ -877,11 +912,11 @@ it('permits a contributor to draft while reserving submission for a decision mak
     },
   });
   const as = api(f.userId, true, { ...platform, execution });
-  expect((await f.save(draft('partial'), as)).status).toBe(200);
+  expect((await f.save(questionDraft('partial'), as)).status).toBe(200);
   expect((await as(f.path + '/answer', 'POST', { answer: 'final' })).status).toBe(403);
   effectiveRoles = [];
-  expect((await f.save(draft('denied'), as)).status).toBe(403);
-  expect((await f.read()).draftAnswer).toEqual(draft('partial'));
+  expect((await f.save(questionDraft('denied'), as)).status).toBe(403);
+  expect((await f.read()).draftAnswer).toEqual(questionDraft('partial'));
 });
 
 it('cancels only the displayed hosted run and fences pending and late work', async () => {
@@ -1842,7 +1877,7 @@ it.for(['answer', 'rewind'])('keeps concurrent lane drafts separate on %s', asyn
   const f = await hostedLanes();
   const { intentId: executionId } = f.scope;
   const path = (id) => f.resource + '/gates/' + id;
-  const save = (id, value) => f.call(path(id) + '/draft', 'PUT', draft(value));
+  const save = (id, value) => f.call(path(id) + '/draft', 'PUT', questionDraft(value));
   const validation = await f.pending('a');
   expect((await save(validation.humanTaskId, 'invalid')).status).toBe(409);
   await f.answer('approve', 'a');
@@ -1871,16 +1906,16 @@ it.for(['answer', 'rewind'])('keeps concurrent lane drafts separate on %s', asyn
   await f.drive();
   const responses = await Promise.all([save(b, 'left'), save(c, 'right')]);
   expect(responses.map((r) => r.status)).toEqual([200, 200]);
-  expect((await f.pending('b')).draftAnswer).toEqual(draft('left'));
-  expect((await f.pending('c')).draftAnswer).toEqual(draft('right'));
+  expect((await f.pending('b')).draftAnswer).toEqual(questionDraft('left'));
+  expect((await f.pending('c')).draftAnswer).toEqual(questionDraft('right'));
   if (action === 'answer') {
     const reply = await f.call(path(b) + '/answer', 'POST', {
-      answer: { answers: draft('submitted').answers },
+      answer: { answers: questionDraft('submitted').answers },
     });
     expect(reply.status, reply.body.error).toBe(200);
     await f.drive();
     expect(f.dispatch.mock.calls.at(-1)[0].resumeHumanTaskId).toBe(b);
-    expect((await f.pending('c')).draftAnswer).toEqual(draft('right'));
+    expect((await f.pending('c')).draftAnswer).toEqual(questionDraft('right'));
     expect((await save(c, 'still available')).status).toBe(200);
   } else {
     const response = await f.post('rewind', { fromStageId: f.first.stageId });
@@ -2432,7 +2467,7 @@ it('merges two hosted answer editors, recovers on a cold Yjs host and retires ac
   await a.flush();
   const agreed = text(a).toString();
   expect(text(b).toString()).toBe(agreed);
-  expect((await f.save(draft(agreed))).status).toBe(200);
+  expect((await f.save(questionDraft(agreed))).status).toBe(200);
   // A checkpoint after the last REST save wins on a cold reconnect.
   text(a).insert(0, 'Latest ');
   await a.flush();
@@ -2442,7 +2477,7 @@ it('merges two hosted answer editors, recovers on a cold Yjs host and retires ac
   const restored = await join(await start(), f.userId);
   expect(text(restored).toString()).toBe('Latest ' + agreed);
   expect(restored.doc.getText('agentNote').toString()).toBe('Shared note');
-  expect((await f.read()).draftAnswer).toEqual(draft(agreed));
+  expect((await f.read()).draftAnswer).toEqual(questionDraft(agreed));
   const checkpoint = await store.get(docName);
   expect(checkpoint.snapshotKey).toBeTruthy();
   expect((await f.call(f.path + '/answer', 'POST', { answer: 'done' })).status).toBe(200);
