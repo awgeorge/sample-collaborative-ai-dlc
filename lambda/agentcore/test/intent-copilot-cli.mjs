@@ -94,10 +94,10 @@ try {
   if (tools.length !== relay.tools.length || tools.some(({ name }) => !relay.tools.includes(name)))
     throw Error('unexpected tools');
   if (hasReference) {
-    const [file] = JSON.parse(readFileSync(manifest)).attachments;
+    const [reference] = JSON.parse(readFileSync(manifest)).attachments;
     const output = await client.callTool({
       name: 'read_attachment',
-      arguments: { attachmentId: file.id },
+      arguments: { attachmentId: reference.id },
     });
     if (
       output.isError ||

@@ -478,6 +478,21 @@ afterAll(async () => {
   await admin?.end();
 });
 
+it('rejects source-host issue reservations and pinned Blob references in portable bundles', () => {
+  for (const record of [
+    { sk: 'ISSUE-FILE#' + randomUUID(), cleanupAfter: new Date().toISOString() },
+    { sk: 'INTENT#' + randomUUID(), plan: { issueFiles: [{ ref: 'private-reference' }] } },
+  ]) {
+    const copy = structuredClone(bundle);
+    copy.datasets.processRecords.push({
+      execution_id: scope.intentId,
+      record_key: record.sk,
+      data: { executionId: scope.intentId, ...record },
+    });
+    expect(() => validateHistoryBundle(reseal(copy))).toThrow(/issue files must remain/);
+  }
+});
+
 it('validates content and identity mappings before writes, with credentials and live authority excluded', async () => {
   expect(validateHistoryBundle(bundle).rows).toBeGreaterThan(0);
   expect(JSON.stringify(bundle)).not.toContain(originalAuthority);

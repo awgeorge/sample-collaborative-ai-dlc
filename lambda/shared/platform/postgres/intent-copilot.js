@@ -176,7 +176,7 @@ export function createIntentCopilotAuthorization({ pool, binding, oauthClientId,
       )
         throw denied();
       if (attachmentId !== undefined) {
-        const file = run.plan.issueFiles?.find((file) => file.attachmentId === attachmentId);
+        const file = run.plan.issueFiles?.find((pin) => pin.attachmentId === attachmentId);
         if (!file || !job.redeemedAt || !(job.leaseUntil > now()) || meta.status !== 'RUNNING')
           throw denied();
         return file;

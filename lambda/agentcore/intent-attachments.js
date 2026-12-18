@@ -7,10 +7,11 @@ import { MAX_ATTACHMENTS, MAX_ATTACHMENT_TOTAL_BYTES } from '../shared/intent-at
 import { checkContent } from '../shared/platform/intent-checkpoint.js';
 import { readAttachmentChunks, writeAttachmentFiles } from './attachments.js';
 
+const invalid = () => new Error('Invalid hosted attachment');
+
 // A restored repository must never supply a manifest, reference tree or
 // parent link. Only the isolated worker creates this runtime directory.
 export async function prepareIssueFiles({ workspaceDir, attachments, blobs, secrets }) {
-  const invalid = () => new Error('Invalid hosted attachment');
   if (!Array.isArray(attachments) || !attachments.length || attachments.length > MAX_ATTACHMENTS)
     throw invalid();
   const seen = new Set();

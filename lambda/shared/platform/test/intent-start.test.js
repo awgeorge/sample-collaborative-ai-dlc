@@ -1851,11 +1851,12 @@ it('imports only the pinned source, retires removed files and seals the selected
   onTestFinished(() => container.delete());
   const blobs = createAzuriteBlobStore({ connectionString, containerName });
   const put = vi.fn(blobs.put);
+  const retireReservation = vi.fn(blobs.retireReservation);
   let now = Date.now();
   const host = await createPostgresPlatform({
     intentLaunch: { ...intentLaunch, github: approvedRepos, issues },
     pool,
-    blobs: { ...blobs, put },
+    blobs: { ...blobs, put, retireReservation },
     clock: () => new Date(now).toISOString(),
     provider: 'local',
     binding: platform.binding,
@@ -1930,6 +1931,10 @@ it('imports only the pinned source, retires removed files and seals the selected
   ).rejects.toThrow('lost acknowledgement');
   expect((await call(files)).body.attachments).toEqual([]);
   now += 301000;
+  retireReservation.mockRejectedValueOnce(new Error('private provider error'));
+  await expect(host.controllerActivities.intentWorkflow.issueFiles.cleanup()).rejects.toMatchObject(
+    { code: 'FILE_CLEANUP_PENDING' },
+  );
   await host.controllerActivities.intentWorkflow.issueFiles.cleanup();
   await expect(blobs.get({ projectId, intentId: draft.body.id }, lost.ref)).rejects.toMatchObject({
     code: 'BLOB_REFERENCE_UNAVAILABLE',

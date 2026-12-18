@@ -13,6 +13,8 @@ const list = (meta) => ({
 const missing = () => new PlatformError('ATTACHMENT_NOT_FOUND', 'Attachment not found', 404);
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+const imported = (attachment) => ({ status: 'imported', attachment });
+
 // Only public descriptors live on META. A private reservation precedes
 // every Blob write so a crash, lost acknowledgement or rejected commit
 // leaves a recoverable cleanup target, never a dangling public file.
@@ -79,7 +81,6 @@ export function createIssueFiles({
       return { meta, project, pin, matches };
     };
     const before = await transaction(pool, inspect);
-    const imported = (attachment) => ({ status: 'imported', attachment });
     const existing = id && before.matches(id);
     if (existing) return imported(existing);
     const result = await issues.attachments(before.project, before.pin, id);
@@ -182,23 +183,32 @@ export function createIssueFiles({
       "SELECT data FROM process_records WHERE record_key LIKE 'ISSUE-FILE#%' AND data->>'cleanupAfter'<=$1 ORDER BY data->>'cleanupAfter' LIMIT 50",
       [clock()],
     );
+    let failed = 0;
     for (const { data } of rows) {
-      const { executionId: intentId, projectId, sk, sha256, file } = data;
-      const args = [intentId, sk, data.cleanupAfter];
-      const claimed = await pool.query(
-        "UPDATE process_records SET data=data || '{\"retiring\":true}'::jsonb WHERE execution_id=$1 AND record_key=$2 AND data->>'cleanupAfter'=$3",
-        args,
-      );
-      if (!claimed.rowCount) continue;
-      await blobs.retireReservation(
-        { projectId, intentId },
-        { objectId: file.attachmentId, sha256, bytes: file.size },
-      );
-      await pool.query(
-        "DELETE FROM process_records WHERE execution_id=$1 AND record_key=$2 AND data->>'cleanupAfter'=$3",
-        args,
-      );
+      try {
+        const { executionId: intentId, projectId, sk, sha256, file } = data;
+        const args = [intentId, sk, data.cleanupAfter];
+        const claimed = await pool.query(
+          "UPDATE process_records SET data=data || '{\"retiring\":true}'::jsonb WHERE execution_id=$1 AND record_key=$2 AND data->>'cleanupAfter'=$3",
+          args,
+        );
+        if (!claimed.rowCount) continue;
+        await blobs.retireReservation(
+          { projectId, intentId },
+          { objectId: file.attachmentId, sha256, bytes: file.size },
+        );
+        await pool.query(
+          "DELETE FROM process_records WHERE execution_id=$1 AND record_key=$2 AND data->>'cleanupAfter'=$3",
+          args,
+        );
+      } catch {
+        // Retry the same immutable reservation next pass. One failed
+        // retirement must not block cleanup for other intents.
+        failed++;
+      }
     }
+    if (failed)
+      throw new PlatformError('FILE_CLEANUP_PENDING', 'Issue file cleanup remains pending', 503);
   }
   return {
     capture,

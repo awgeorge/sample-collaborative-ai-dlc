@@ -101,11 +101,14 @@ const pinned = { binding, number: 4, nodeId: issue.node_id };
 function attachmentReader() {
   const { api, access, fetchImpl } = reader();
   access.mockResolvedValue({ token: 'reader-material', fetchImpl });
-  const source = { ...issue, body: upload + '?api=ignored\nhttps://example.invalid/unsafe.txt' };
+  const currentIssue = {
+    ...issue,
+    body: upload + '?api=ignored\nhttps://example.invalid/unsafe.txt',
+  };
   const asset = vi.fn();
   fetchImpl.mockImplementation(async (url, options) => {
     if (!url.startsWith('https://api.github.com/')) return asset(url, options);
-    if (!url.includes('/comments')) return Response.json(source);
+    if (!url.includes('/comments')) return Response.json(currentIssue);
     if (url.endsWith('page=1'))
       return Response.json([{ id: 1, body: upload }], {
         headers: { link: '<https://other.invalid>; rel="next"' },
@@ -115,7 +118,7 @@ function attachmentReader() {
     ]);
   });
   const read = (id) => api.attachments(project, pinned, id);
-  return { read, asset, source, fetchImpl, access, api };
+  return { read, asset, currentIssue, fetchImpl, access, api };
 }
 
 it('re-discovers files and rendered private images without persisting signed links or forwarding credentials', async () => {
@@ -133,7 +136,11 @@ it('re-discovers files and rendered private images without persisting signed lin
   asset
     .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: signed } }))
     .mockResolvedValueOnce(new Response('notes', { headers: { 'content-type': 'text/plain' } }))
-    .mockResolvedValueOnce(new Response('image', { headers: { 'content-type': 'image/png' } }));
+    .mockResolvedValueOnce(
+      new Response(Buffer.from('89504e470d0a1a0a', 'hex'), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    );
   const notes = await read(attachments[0].id);
   expect(notes).toMatchObject({ bytes: Buffer.from('notes'), source: { attachmentUrl: upload } });
   const image = await read(attachments[2].id);
@@ -160,7 +167,7 @@ it('re-discovers files and rendered private images without persisting signed lin
   ).toBe(true);
 });
 it('rejects changed grants, issue replacement and vanished references before download', async () => {
-  const { api, read, source, access, asset } = attachmentReader();
+  const { api, read, currentIssue, access, asset } = attachmentReader();
   expect(() =>
     api.attachments(project, {
       ...pinned,
@@ -169,10 +176,10 @@ it('rejects changed grants, issue replacement and vanished references before dow
   ).toThrow();
   expect(access).not.toHaveBeenCalled();
   const { attachments } = await read();
-  source.node_id = 'replacement';
+  currentIssue.node_id = 'replacement';
   await expect(read(attachments[0].id)).rejects.toThrow(/verify/);
-  source.node_id = issue.node_id;
-  source.state = 'closed';
+  currentIssue.node_id = issue.node_id;
+  currentIssue.state = 'closed';
   await expect(read()).rejects.toThrow(/verify/);
   expect(asset).not.toHaveBeenCalled();
 });
@@ -184,6 +191,24 @@ it.each([
   [() => new Response('private', { status: 403 }), 'failed'],
   [() => new Response('HTML', { headers: { 'content-type': 'text/html' } }), 'skipped'],
   [() => new Response('reader-material'), 'skipped'],
+  [() => new Response(Buffer.from([0x00, 0xff])), 'skipped'],
+  [
+    () =>
+      new Response('<html>sign in</html>', {
+        headers: {
+          'content-type': 'image/png',
+          'content-disposition': 'attachment; filename="diagram.png"',
+        },
+      }),
+    'skipped',
+  ],
+  [
+    () =>
+      new Response('fake zip', {
+        headers: { 'content-disposition': 'attachment; filename="brief.docx"' },
+      }),
+    'skipped',
+  ],
   [
     () =>
       new Response('x', {
