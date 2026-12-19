@@ -1,0 +1,22 @@
+{
+  "name": "aidlc-intent-checks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
+    "ansi-regex": "6.2.2",
+    "decimal.js": "10.6.0",
+    "quickjs-emscripten-core": "0.32.0",
+    "strip-ansi": "7.2.0",
+    "typescript": "6.0.3",
+    "zod": "4.6.7"
+  },
+  "intentLibraries": {
+    "ansi-regex": {},
+    "decimal.js": {},
+    "strip-ansi": {},
+    "zod": {
+      "include": "v4"
+    }
+  }
+}

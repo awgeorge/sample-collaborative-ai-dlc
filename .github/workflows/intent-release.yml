@@ -1,0 +1,155 @@
+name: Intent Release
+
+on:
+  push:
+    paths:
+      - lambda/shared/platform/intent-npm-approval.json
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Prepare, publish or manage a hosted intent release
+        type: choice
+        options:
+          [
+            prepare,
+            worker,
+            applications,
+            readiness,
+            drain,
+            activate,
+            rollback,
+            smoke-stopped,
+            smoke-isolation,
+            smoke-active,
+          ]
+        default: prepare
+        required: true
+      candidate_run_id:
+        description: Original successful prepare run ID for the target candidate
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: >-
+      (github.event_name == 'push' || inputs.stage == 'prepare') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm run intent:npm -- verify
+      - name: Test the reviewed catalog and standalone worker
+        run: >-
+          node scripts/run-tooling-tests.mjs
+          scripts/test/intent-npm.test.mjs scripts/test/intent-worker-package.test.mjs
+      - name: Build and scan the candidate without publication credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx create --name intent --driver docker-container --use
+          trap 'docker buildx rm intent' EXIT
+          cd "$GITHUB_WORKSPACE"
+          destination="$RUNNER_TEMP/intent-candidate"
+          npm run package:intent-release -- "$destination"
+          {
+            echo '### Intent release candidate'
+            echo "Prepare run $GITHUB_RUN_ID"
+            echo '~~~'
+            (cd "$destination" && sha256sum release.json npm-approval.json && cat release.json npm-approval.json)
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: intent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intent-candidate
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      vars.INTENT_RELEASES_ENABLED == 'true' &&
+      (inputs.stage == 'worker' || inputs.stage == 'applications' ||
+       inputs.stage == 'readiness' || inputs.stage == 'drain' ||
+       inputs.stage == 'smoke-stopped' || inputs.stage == 'smoke-active' || inputs.stage == 'smoke-isolation' ||
+       (inputs.stage == 'activate' && vars.INTENT_ACTIVATION_ENABLED == 'true') ||
+       (inputs.stage == 'rollback' && vars.INTENT_ROLLBACK_ENABLED == 'true')) &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: >-
+      ${{ inputs.stage == 'worker' && 'intent-worker' ||
+      inputs.stage == 'applications' && 'intent-applications' ||
+      inputs.stage == 'activate' && 'intent-activation' ||
+      inputs.stage == 'rollback' && 'intent-rollback' ||
+      'intent-maintenance' }}
+    runs-on: [self-hosted, linux, x64, intent-release]
+    timeout-minutes: 45
+    concurrency:
+      group: intent-publication
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Check the source workflow, commit and run attempt
+        id: candidate
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        with:
+          script: |
+            const { candidateArtifact } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/intent-release-workflow.mjs`
+            );
+            const candidate = await candidateArtifact(github, context, process.env.CANDIDATE_RUN_ID);
+            core.setOutput('name', candidate.name);
+            core.setOutput('revision', candidate.revision);
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.stage != 'drain'
+        with:
+          name: ${{ steps.candidate.outputs.name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/intent-candidate
+      - name: Verify the approved bytes and run the selected stage
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          INTENT_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
+          INTENT_RELEASE_FROM: ${{ vars.INTENT_RELEASE_FROM }}
+          INTENT_JOURNAL_ANCHOR: ${{ inputs.stage != 'worker' && vars.INTENT_JOURNAL_ANCHOR || '' }}
+          INTENT_DRAIN_BINDING: ${{ inputs.stage != 'worker' && vars.INTENT_DRAIN_BINDING || '' }}
+          INTENT_SOURCE_BINDING: ${{ (inputs.stage == 'applications' || inputs.stage == 'rollback') && vars.INTENT_SOURCE_BINDING || '' }}
+          INTENT_ACTIVATION_ENABLED: ${{ inputs.stage == 'activate' && vars.INTENT_ACTIVATION_ENABLED || '' }}
+          INTENT_ROLLBACK_ENABLED: ${{ inputs.stage == 'rollback' && vars.INTENT_ROLLBACK_ENABLED || '' }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          INTENT_RELEASE_BINDING: ${{ vars.INTENT_RELEASE_BINDING }}
+          INTENT_APPROVED_NPM_SHA256: ${{ (inputs.stage == 'worker' || inputs.stage == 'applications') && vars.INTENT_APPROVED_NPM_SHA256 || '' }}
+          INTENT_APPROVED_SHA256: ${{ vars.INTENT_APPROVED_SHA256 }}
+        with:
+          script: |
+            const { publishFromActions } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/intent-release-workflow.mjs`
+            );
+            await publishFromActions(core, context);

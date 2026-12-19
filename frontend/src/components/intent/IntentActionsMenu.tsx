@@ -31,6 +31,12 @@ import {
 import { isNativeIntent } from '@/lib/nativeIntent';
 import type { Intent } from '@/services/intents';
 import { cn } from '@/lib/utils';
+import {
+  HISTORY_READ_ONLY_REASON,
+  HOSTED_ACTION_UNAVAILABLE,
+  intentManagementDisabledReason,
+  intentExecutionDisabledReason,
+} from '@/lib/intentActions';
 
 /** Mirrors lambda/intents/index.js handleCancelIntent: anything else is a 409. */
 const CANCELLABLE_STATUSES: ReadonlySet<Intent['status']> = new Set([
@@ -41,7 +47,10 @@ const CANCELLABLE_STATUSES: ReadonlySet<Intent['status']> = new Set([
 const RUNNING_REASON = 'The engine still reports this run as running.';
 
 /** What the rule for Cancel reads: the status, and the engine of a native intent. */
-type CancelSubject = Pick<Intent, 'status' | 'engine'>;
+type CancelSubject = Pick<
+  Intent,
+  'status' | 'engine' | 'hostedCopilot' | 'executionEnabled' | 'readOnly' | 'agentCli'
+>;
 
 /** A native intent whose agent runs: the API stops the agent's session and cancels it. */
 const stopsRunningAgent = (intent: CancelSubject) =>
@@ -65,7 +74,10 @@ export interface IntentRunActionState {
 export function intentCancelAction(intent: CancelSubject): IntentRunActionState {
   const { status } = intent;
   const label = status === 'FAILED' ? 'Close failed run' : 'Cancel run';
-  if (CANCELLABLE_STATUSES.has(status) || stopsRunningAgent(intent)) {
+  const hostedPaused =
+    status === 'RUNNING' &&
+    (intent.hostedCopilot?.lanesParked || intent.hostedCopilot?.gitRecovery?.canCancel);
+  if (CANCELLABLE_STATUSES.has(status) || stopsRunningAgent(intent) || hostedPaused) {
     return { label, disabledReason: null, finished: false };
   }
   if (status === 'RUNNING') return { label, disabledReason: RUNNING_REASON, finished: false };
@@ -174,10 +186,18 @@ export interface IntentRunActionItemsProps {
 function runActionItems({ intent, onCancel, onDelete, variant }: IntentRunActionItemsProps) {
   const cancel = onCancel ? intentCancelAction(intent) : null;
   const remove = onDelete ? intentDeleteAction(intent.status, { canDelete: true }) : null;
+  if (cancel)
+    cancel.disabledReason =
+      (intent.hostedCopilot?.runVersion
+        ? intentExecutionDisabledReason(intent)
+        : intentManagementDisabledReason(intent)) ?? cancel.disabledReason;
+  if (remove?.allowed && intent.readOnly) remove.disabledReason = HISTORY_READ_ONLY_REASON;
+  else if (remove?.allowed && (intent.hostedCopilot || intent.agentCli === 'copilot'))
+    remove.disabledReason = HOSTED_ACTION_UNAVAILABLE;
   const page = variant === 'page';
   return {
     cancel: cancel && !(page && (cancel.finished || intent.status === 'DRAFT')) ? cancel : null,
-    remove: remove?.allowed && !(page && remove.disabledReason !== null) ? remove : null,
+    remove: remove?.allowed && !(page && intent.status === 'RUNNING') ? remove : null,
   };
 }
 

@@ -461,6 +461,18 @@ it('installs the delegated listener once, updates its location, and uninstalls o
   expect(shellTestState.uninstallNavIntent).toHaveBeenCalledTimes(1);
 });
 
+it('does not mount a personal event connection on the intent-only Azure transport', () => {
+  vi.stubEnv('VITE_REALTIME_PROVIDER', 'azure-web-pubsub');
+  try {
+    shellTestState.notificationToasts = { mounted: 0, unmounted: 0 };
+    const view = renderAtRoute('/space/p1/intent/i1');
+    expect(shellTestState.notificationToasts.mounted).toBe(0);
+    view.unmount();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it('keeps the notification toasts, and with them the personal connection, when the space changes', async () => {
   shellTestState.notificationToasts = { mounted: 0, unmounted: 0 };
   const view = renderAtRoute('/space/p1/intent/i1');

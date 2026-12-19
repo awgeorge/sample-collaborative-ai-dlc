@@ -1,6 +1,8 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { AgentCredentialScopeCard } from '@/components/settings/AgentCredentialScopeCard';
 import { BrowserPushCard } from '@/components/settings/BrowserPushCard';
 import { ChangePasswordCard } from '@/components/settings/ChangePasswordCard';
+import { CopilotAuthorizationCard } from '@/components/settings/CopilotAuthorizationCard';
 import { NotificationSettingsCard } from '@/components/settings/NotificationSettingsCard';
 import { SlackAccountCard } from '@/components/settings/SlackAccountCard';
 import { PageHeader } from '@/components/ui/page-header';
@@ -19,6 +21,8 @@ export default function AccountSettings() {
   // Federated (hybrid / sso-only) users' passwords belong to their identity
   // provider; only local Cognito accounts can change theirs here.
   const localAccount = user?.identitySource === 'cognito';
+  const notifications = supportsNotifications();
+  const suffix = notifications ? ' and notifications' : '';
   return (
     <div className="relative h-full overflow-y-auto">
       <div className="space-y-6">
@@ -27,8 +31,8 @@ export default function AccountSettings() {
             title="Account settings"
             subtitle={
               localAccount
-                ? 'Password, personal agent keys and notifications.'
-                : `Your organization manages your sign-in password${user?.identityProvider ? ` through ${user.identityProvider}` : ''}. Personal agent keys and notifications.`
+                ? `Password, personal agent keys${suffix}.`
+                : `Your organization manages your sign-in password${user?.identityProvider ? ` through ${user.identityProvider}` : ''}. Personal agent keys${suffix}.`
             }
           />
           {user ? (
@@ -41,11 +45,16 @@ export default function AccountSettings() {
           ) : null}
         </div>
         {localAccount && <ChangePasswordCard />}
+        {import.meta.env.VITE_COPILOT_CONSENT_ENABLED === 'true' && <CopilotAuthorizationCard />}
         <AgentCredentialScopeCard scope="personal" />
-        {/* Keyed by the person: what one person chose and did not save is not shown to the next. */}
-        <NotificationSettingsCard key={user?.userId} />
-        {user && <BrowserPushCard key={`push-${user.userId}`} userId={user.userId} />}
-        <SlackAccountCard key={`slack:${user?.userId}`} />
+        {notifications && (
+          <>
+            {/* Keyed by the person: what one person chose and did not save is not shown to the next. */}
+            <NotificationSettingsCard key={user?.userId} />
+            {user && <BrowserPushCard key={`push-${user.userId}`} userId={user.userId} />}
+            <SlackAccountCard key={`slack:${user?.userId}`} />
+          </>
+        )}
       </div>
     </div>
   );

@@ -1,23 +1,11 @@
 import { membershipStore } from './space-membership.js';
 import { intentMethodologyOptions } from './intent-methodology.js';
 import { createSsoRoleResolver, resolveSpaceMemberRoles } from './member-role-resolver.js';
-import {
-  permitsEveryStage,
-  predatesStagePermissions,
-  resolveStageResponsibilities,
-} from './stage-responsibilities.js';
+import { EVERY_WRITER, NOBODY, resolveStageAccess } from './stage-access.js';
 import { loadWorkflowComposition } from './v2-workflow-plan.js';
 import { isNativeExecution } from './v2-process-keys.js';
 
 const isWriter = (membershipRole) => ['owner', 'member'].includes(membershipRole);
-
-// What the stages of an intent say about who may act on them:
-//   EVERY_WRITER  every Owner and Member of the space
-//   NOBODY        nobody
-//   otherwise     `{ members, permits }`: the members of the space with their
-//                 roles, and whether a member with a space role may act
-const EVERY_WRITER = Symbol('every writer');
-const NOBODY = Symbol('nobody');
 
 // Membership, SSO mappings and fallback are resolved anew for each call.
 const stageRule = async ({ ddb, s3, meta, stageIds, action }) => {
@@ -32,26 +20,16 @@ const stageRule = async ({ ddb, s3, meta, stageIds, action }) => {
     workflowVersion: meta.workflowVersion,
     ...intentMethodologyOptions(meta, { s3, bucket: process.env.ARTIFACTS_BUCKET }),
   });
-  // A pre-responsibilities version has no role restrictions, including on
-  // historical documents and gates that predate stage attribution.
-  if (predatesStagePermissions(workflow)) return EVERY_WRITER;
-  if (!stageIds.length) return NOBODY;
-  const stages = [...new Set(stageIds)].map((id) =>
-    workflow.placements.find((p) => p.stageId === id),
-  );
-  if (stages.some((stage) => !stage)) return NOBODY;
-  const mapped = stages.filter((stage) => stage.permissions != null);
-  if (!mapped.length) return EVERY_WRITER;
-  const members = await resolveSpaceMemberRoles({
-    spaceId: meta.projectId,
-    resolveRoles: createSsoRoleResolver(),
+  return resolveStageAccess({
+    workflow,
+    stageIds,
+    action,
+    loadMembers: () =>
+      resolveSpaceMemberRoles({
+        spaceId: meta.projectId,
+        resolveRoles: createSsoRoleResolver(),
+      }),
   });
-  const result = resolveStageResponsibilities({ workflow, members, stages: mapped });
-  return {
-    members,
-    permits: (userId, membershipRole) =>
-      permitsEveryStage(result.stages, userId, membershipRole, action),
-  };
 };
 
 // The caller resolves the stage IDs from execution records or the pinned plan.

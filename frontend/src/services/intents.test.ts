@@ -1,12 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const get = vi.fn();
+const getBlob = vi.fn();
 const post = vi.fn();
+const put = vi.fn();
 const del = vi.fn();
 vi.mock('./api', () => ({
   api: {
     get: (...a: unknown[]) => get(...a),
+    getBlob: (...a: unknown[]) => getBlob(...a),
     post: (...a: unknown[]) => post(...a),
+    put: (...a: unknown[]) => put(...a),
     delete: (...a: unknown[]) => del(...a),
   },
 }));
@@ -50,6 +54,7 @@ describe('intentsService request paths', () => {
   beforeEach(() => {
     get.mockReset().mockResolvedValue([]);
     post.mockReset().mockResolvedValue({});
+    put.mockReset().mockResolvedValue({});
     del.mockReset().mockResolvedValue(undefined);
   });
 
@@ -69,6 +74,26 @@ describe('intentsService request paths', () => {
     );
   });
 
+  it('only previews authenticated raster files and preserves legacy download links', async () => {
+    const read = () => intentsService.attachmentDownload('p1', 'i1', 'asset', true);
+    get.mockResolvedValueOnce({ url: 'https://legacy.example/file' });
+    expect(await read()).toEqual({ url: 'https://legacy.example/file' });
+    const file = {
+      transport: 'application',
+      url: '/projects/p1/intents/i1/attachments/asset/content',
+    };
+    get.mockResolvedValueOnce({ ...file, previewSupported: false });
+    await expect(read()).rejects.toThrow(/download only/);
+    expect(getBlob).not.toHaveBeenCalled();
+    get.mockResolvedValue({ ...file, previewSupported: true });
+    getBlob.mockResolvedValue(new Blob(['markup'], { type: 'image/svg+xml' }));
+    await expect(read()).rejects.toThrow(/previewed safely/);
+    expect(getBlob).toHaveBeenCalledWith(file.url);
+    expect(get).toHaveBeenLastCalledWith(
+      '/projects/p1/intents/i1/attachments?download=asset&preview=true',
+    );
+  });
+
   it('list / list?status', async () => {
     await intentsService.list('p1');
     expect(get).toHaveBeenCalledWith('/projects/p1/intents');
@@ -83,6 +108,14 @@ describe('intentsService request paths', () => {
     expect(get).toHaveBeenLastCalledWith(
       '/projects/p1/intents/i1/attachments?download=a%2Fb&preview=true',
     );
+  });
+
+  it('saves feedback to the same draft route without answering the review', async () => {
+    await intentsService.saveGateDraft('p1', 'i1', 'h1', { feedback: 'Review text' });
+    expect(put).toHaveBeenCalledWith('/projects/p1/intents/i1/gates/h1/draft', {
+      feedback: 'Review text',
+    });
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('get / create / start / answerGate', async () => {
@@ -102,6 +135,21 @@ describe('intentsService request paths', () => {
     expect(post).toHaveBeenCalledWith('/projects/p1/intents/i1/gates/h1/answer', {
       answer: { ok: 1 },
     });
+  });
+
+  it('sends the displayed hosted run version only on the scoped lifecycle requests', async () => {
+    const version = { ifRunVersion: 'current' };
+    await intentsService.recover('p1', 'i1', version.ifRunVersion);
+    await intentsService.cancel('p1', 'i1', version.ifRunVersion);
+    const rewind = { ...version, fromStageId: 'plan', guidance: 'Review the new scope' };
+    await intentsService.rewind('p1', 'i1', rewind);
+    await intentsService.cancel('p1', 'i1');
+    expect(post.mock.calls).toEqual([
+      ['/projects/p1/intents/i1/recover', version],
+      ['/projects/p1/intents/i1/cancel', version],
+      ['/projects/p1/intents/i1/rewind', rewind],
+      ['/projects/p1/intents/i1/cancel', {}],
+    ]);
   });
 
   it('outputs — lazy transcript with pane + cursor params', async () => {

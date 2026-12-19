@@ -75,6 +75,39 @@ beforeEach(() => {
   mocks.configured.mockReset();
 });
 describe('AI-DLC wizard configuration', () => {
+  const hosted = { id: 'i1', configurationPending: true, hostedCopilot: { model: 'approved' } };
+  it('pins the displayed stable release for a gated hosted intent', async () => {
+    mocks.nativeExecution = true;
+    renderConfiguration({ intent: hosted });
+    const button = await ready();
+    expect(screen.queryByLabelText('Engine')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    await userEvent.click(button);
+    expect(mocks.configure).toHaveBeenCalledWith('p1', 'i1', 9, {
+      initial: true,
+      kind: 'aidlc',
+      methodologyReleaseId: 'stable',
+      constructionGateAutonomy: 'gated',
+    });
+  });
+  it('keeps hosted configuration disabled when the registry is unreachable', async () => {
+    mocks.channels.mockRejectedValue(new Error('Registry unavailable'));
+    renderConfiguration({ intent: hosted });
+    expect(await screen.findByText(/Registry unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use this configuration' })).toBeDisabled();
+    expect(mocks.configure).not.toHaveBeenCalled();
+  });
+  it('disables unimplemented execution setup without trying a platform-default fallback', async () => {
+    renderConfiguration({
+      intent: { id: 'i1', configurationPending: true, executionEnabled: false },
+    });
+    const button = screen.getByRole('button', { name: 'Use this configuration' });
+    expect(button).toBeDisabled();
+    await userEvent.click(button);
+    expect(mocks.channels).not.toHaveBeenCalled();
+    expect(mocks.beforeSave).not.toHaveBeenCalled();
+    expect(mocks.configure).not.toHaveBeenCalled();
+  });
   it('exposes the required version and accepts the preselected platform default', async () => {
     mocks.channels.mockResolvedValue({ pinningEnabled: true, stable: null });
     renderConfiguration();

@@ -1500,7 +1500,8 @@ const outputCalls = (terraformLog) =>
   readFileSync(terraformLog, 'utf8')
     .split('\n')
     .filter((line) => /(^| )output( |$)/.test(line))
-    .map((line) => line.replace(/^-chdir=\S+ /, ''));
+    // The stub logs "$*" so a checkout path can contain unescaped spaces.
+    .map((line) => line.replace(/^-chdir=.+? (?=output(?: |$))/, ''));
 
 test('standalone deployment reads every output with one call after the apply', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aidlc-deploy-outputs-'));
@@ -1532,7 +1533,7 @@ test('standalone deployment hides the output list Terraform prints after the app
   // The filter resets the colour Terraform leaves open before the hint.
   assert.match(
     deployed.stdout.replaceAll('\u001b[0m', ''),
-    /^Terraform outputs are not printed; list them with: terraform -chdir=\S+\/terraform output$/m,
+    /^Terraform outputs are not printed; list them with: terraform -chdir=(?:\\ |\S)+\/terraform output$/m,
   );
   assert.match(deployed.stdout, /Infrastructure deployment complete/);
 });
@@ -3231,8 +3232,8 @@ test('the Terraform minimum version matches the configuration, docs and CI pins'
   assert.ok(declared, 'install.sh must declare TERRAFORM_MINIMUM_VERSION="<major>.<minor>.0"');
   const [, major, minor] = declared;
   const minimum = `${major}.${minor}`;
-  // Every tracked Terraform file that declares required_version, so a new
-  // module or fixture cannot keep an older minimum.
+  // The standalone Azure root has its own CLI range. Keep checking every
+  // module and fixture covered by the AWS installer against its minimum.
   const declaring = execFileSync('git', ['ls-files', '-z', '--', '*.tf'], {
     cwd: root,
     encoding: 'utf8',
@@ -3252,7 +3253,9 @@ test('the Terraform minimum version matches the configuration, docs and CI pins'
     ].map((match) => match[1].trim());
     assert.deepEqual(
       constraints,
-      constraints.map(() => `">= ${minimum}"`),
+      constraints.map(() =>
+        file === 'infra/azure/versions.tf' ? '">= 1.12.0, < 2.0.0"' : `">= ${minimum}"`,
+      ),
       file,
     );
   }
@@ -4725,6 +4728,38 @@ test('installer prints external DNS records when Route53 is not managed', () => 
     installed.stdout,
     /www\.aidlc\.example\.com\s+A\s+-> d111111abcdef8\.cloudfront\.net/,
   );
+});
+
+test('release metadata ignores retained user worktrees but still checks source packages', (t) => {
+  const fixture = mkdtempSync(join(tmpdir(), 'aidlc-retained-release-'));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const version = '2.0.0-preview0';
+  mkdirSync(join(fixture, 'scripts'));
+  cpSync(join(root, 'scripts/release.mjs'), join(fixture, 'scripts/release.mjs'));
+  writeJson(join(fixture, 'package.json'), { name: 'aidlc', version, private: true });
+  writeJson(join(fixture, 'package-lock.json'), {
+    name: 'aidlc',
+    version,
+    lockfileVersion: 3,
+    packages: { '': { name: 'aidlc', version } },
+  });
+  writeFileSync(join(fixture, 'CHANGELOG.md'), `# Changelog\n\n## [${version}] - TBD\n`);
+  const retained = join(fixture, 'test/e2e/artifacts/run/worktree');
+  mkdirSync(retained, { recursive: true });
+  const preserved = '{ "name": "user-project", "version": "9.0.0", "private": false }\n';
+  writeFileSync(join(retained, 'package.json'), preserved);
+  const checked = run('node', ['scripts/release.mjs', 'check', version], { cwd: fixture });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(readFileSync(join(retained, 'package.json'), 'utf8'), preserved);
+  mkdirSync(join(fixture, 'lambda/component'), { recursive: true });
+  writeJson(join(fixture, 'lambda/component/package.json'), {
+    name: 'component',
+    version: '1.0.0',
+    private: true,
+  });
+  const invalid = run('node', ['scripts/release.mjs', 'check', version], { cwd: fixture });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /lambda\/component\/package.json must not define a version/);
 });
 
 test('installer in GitHub Actions masks the DNS target before the external DNS records', () => {

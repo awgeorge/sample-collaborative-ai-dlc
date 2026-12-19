@@ -44,6 +44,7 @@ import { latestActivityAt } from '@/lib/statusModel';
 import { getIntentStageSelection } from '@/lib/intentStageSelection';
 import { intentCompiledQuery, intentDetailQuery } from '@/lib/intentEntry';
 import { isNativeIntent } from '@/lib/nativeIntent';
+import { intentExecutionDisabledReason } from '@/lib/intentActions';
 import { workflowDetailQuery } from '@/lib/authoringQueries';
 import {
   applyArtifactContents,
@@ -300,8 +301,9 @@ const ARTIFACT_CONTENT_RETRY_MS = 500;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Polling cadence (ARCH §D): live runs and deliveries every 8 s, a run parked
-// on a human every 30 s (websocket events still reload at once), none when
-// terminal. Paused while the tab is hidden.
+// on a human or GitHub review every 30 s. Stop after delivery settles.
+const trackingDelivery = (data?: IntentDetail) =>
+  Boolean(data?.delivery?.githubPhase && data.delivery.githubPhase !== 'complete');
 const LIVE_POLL_MS = 8_000;
 const WAITING_POLL_MS = 30_000;
 const OUTPUT_CATCH_UP_MS = 8_000;
@@ -556,13 +558,14 @@ export function IntentProvider({
     enabled: Boolean(projectId && intentId),
     refetchOnWindowFocus: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
+      trackingDelivery(data) ||
       ['RUNNING', 'CREATED', 'WAITING'].includes(data?.intent.status ?? ''),
     refetchInterval: ({ state: { data } }) =>
       data?.delivery?.status === 'in_progress' ||
       data?.intent.status === 'RUNNING' ||
       data?.intent.status === 'CREATED'
         ? LIVE_POLL_MS
-        : data?.intent.status === 'WAITING'
+        : data?.intent.status === 'WAITING' || trackingDelivery(data)
           ? WAITING_POLL_MS
           : false,
   });
@@ -982,9 +985,10 @@ export function IntentProvider({
         if (status === 'connected') {
           catchUpSeededOutputs();
           setAttachmentVersion((version) => version + 1);
+          if (projectId && intentId) invalidateIntentGraph(projectId, intentId);
         }
       }),
-    [catchUpSeededOutputs],
+    [catchUpSeededOutputs, projectId, intentId],
   );
   useVisiblePoll(catchUpVisibleOutputs, pollStatus === 'RUNNING' ? OUTPUT_CATCH_UP_MS : null);
 
@@ -996,6 +1000,18 @@ export function IntentProvider({
   // Realtime: refetch on lifecycle transitions; accumulate questions + output live.
   const onEvent = useCallback(
     (evt: IntentEvent) => {
+      if (
+        evt.action === 'agent.question' ||
+        evt.action === 'agent.steering' ||
+        evt.action === 'agent.unit-pr' ||
+        evt.action === 'agent.execution' ||
+        (evt.action === 'agent.note' &&
+          ['v2.artifact.edited', 'v2.steering.recorded', 'v2.question.answered'].includes(
+            evt.noteType ?? '',
+          ))
+      ) {
+        invalidateIntentGraph(projectId, intentId);
+      }
       if (evt.action === 'agent.question' && evt.humanTaskId) {
         setLiveGates((prev) => {
           const next = new Map(prev);
@@ -1083,9 +1099,12 @@ export function IntentProvider({
         setOutputVersion((n) => n + 1);
         return;
       }
-      // A completed derive changed the knowledge graph's derived layer —
-      // refresh the shared graph cache (popovers, derived-items section).
-      if (evt.action === 'agent.derived') {
+      // Refresh shared graph consumers after projection or discussion changes.
+      if (
+        evt.action === 'agent.derived' ||
+        evt.action === 'discussion.updated' ||
+        evt.action === 'knowledge.changed'
+      ) {
         invalidateIntentGraph(projectId, intentId);
         return;
       }
@@ -1136,11 +1155,14 @@ export function IntentProvider({
     [projectId, intentId, load],
   );
 
+  const runVersion = detail?.intent.hostedCopilot?.runVersion;
   const cancelIntent = useCallback(async () => {
-    const updated = await intentsService.cancel(projectId, intentId);
+    const updated = runVersion
+      ? await intentsService.cancel(projectId, intentId, runVersion)
+      : await intentsService.cancel(projectId, intentId);
     await load();
     return updated;
-  }, [projectId, intentId, load]);
+  }, [projectId, intentId, load, runVersion]);
 
   // No reload after delete — the intent is gone (a refetch would 404); the
   // caller navigates back to the project page.
@@ -1163,11 +1185,12 @@ export function IntentProvider({
       if (!projectId || !intentId) return;
       await intentsService.rewind(projectId, intentId, {
         fromStageId,
+        ...(runVersion ? { ifRunVersion: runVersion } : {}),
         ...(guidance ? { guidance } : {}),
       });
       await load();
     },
-    [projectId, intentId, load],
+    [projectId, intentId, load, runVersion],
   );
 
   const resumeIntent = useCallback(async () => {
@@ -1519,15 +1542,24 @@ export function IntentProvider({
           (stage) => !stage.permissions?.automatic,
         )?.stageId,
         mayControlStage: (id) =>
-          project?.userRole === 'owner' ||
-          !!accessFor(currentAccess?.stages.find((stage) => stage.stageId === id))?.decide,
+          !intentExecutionDisabledReason(detail?.intent) &&
+          (project?.userRole === 'owner' ||
+            !!accessFor(currentAccess?.stages.find((stage) => stage.stageId === id))?.decide),
         stageAccessLoading: accessQuery.isLoading,
-        stageAccess: (id) => accessFor(stageForInstance(id)),
+        stageAccess: (id) =>
+          detail?.intent.readOnly
+            ? { edit: false, decide: false }
+            : accessFor(stageForInstance(id)),
         gateAccess: (gate) => {
           const stage =
             currentAccess?.sectionGates?.[gate.humanTaskId] ??
             stageForInstance(gate.stageInstanceId);
-          return { stage, access: accessFor(stage) };
+          return {
+            stage,
+            access: intentExecutionDisabledReason(detail?.intent)
+              ? { edit: false, decide: false }
+              : accessFor(stage),
+          };
         },
         stageRows,
         stageEdges,

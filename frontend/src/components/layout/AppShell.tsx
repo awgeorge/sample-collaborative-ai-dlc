@@ -1,3 +1,4 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import {
   SpacePermissionsProvider,
   SpacePermissionsNotice,
@@ -275,7 +276,7 @@ export function AppShell() {
       {/* Next to the layout, not inside it: the layout remounts everything
       below its space permissions when the space changes, which would drop the
       toasts on screen and reopen the personal connection. */}
-      <NotificationToasts />
+      {supportsNotifications() && <NotificationToasts />}
       <AppShellLayout />
     </>
   );

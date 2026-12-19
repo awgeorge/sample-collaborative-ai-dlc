@@ -115,7 +115,8 @@ export function IntentSourcePicker({
   );
   const isDiscovery =
     projectInfo?.bindingId === binding?.id && projectInfo.projectTypeKey === 'product_discovery';
-  const effectiveState: IssueStateFilter = !hierarchy && state === 'all' ? 'open' : state;
+  const effectiveState: IssueStateFilter =
+    binding?.managed || (!hierarchy && state === 'all') ? 'open' : state;
   const effectiveType = isAzureBoards
     ? (AZURE_BOARDS_TYPES.find(({ label }) => label === issueType)?.names.join(',') ??
       AZURE_BOARDS_ALL_TYPES)
@@ -321,6 +322,13 @@ export function IntentSourcePicker({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col space-y-2">
+      {binding.managed && (
+        <p className="text-xs text-muted-foreground">
+          Select an open issue in {binding.externalProjectKey}. Supported files from the issue and
+          its comments will be copied to the draft for review. GitHub will receive links to the
+          intent and its pull requests. The issue closes after all requests merge.
+        </p>
+      )}
       <AlertDialog open={pending !== null} onOpenChange={(open) => !open && setPending(null)}>
         <AlertDialogContent
           onCloseAutoFocus={(event) => {
@@ -410,37 +418,39 @@ export function IntentSourcePicker({
       )}
 
       <div className="flex items-center gap-2">
-        <div className="flex items-center border rounded-md text-xs">
-          <Button
-            type="button"
-            variant={state === 'open' ? 'secondary' : 'ghost'}
-            size="sm"
-            className="h-7 rounded-r-none gap-1"
-            onClick={() => setState('open')}
-          >
-            <CircleDot className="h-3 w-3" /> Open
-          </Button>
-          <Button
-            type="button"
-            variant={state === 'closed' ? 'secondary' : 'ghost'}
-            size="sm"
-            className={cn('h-7 gap-1', hierarchy ? 'rounded-none' : 'rounded-l-none')}
-            onClick={() => setState('closed')}
-          >
-            <CheckCircle2 className="h-3 w-3" /> Closed
-          </Button>
-          {hierarchy && (
+        {!binding.managed && (
+          <div className="flex items-center border rounded-md text-xs">
             <Button
               type="button"
-              variant={state === 'all' ? 'secondary' : 'ghost'}
+              variant={state === 'open' ? 'secondary' : 'ghost'}
               size="sm"
-              className="h-7 rounded-l-none"
-              onClick={() => setState('all')}
+              className="h-7 rounded-r-none gap-1"
+              onClick={() => setState('open')}
             >
-              All
+              <CircleDot className="h-3 w-3" /> Open
             </Button>
-          )}
-        </div>
+            <Button
+              type="button"
+              variant={state === 'closed' ? 'secondary' : 'ghost'}
+              size="sm"
+              className={cn('h-7 gap-1', hierarchy ? 'rounded-none' : 'rounded-l-none')}
+              onClick={() => setState('closed')}
+            >
+              <CheckCircle2 className="h-3 w-3" /> Closed
+            </Button>
+            {hierarchy && (
+              <Button
+                type="button"
+                variant={state === 'all' ? 'secondary' : 'ghost'}
+                size="sm"
+                className="h-7 rounded-l-none"
+                onClick={() => setState('all')}
+              >
+                All
+              </Button>
+            )}
+          </div>
+        )}
         <div className="relative flex-1">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
@@ -508,7 +518,7 @@ export function IntentSourcePicker({
               </div>
             ))}
           </div>
-        ) : issues.length === 0 ? (
+        ) : issues.length === 0 && !hasNext ? (
           <p className="text-xs text-muted-foreground py-4 text-center">
             {(() => {
               const noun = [

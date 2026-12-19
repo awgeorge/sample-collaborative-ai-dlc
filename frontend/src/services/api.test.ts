@@ -20,11 +20,84 @@ vi.mock('./sessionExpiry', () => ({
 import { api, ApiError } from './api';
 import { endUserCache } from '@/lib/persistentCache';
 
+it('keeps binary transfers on the application origin, uses the API token, and refuses redirects', async () => {
+  mocks.resolveSession.mockReset().mockResolvedValue({
+    session: { apiToken: 'application-token', idToken: 'identity-token' },
+    expired: false,
+  });
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValue({ ok: true, status: 204, arrayBuffer: async () => new ArrayBuffer(0) });
+  vi.stubGlobal('fetch', fetchMock);
+  const blob = new Blob(['bytes']);
+  const controller = new AbortController();
+  await api.putBinary('/file-content', blob, 'text/plain', controller.signal);
+  expect(fetchMock.mock.calls[0][1]).toMatchObject({
+    method: 'PUT',
+    body: blob,
+    redirect: 'error',
+    signal: controller.signal,
+    headers: { Authorization: 'Bearer application-token', 'Content-Type': 'text/plain' },
+  });
+  await expect(api.getBlob('https://outside.example.invalid/file')).rejects.toThrow(
+    /application API path/,
+  );
+  await expect(api.getBlob('//outside.example.invalid/file')).rejects.toThrow(
+    /application API path/,
+  );
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it('discards a binary body completed after logout', async () => {
+  mocks.resolveSession
+    .mockReset()
+    .mockResolvedValue({ session: { apiToken: 'application-token' }, expired: false });
+  let complete!: (value: Blob) => void;
+  const response = {
+    ok: true,
+    status: 200,
+    blob: () =>
+      new Promise<Blob>((resolve) => {
+        complete = resolve;
+      }),
+  };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+  const pending = api.getBlob('/file-content');
+  await vi.waitFor(() => expect(complete).toBeTypeOf('function'));
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  endUserCache('logout');
+  complete(new Blob(['prior user content']));
+  await rejected;
+});
+
 const session = {
   accessToken: 'access',
   idToken: 'id',
   refreshToken: 'refresh',
 };
+
+it.each([
+  ['af'.repeat(16), 'af'.repeat(16)],
+  ['0'.repeat(32), undefined],
+  ['untrusted header', undefined],
+  [null, undefined],
+])('uses only a valid server trace ID on an API error (%s)', async (header, expected) => {
+  mocks.resolveSession.mockReset().mockResolvedValue({ session, expired: false });
+  const body = { message: 'Operation failed', traceId: 'untrusted body' };
+  const headers = new Headers();
+  if (header) headers.set('X-AIDLC-Trace-Id', header);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 503, headers })),
+  );
+  await expect(api.get('/projects')).rejects.toMatchObject({
+    name: 'ApiError',
+    status: 503,
+    message: body.message,
+    body,
+    traceId: expected,
+  });
+});
 
 it.each(['get', 'post', 'put', 'patch', 'delete'] as const)(
   '%s discards a response completed after logout',

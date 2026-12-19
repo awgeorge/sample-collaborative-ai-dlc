@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "profile": "typescript-npm-v1",
+  "packages": {
+    "ansi-regex": {
+      "version": "6.2.2",
+      "integrity": "sha512-Bq3SmSpyFHaWjPk8If9yc6svM8c56dB5BAtW4Qbw5jHTwwXXcTLoRMkpDJp6VL0XzlWaCHTXrkFURMYmD0sLqg==",
+      "license": "MIT",
+      "entry": "./index.js",
+      "types": "./index.d.ts",
+      "sha256": "aeadb46afe5e204ee9f9a22c42b17194ace4972f596bf9be9ec92eae6eba583d"
+    },
+    "decimal.js": {
+      "version": "10.6.0",
+      "integrity": "sha512-YpgQiITW3JXGntzdUmyUR1V812Hn8T1YVXhCu+wO3OpS4eU9l4YdD3qjyiKdV6mvV29zapkMeD390UVEf2lkUg==",
+      "license": "MIT",
+      "entry": "./decimal.mjs",
+      "types": "./decimal.d.ts",
+      "sha256": "8accb3bcfa64abd1cb22b1bae742e06b38736373680f3fbbb5b4f03749c56f2e"
+    },
+    "strip-ansi": {
+      "version": "7.2.0",
+      "integrity": "sha512-yDPMNjp4WyfYBkHnjIRLfca1i6KMyGCtsVgoKe/z1+6vukgaENdgGBZt+ZmKPc4gavvEZ5OgHfHdrazhgNyG7w==",
+      "license": "MIT",
+      "dependencies": {
+        "ansi-regex": "^6.2.2"
+      },
+      "entry": "./index.js",
+      "types": "./index.d.ts",
+      "sha256": "8f3ee0850f6a1bfe4b65504cea590410b011e825c0edc4ea3d301506bd398c67"
+    },
+    "typescript": {
+      "version": "6.0.3",
+      "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==",
+      "license": "Apache-2.0",
+      "sha256": "b9c41a278b045354ec88e409a7160ae28dd90179c80e63762385dfd9b0759c67"
+    },
+    "zod": {
+      "version": "4.6.7",
+      "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+      "license": "MIT",
+      "entry": "./index.js",
+      "types": "./index.d.ts",
+      "include": "v4",
+      "sha256": "e5e15d3af11c3e314d30f754ff80ed21fc1b04018d7971f167e070077726dc71"
+    }
+  }
+}

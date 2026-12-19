@@ -10,6 +10,7 @@ import {
 import { intentsService, type Intent } from '@/services/intents';
 import type { Project } from '@/services/projects';
 import { ApiError } from '@/services/api';
+import { intentExecutionDisabledReason } from '@/lib/intentActions';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import {
@@ -23,7 +24,7 @@ import {
 export function IntentInitialConfiguration({
   project,
   intent,
-  disabled,
+  disabled: suppliedDisabled,
   requestedReleaseId,
   testReleaseMode,
   fromIntentId,
@@ -41,7 +42,10 @@ export function IntentInitialConfiguration({
   onConfigured: (intent: Intent, result?: { releaseSelectionFallback: boolean }) => void;
   onCancel?: () => void;
 }) {
+  const executionReason = intentExecutionDisabledReason(intent);
+  const disabled = suppliedDisabled || Boolean(executionReason);
   const editing = !intent.configurationPending;
+  const hosted = Boolean(intent.hostedCopilot);
   const currentReleaseId = intent.methodologyRelease?.releaseId ?? null;
   const { role, nativeExecution } = useSpacePermissions();
   const [engine, setEngine] = useState<'platform' | 'native'>('platform');
@@ -59,6 +63,11 @@ export function IntentInitialConfiguration({
   const [saving, setSaving] = useState(false);
   const [autonomous, setAutonomous] = useState(intent.constructionGateAutonomy === 'autonomous');
   useEffect(() => {
+    if (executionReason) {
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
@@ -67,7 +76,7 @@ export function IntentInitialConfiguration({
       .sharedChannels()
       .then(async (channels) => {
         if (!channels.pinningEnabled) {
-          if (requestedReleaseId || editing)
+          if (hosted || requestedReleaseId || editing)
             throw new Error(
               'AI-DLC version selection is disabled. The requested version cannot be selected.',
             );
@@ -106,11 +115,20 @@ export function IntentInitialConfiguration({
     return () => {
       cancelled = true;
     };
-  }, [requestedReleaseId, testReleaseMode, editing, currentReleaseId, loadAttempt]);
+  }, [
+    requestedReleaseId,
+    testReleaseMode,
+    editing,
+    currentReleaseId,
+    loadAttempt,
+    executionReason,
+    hosted,
+  ]);
   const defaultFallback =
-    registryUnavailable && !requestedReleaseId && !testReleaseMode && !editing;
+    !hosted && registryUnavailable && !requestedReleaseId && !testReleaseMode && !editing;
   const effectiveSelected = defaultFallback ? null : selected;
   const supportsAutonomy =
+    !hosted &&
     engine === 'platform' &&
     releases.find((release) => release.releaseId === effectiveSelected)?.constructionAutonomy;
   const offersAutonomy = role === 'owner' && supportsAutonomy;
@@ -136,7 +154,8 @@ export function IntentInitialConfiguration({
               ...(!editing ? { initial: true } : {}),
               kind: 'aidlc' as const,
               methodologyReleaseId:
-                effectiveSelected && (editing || requestedReleaseId || effectiveSelected !== stable)
+                effectiveSelected &&
+                (hosted || editing || requestedReleaseId || effectiveSelected !== stable)
                   ? effectiveSelected
                   : undefined,
               methodologyReleaseTest: testReleaseMode || undefined,
@@ -163,6 +182,7 @@ export function IntentInitialConfiguration({
         if (
           !(cause instanceof ApiError) ||
           cause.body?.code !== 'release_selection_disabled' ||
+          hosted ||
           editing ||
           requestedReleaseId ||
           testReleaseMode ||
@@ -184,8 +204,9 @@ export function IntentInitialConfiguration({
     }
   };
   return (
-    <div className="space-y-4 rounded-md border p-4">
+    <div className="space-y-4 rounded-md border p-4" aria-description={executionReason}>
       {!editing &&
+        !hosted &&
         (nativeExecution || engine === 'native') &&
         !requestedReleaseId &&
         !testReleaseMode &&
@@ -235,7 +256,7 @@ export function IntentInitialConfiguration({
               </div>
               <Select
                 required
-                value={selected ?? '__default__'}
+                value={selected ?? (hosted ? '' : '__default__')}
                 disabled={loading || disabled || saving}
                 onValueChange={(value) => {
                   setSelected(value === '__default__' ? null : value);
@@ -245,10 +266,10 @@ export function IntentInitialConfiguration({
                 }}
               >
                 <SelectTrigger id="intent-methodology-release">
-                  <SelectValue placeholder="Loading versions…" />
+                  <SelectValue placeholder={loading ? 'Loading versions…' : 'Choose a version'} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__default__">Platform default</SelectItem>
+                  {!hosted && <SelectItem value="__default__">Platform default</SelectItem>}
                   {currentReleaseId &&
                     !releases.some((release) => release.releaseId === currentReleaseId) && (
                       <SelectItem value={currentReleaseId} disabled>
@@ -322,6 +343,7 @@ export function IntentInitialConfiguration({
           disabled={
             disabled ||
             saving ||
+            (hosted && !releases.some((release) => release.releaseId === selected)) ||
             (editing &&
               selected !== null &&
               !releases.some((release) => release.releaseId === selected)) ||

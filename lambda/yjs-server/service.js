@@ -7,7 +7,7 @@ import { requiredScopeForYjsDoc, verifyRealtimeAccess } from '../shared/realtime
 import { routeHeader, verifyRoute } from './cluster.js';
 import { RoomManager } from './rooms.js';
 import { closeConnection, send } from './protocol.js';
-import { createConnectionPermissionCheck } from './permissions.js';
+import { createConnectionPermissionCheck } from './permission-check.js';
 
 const reject = (socket, code) => {
   if (!socket.destroyed) {
@@ -44,13 +44,24 @@ export const createCollaborationServer = ({
   secret,
   cluster = null,
   logger = console,
+  onMetrics,
+  observeAuthentication = (execute) => execute(),
   allowLoopback = false,
   authorize = null,
   authorizeMessage = authorize,
+  stagePermissionCacheMs,
+  authorizeOutbound = false,
 }) => {
   if (!secret) throw new Error('REALTIME_DOC_SECRET is required');
   if (config.clusterEnabled && !cluster) throw new Error('Cluster storage is required');
-  const rooms = new RoomManager({ config, cluster, logger });
+  if (
+    stagePermissionCacheMs !== undefined &&
+    (!Number.isSafeInteger(stagePermissionCacheMs) || stagePermissionCacheMs < 0)
+  )
+    throw new Error('Stage permission cache duration must be a non-negative integer');
+  if (typeof authorizeOutbound !== 'boolean' || (authorizeOutbound && !authorizeMessage))
+    throw new Error('Outbound authorization requires a permission lookup');
+  const rooms = new RoomManager({ config, cluster, logger, authorizeOutbound });
   const upgrades = new Set();
   const peers = new Map();
   let draining = false;
@@ -157,6 +168,36 @@ export const createCollaborationServer = ({
     });
   };
 
+  async function authenticate(req, socket) {
+    const url = new URL(req.url, 'http://localhost');
+    const token = url.searchParams.get('token');
+    if (!token) return { status: 401 };
+    let identity;
+    try {
+      identity = await verifyJwt(token);
+    } catch {
+      return { status: 401 };
+    }
+    if (socket.destroyed || draining) return null;
+    const docName = docNameFromPath(url.pathname);
+    const access = verifyRealtimeAccess({
+      token: url.searchParams.get('docToken'),
+      secret,
+      requiredScope: requiredScopeForYjsDoc(docName),
+      sub: identity.sub,
+    });
+    if (!access.ok) return { status: 403 };
+    const permissionTarget = {
+      docName,
+      sub: identity.sub,
+      scope: requiredScopeForYjsDoc(docName),
+    };
+    const checkedAt = Date.now();
+    const permissions = authorize ? await authorize(permissionTarget) : { read: true, write: true };
+    if (!permissions.read) return { status: 403 };
+    return { status: 200, docName, access, permissions, permissionTarget, checkedAt };
+  }
+
   server.on('upgrade', async (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     if (
@@ -172,34 +213,14 @@ export const createCollaborationServer = ({
     const deadline = setTimeout(() => socket.destroy(), config.handshakeMs);
     deadline.unref?.();
     try {
-      const url = new URL(req.url, 'http://localhost');
-      const token = url.searchParams.get('token');
-      if (!token) return reject(socket, 401);
-      let identity;
-      try {
-        identity = await verifyJwt(token);
-      } catch {
-        return reject(socket, 401);
+      const authenticated = await observeAuthentication(() => authenticate(req, socket));
+      if (!authenticated) return socket.destroy();
+      if (authenticated.status !== 200) {
+        rejectedConnections++;
+        return reject(socket, authenticated.status);
       }
       if (socket.destroyed || draining) return socket.destroy();
-      const docName = docNameFromPath(url.pathname);
-      const access = verifyRealtimeAccess({
-        token: url.searchParams.get('docToken'),
-        secret,
-        requiredScope: requiredScopeForYjsDoc(docName),
-        sub: identity.sub,
-      });
-      if (!access.ok) return reject(socket, 403);
-      const permissionTarget = {
-        docName,
-        sub: identity.sub,
-        scope: requiredScopeForYjsDoc(docName),
-      };
-      const checkedAt = Date.now();
-      const permissions = authorize
-        ? await authorize(permissionTarget)
-        : { read: true, write: true };
-      if (!permissions.read) return reject(socket, 403);
+      const { docName, access, permissions, permissionTarget, checkedAt } = authenticated;
       let lease = null;
       if (cluster) {
         const routed = verifyRoute(req.headers['x-yjs-route'], secret, docName, cluster.id);
@@ -207,7 +228,7 @@ export const createCollaborationServer = ({
         if (route.remote) {
           // A stale member view must produce a retry, not an unbounded proxy
           // chain. The next client reconnect re-resolves the owner.
-          if (routed) return reject(socket, 503);
+          if (routed || cluster.singleReplica || !route.remote.address) return reject(socket, 503);
           await proxy(req, socket, head, route.remote, docName, access.payload?.exp);
           return;
         }
@@ -224,6 +245,7 @@ export const createCollaborationServer = ({
             { ...permissionTarget, spaceId: permissions.spaceId },
             authorize ? permissions : null,
             checkedAt,
+            stagePermissionCacheMs,
           );
         rooms.attach(room, conn, access.payload?.exp, permissions, checkPermissions);
       });
@@ -304,13 +326,14 @@ export const createCollaborationServer = ({
   const listen = async () => {
     await new Promise((resolve, rejectPromise) => {
       server.once('error', rejectPromise);
-      server.listen(config.port, () => {
+      server.listen(config.port, config.host ?? (allowLoopback ? '127.0.0.1' : undefined), () => {
         server.removeListener('error', rejectPromise);
         resolve();
       });
     });
     if (cluster) {
-      if (!cluster.address) cluster.address = `ws://127.0.0.1:${server.address().port}`;
+      if (!cluster.singleReplica && !cluster.address)
+        cluster.address = `ws://127.0.0.1:${server.address().port}`;
       try {
         await cluster.start(rooms);
       } catch (error) {
@@ -331,6 +354,7 @@ export const createCollaborationServer = ({
     heartbeat.unref?.();
     metricTimer = setInterval(() => {
       const values = metrics();
+      onMetrics?.(values);
       logger.log(
         JSON.stringify({
           _aws: {

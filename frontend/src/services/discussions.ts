@@ -1,5 +1,7 @@
+import { downloadAttachment } from './attachment-download';
 import { api, ApiError } from './api';
 import type { AgentCli } from './projects';
+import type { AttachmentUpload } from './attachment-upload';
 
 // Discussions service — typed client for lambda/discussions.
 //
@@ -109,6 +111,7 @@ export interface DiscussionFile {
   size: number;
   uploadedAt?: string;
   uploadedBy?: string;
+  previewSupported?: boolean;
 }
 
 export interface DiscussionArtifact {
@@ -214,7 +217,27 @@ export const discussionsService = {
     withTransparentRetry(() =>
       api.post<DiscussionMessage>(
         `${discussionBasePath(scope)}/discussions/${discussionId}/messages`,
-        input,
+        {
+          ...input,
+          ...(input.attachments
+            ? {
+                attachments: input.attachments.map((attachment) =>
+                  attachment.kind === 'file'
+                    ? {
+                        kind: 'file',
+                        attachmentId: attachment.attachmentId,
+                        versionId: attachment.versionId,
+                      }
+                    : {
+                        kind: 'artifact',
+                        artifactId: attachment.artifactId,
+                        versionId: attachment.versionId,
+                        ...(attachment.logicalKey ? { logicalKey: attachment.logicalKey } : {}),
+                      },
+                ),
+              }
+            : {}),
+        },
       ),
     ),
 
@@ -223,7 +246,7 @@ export const discussionsService = {
     discussionId: string,
     input: { attachmentId: string; filename: string; mimeType: string; size: number },
   ) =>
-    api.post<{ url: string; fields: Record<string, string>; attachment?: DiscussionFile }>(
+    api.post<AttachmentUpload & { attachment?: DiscussionFile }>(
       `${attachmentBasePath(scope, discussionId)}/attachments`,
       input,
     ),
@@ -236,16 +259,18 @@ export const discussionsService = {
     api.delete(
       `${attachmentBasePath(scope, discussionId)}/attachments/${encodeURIComponent(attachmentId)}`,
     ),
-  downloadAttachment: (
+  downloadAttachment: async (
     scope: DiscussionScope,
     discussionId: string,
     messageId: string,
     attachmentId: string,
     preview = false,
-  ) =>
-    api.get<{ url: string; expiresIn: number }>(
+  ): Promise<{ url: string; expiresIn: number }> => {
+    return downloadAttachment(
       `${attachmentBasePath(scope, discussionId)}/attachments/${encodeURIComponent(attachmentId)}/download?${new URLSearchParams({ messageId, preview: String(preview) })}`,
-    ),
+      preview,
+    );
+  },
   listArtifacts: (scope: DiscussionScope, discussionId: string) =>
     api.get<Array<{ artifactId: string; logicalKey?: string; title: string }>>(
       `${attachmentBasePath(scope, discussionId)}/artifact-references`,

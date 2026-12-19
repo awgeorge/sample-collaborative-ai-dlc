@@ -10,8 +10,9 @@ import { cn } from '@/lib/utils';
 import { DiscussButton } from '@/components/discussion/DiscussButton';
 import { useIntent } from '@/contexts/IntentContext';
 import { humanizeStageId } from '@/components/intent/documentHelpers';
-import { isNativeIntent, nativeChoiceText } from '@/lib/nativeIntent';
+import { isNativeIntent } from '@/lib/nativeIntent';
 import { formatTimelineTimestamp } from '@/lib/timeAgo';
+import { formatGateAnswer } from '@/lib/gateAnswerText';
 import { focusWorkProduct } from '@/components/intent/workProductsFocus';
 import type { IntentGate, IntentSteering } from '@/services/intents';
 import ReactMarkdown from 'react-markdown';
@@ -427,46 +428,4 @@ function parseGateQuestions(raw: string | null): GateQuestionChoices[] {
     void parseError;
     return [];
   }
-}
-
-// `native`: the choices are those a run of a methodology reported. A picked
-// one reads with its description (nativeChoiceText), which can hold a comma,
-// so a semicolon stands between two of them.
-function formatGateAnswer(
-  answer: unknown,
-  questions: GateQuestionChoices[],
-  native = false,
-): string {
-  if (answer == null) return '';
-  if (typeof answer === 'string') return answer;
-  if (typeof answer !== 'object') return String(answer);
-  const decision = (answer as { decision?: unknown }).decision;
-  if (typeof decision === 'string') return decision;
-  const structured = answer as { answers?: { selectedOptions?: unknown[]; freeText?: string }[] };
-  if (Array.isArray(structured.answers)) {
-    return structured.answers
-      .map((a, idx) => {
-        const selected = Array.isArray(a.selectedOptions)
-          ? a.selectedOptions
-              .map((opt) => {
-                const optionIndex = typeof opt === 'number' ? opt : Number(opt);
-                const option = Number.isInteger(optionIndex)
-                  ? questions[idx]?.options?.[optionIndex]
-                  : undefined;
-                return (native && option ? nativeChoiceText(option) : option?.label) ?? String(opt);
-              })
-              .join(native ? '; ' : ', ')
-          : '';
-        const free = a.freeText?.trim() ?? '';
-        const response = [selected, free].filter(Boolean).join(' · ');
-        return response
-          ? structured.answers!.length > 1
-            ? `Q${idx + 1}: ${response}`
-            : response
-          : '';
-      })
-      .filter(Boolean)
-      .join('\n');
-  }
-  return JSON.stringify(answer);
 }

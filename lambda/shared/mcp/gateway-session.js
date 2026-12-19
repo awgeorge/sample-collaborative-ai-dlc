@@ -88,7 +88,7 @@ const envValue = (value) => (value === undefined || value === null ? '' : String
 
 // Rebuild the exact env contract the local MCP server validates, then run the
 // SAME parser, so the remote path enforces identical role/mode/scope rules.
-export const scopeFromGrantAndSession = (grant, session, { processTable }) => {
+export const scopeFromGrantAndSession = (grant, session, { processTable, remoteStore = false }) => {
   const env = {
     V2_EXECUTION_ID: envValue(grant.executionId),
     V2_INTENT_ID: envValue(grant.intentId),
@@ -120,7 +120,7 @@ export const scopeFromGrantAndSession = (grant, session, { processTable }) => {
   if (gatewayPolicyDigest(session.policy) !== (grant.policyDigest ?? null)) {
     throw new GatewaySessionError('Gateway session policy does not match its grant');
   }
-  const context = contextFromEnv(env);
+  const context = contextFromEnv(env, { remoteStore });
   for (const key of GRANT_FIELDS) {
     if ((context.scope[key] ?? null) !== (grant[key] ?? null)) {
       throw new GatewaySessionError('Gateway session context is outside its grant');

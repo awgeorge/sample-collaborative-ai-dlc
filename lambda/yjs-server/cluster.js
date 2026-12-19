@@ -58,6 +58,7 @@ export class ClusterCoordinator {
     store,
     id = randomUUID(),
     address,
+    singleReplica = false,
     clock = Date.now,
     leaseMs = 30_000,
     safetyMs = 5000,
@@ -66,7 +67,8 @@ export class ClusterCoordinator {
   }) {
     this.store = store;
     this.id = id;
-    this.address = address;
+    this.singleReplica = singleReplica;
+    this.address = singleReplica ? null : address;
     this.clock = clock;
     this.leaseMs = leaseMs;
     this.safetyMs = safetyMs;
@@ -131,16 +133,21 @@ export class ClusterCoordinator {
   async refreshMembership() {
     try {
       const now = this.clock();
-      await this.store.register({
+      const member = {
         id: this.id,
         address: this.address,
         draining: this.draining,
         documents: this.leases.size + this.claimsInFlight,
         maxDocuments: this.manager.config.maxDocuments,
-        acceptingDocuments: this.acceptingDocuments(),
+        // Local admission is checked in hasRoom. Never invite another host to
+        // assign a document to a revision that cannot receive peer traffic.
+        acceptingDocuments: !this.singleReplica && this.acceptingDocuments(),
         expiresAt: Math.ceil((now + this.leaseMs) / 1000),
-      });
-      this.members = await this.store.members(now);
+      };
+      await this.store.register(member);
+      // Rolling revisions share lease fences, but cannot route to each other.
+      // A stale peer must neither attract new documents nor trigger eviction.
+      this.members = this.singleReplica ? [member] : await this.store.members(now);
       this.available = true;
       this.readyAt = now;
     } catch (error) {

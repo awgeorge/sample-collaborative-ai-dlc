@@ -127,6 +127,13 @@ const CHECKPOINT_WITHDRAWAL_EVENTS = Object.freeze({
   'plan-approval': 'v2.plan.changes_requested',
 });
 
+// Durable events consulted by the checkpoint and lineage rules below.
+export const GATE_EVIDENCE_EVENTS = Object.freeze([
+  ...Object.values(CHECKPOINT_WITHDRAWAL_EVENTS),
+  'v2.question.asked',
+  'v2.artifact.stamped',
+]);
+
 const withdrawnAfter = (events, kind, receipt) => {
   const withdrawal = CHECKPOINT_WITHDRAWAL_EVENTS[kind];
   if (!withdrawal) return false;

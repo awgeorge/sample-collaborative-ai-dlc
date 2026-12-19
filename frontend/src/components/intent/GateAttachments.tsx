@@ -1,3 +1,4 @@
+import { saveAttachmentDownload } from '@/services/attachment-download';
 import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -103,10 +104,7 @@ export function GateAttachmentHistory({
         intentId,
         file.attachmentId,
       );
-      const link = document.createElement('a');
-      link.href = url;
-      link.rel = 'noopener noreferrer';
-      link.click();
+      saveAttachmentDownload(url, file.filename);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }

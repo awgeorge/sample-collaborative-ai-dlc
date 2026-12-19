@@ -3,6 +3,12 @@
 .terraform.lock.hcl
 # The root lock file makes CI and release deployments reproducible.
 !terraform/.terraform.lock.hcl
+!infra/azure/.terraform.lock.hcl
+infra/azure/*.tfvars
+infra/azure/*.tfvars.json
+infra/azure/*.tfbackend
+!infra/azure/*.tfvars.example
+!infra/azure/*.tfbackend.example
 *.tfstate
 *.tfstate.*
 *.tfplan
@@ -46,6 +52,9 @@ coverage/
 
 # Dev screenshots and scratch files
 *.png
+# Local browser automation profiles and traces
+/.playwright-mcp/
+/~/.playwright/
 # Curated public README screenshots
 !docs/assets/readme/*.png
 # Icons of the installed web app
@@ -62,6 +71,7 @@ mise.toml
 
 lambda/dist
 lambda/*/.build/
+lambda/azure-broker/.build-quorum/
 terraform/tests/fixtures/lambda-packaging/project/bundled/.build/
 terraform/tests/fixtures/lambda-packaging/project/bundled/version.js
 # Held by scripts/package-lambda.mjs while it builds a workspace.

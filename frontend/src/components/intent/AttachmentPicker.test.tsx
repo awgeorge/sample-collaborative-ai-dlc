@@ -183,3 +183,34 @@ it('does not start a delayed download after the file is removed from view', asyn
     click.mockRestore();
   }
 });
+
+it('releases authenticated previews and only offers downloads for hosted SVG files', async () => {
+  const original = URL.revokeObjectURL;
+  const revoke = vi.fn();
+  URL.revokeObjectURL = revoke;
+  try {
+    const { unmount } = render(
+      <AttachmentPicker
+        files={[
+          {
+            attachmentId: '1',
+            filename: 'diagram.svg',
+            mimeType: 'image/svg+xml',
+            size: 20,
+            previewSupported: false,
+          },
+          { attachmentId: '2', filename: 'sample.png', mimeType: 'image/png', size: 40 },
+        ]}
+        getFileUrl={async () => ({ url: 'blob:sample', expiresIn: 0 })}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Download diagram.svg' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: 'Preview sample.png' }));
+    expect(await screen.findByRole('img')).toHaveAttribute('src', 'blob:sample');
+    unmount();
+    expect(revoke).toHaveBeenCalledWith('blob:sample');
+  } finally {
+    URL.revokeObjectURL = original;
+  }
+});

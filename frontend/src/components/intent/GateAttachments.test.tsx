@@ -1,7 +1,8 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
-import { GateAttachmentFiles, GateAttachments } from './GateAttachments';
+import { intentsService } from '@/services/intents';
+import { GateAttachmentFiles, GateAttachments, GateAttachmentHistory } from './GateAttachments';
 import type { useGateAttachments } from '@/hooks/useGateAttachments';
 
 it('shows the uploader and lets a decision maker remove another person’s file', async () => {
@@ -77,3 +78,43 @@ it.each([null, 0])(
     expect(await screen.findByRole('dialog', { name: 'diagram.png' })).toBeInTheDocument();
   },
 );
+
+it('downloads a saved hosted answer with its original filename and releases its object URL', async () => {
+  const read = vi
+    .spyOn(intentsService, 'attachmentDownload')
+    .mockResolvedValue({ url: 'blob:answer', expiresIn: 0 });
+  const revoke = vi.fn();
+  const original = URL.revokeObjectURL;
+  URL.revokeObjectURL = revoke;
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    render(
+      <GateAttachmentHistory
+        projectId="p"
+        intentId="i"
+        files={[
+          {
+            attachmentId: 'a',
+            filename: 'brief.pdf',
+            mimeType: 'application/pdf',
+            size: 3,
+            uploadedBy: 'Ada',
+            uploadedAt: '2026-01-01',
+          },
+        ]}
+      />,
+    );
+    vi.useFakeTimers();
+    screen.getByRole('button', { name: /brief.pdf/ }).click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledWith('p', 'i', 'a');
+    expect(click.mock.instances[0]).toMatchObject({ download: 'brief.pdf', href: 'blob:answer' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(revoke).toHaveBeenCalledWith('blob:answer');
+  } finally {
+    vi.useRealTimers();
+    URL.revokeObjectURL = original;
+    read.mockRestore();
+    click.mockRestore();
+  }
+});

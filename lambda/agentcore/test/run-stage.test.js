@@ -278,6 +278,41 @@ describe('runStage — happy path', () => {
       currentPhase: 'inception',
     });
   });
+
+  it('uses an explicitly injected local driver without enabling it in production selection', async () => {
+    const output = { write: vi.fn(), flush: vi.fn() };
+    const localDriver = {
+      contextKey: 'mcpConfigPath',
+      buildInvocation: vi.fn(() => ({
+        command: 'local-proof-agent',
+        args: [],
+        env: {},
+        promptViaStdin: true,
+      })),
+      envForAuth: () => ({}),
+    };
+    const deps = baseDeps({
+      availableClis: ['local-proof'],
+      selectCli: ({ requested }) => (requested === 'local-proof' ? requested : null),
+      getDriver: vi.fn(() => localDriver),
+      createCliOutputSink: vi.fn(() => output),
+      spawnFn: (command) => {
+        captured = command;
+        return {
+          on: (event, callback) => event === 'close' && setImmediate(() => callback(0)),
+          stdin: { end() {} },
+        };
+      },
+    });
+    const result = await runStage({ ...baseArgs, requestedCli: 'local-proof' }, deps);
+    expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED', cli: 'local-proof' });
+    expect(captured).toBe('local-proof-agent');
+    expect(deps.getDriver).toHaveBeenCalledWith('local-proof');
+    expect(deps.createCliOutputSink).toHaveBeenCalledWith(
+      expect.objectContaining({ cli: 'local-proof' }),
+    );
+    expect(output.flush).toHaveBeenCalled();
+  });
 });
 
 describe('runStage — CodeFile traceability projection', () => {
@@ -9943,7 +9978,11 @@ describe('runStage — the stage budget at the post-agent sensor pass', () => {
         stageBudgetMs: -1,
         spawned,
       });
-      expect(run).toMatchObject({ result: policy ? 'BLOCKED' : 'PASS', held: false });
+      expect(run).toMatchObject({
+        result: policy ? 'BLOCKED' : 'PASS',
+        held: false,
+        plane: 'gate',
+      });
       expect(spawned).toHaveLength(policy ? 0 : 1);
       if (policy) expect(run.detail.stageBudgetExhausted).toBe(true);
       else expect(run.detail).not.toHaveProperty('stageBudgetExhausted');

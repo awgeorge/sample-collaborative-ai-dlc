@@ -2,7 +2,30 @@ import { isLoopBackAnswer } from './gate-answer.js';
 
 // Attachment limits and committed-object keys shared by the intents Lambda,
 // which writes them, and the runtime and engine-data, which read them back.
+export const MAX_ATTACHMENTS = 50;
+export const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5MB
+
+export const GATE_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+
+// Question positions refer to the gate's immutable question list, just like answers[].
+// Omitted/null positions keep existing files scoped to the whole gate.
+export const attachmentQuestionIndexError = (gate, questionIndex) => {
+  if (questionIndex == null) return null;
+  let questions;
+  try {
+    questions = typeof gate?.questions === 'string' ? JSON.parse(gate.questions) : gate?.questions;
+  } catch {
+    questions = null;
+  }
+  return gate?.kind === 'question' &&
+    Array.isArray(questions) &&
+    Number.isInteger(questionIndex) &&
+    questionIndex >= 0 &&
+    questionIndex < questions.length
+    ? null
+    : 'questionIndex must identify a question in this gate';
+};
 
 // Creation inputs stay pinned. Human answers explicitly add versioned inputs.
 export const executionAttachments = (meta) => [

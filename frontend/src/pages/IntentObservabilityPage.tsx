@@ -1,3 +1,6 @@
+import { intentExecutionDisabledReason } from '@/lib/intentActions';
+import { useHostedRecovery } from '@/components/intent/useHostedRecovery';
+import { IntentExecutionNotice } from '@/components/intent/IntentExecutionNotice';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useIntent } from '@/contexts/IntentContext';
@@ -122,7 +125,10 @@ function IntentOverview() {
   const navigate = useNavigate();
   const [retryingLoad, setRetryingLoad] = useState(false);
   const { project } = useProjectCache(projectId);
-  const { readOnly, canManage } = useSpacePermissions();
+  const { readOnly: spaceReadOnly, canManage } = useSpacePermissions();
+  const hosted = useHostedRecovery(detail?.intent, reload);
+  const executionReason = intentExecutionDisabledReason(detail?.intent);
+  const readOnly = spaceReadOnly || Boolean(executionReason);
 
   const canDelete = canManage ?? project?.userRole === 'owner';
   const [configurationOpen, setConfigurationOpen] = useState(false);
@@ -209,9 +215,20 @@ function IntentOverview() {
   const failedStage = useMemo(
     () =>
       detail?.intent.status === 'FAILED'
-        ? (stageRows.find((row) => row.planned && row.state === 'FAILED') ?? null)
+        ? (stageRows.find(
+            (row) =>
+              row.planned &&
+              (row.state === 'FAILED' ||
+                (detail.intent.hostedCopilot?.runVersion &&
+                  row.stageId === detail.intent.currentStage)),
+          ) ?? null)
         : null,
-    [detail?.intent.status, stageRows],
+    [
+      detail?.intent.status,
+      detail?.intent.hostedCopilot?.runVersion,
+      detail?.intent.currentStage,
+      stageRows,
+    ],
   );
 
   const calloutDetail = useMemo(() => {
@@ -312,14 +329,14 @@ function IntentOverview() {
   // a workflow or look for a delivery it does not make yet.
   const native = isNativeIntent(intent);
   const derived = deriveIntentStatus(intent, { lastActivityAt, gates });
-  const reshapeBlockedReason = readOnly ? VIEW_ONLY_REASON : reshapeDisabledReason(intent);
+  const reshapeBlockedReason = spaceReadOnly ? VIEW_ONLY_REASON : reshapeDisabledReason(intent);
   const canReshape = reshapeBlockedReason === undefined;
 
   // Recovery replays saved work for any writer. Undoing a human abort and
   // cancelling a run are decisions, so they still require stage permission.
   const recoveryStageId = failedStage?.stageId ?? intent.currentStage;
   const mayRecover =
-    intent.failure?.code !== 'section_aborted' ||
+    (!intent.hostedCopilot && intent.failure?.code !== 'section_aborted') ||
     !recoveryStageId ||
     mayControlStage(recoveryStageId);
   const activeStages = detail.stages.filter((stage) =>
@@ -331,6 +348,7 @@ function IntentOverview() {
       ? activeStages.every((stage) => mayControlStage(stage.stageId))
       : mayControlStage(intent.currentStage ?? firstNonAutomaticStageId));
   const outcomeActions = {
+    recover: canCancel ? hosted?.action : undefined,
     restartFromStage: failedStage
       ? {
           stageId: failedStage.stageId,
@@ -341,6 +359,7 @@ function IntentOverview() {
       : undefined,
     startAgain:
       !native &&
+      !intent.hostedCopilot &&
       ((intent.status === 'FAILED' && !failedStage) ||
         (intent.status === 'CREATED' && derived.stalled))
         ? {
@@ -387,6 +406,8 @@ function IntentOverview() {
           </Alert>
         )}
 
+        <IntentExecutionNotice intent={intent} />
+        {hosted?.notice}
         <IntentPageHeader
           intent={intent}
           lastActivityAt={lastActivityAt}
@@ -397,6 +418,8 @@ function IntentOverview() {
             <>
               <DiscussButton entityType="intent" entityTitle={intent.title || 'Intent'} />
               <IntentActionsMenu
+                key={intent.hostedCopilot?.runVersion}
+                extraItems={canCancel ? hosted?.item : null}
                 intent={intent}
                 onConfiguration={() => setConfigurationOpen(true)}
                 onReshape={() => setReshapeOpen(true)}
@@ -405,7 +428,9 @@ function IntentOverview() {
                 exportDisabledReason={workspaceExport.disabledReason}
                 onAudit={() => navigate(`${workPath}/audit`)}
                 onNewVersion={pinningEnabled ? () => navigate(newVersionPath) : undefined}
-                onCancel={canCancel ? handleCancel : undefined}
+                onCancel={
+                  canCancel || (executionReason && !spaceReadOnly) ? handleCancel : undefined
+                }
                 onDelete={canDelete ? handleDelete : undefined}
               />
             </>
@@ -424,6 +449,7 @@ function IntentOverview() {
         )}
 
         <IntentOutcomeCallout
+          key={intent.hostedCopilot?.runVersion}
           detail={calloutDetail}
           lastActivityAt={lastActivityAt}
           links={{

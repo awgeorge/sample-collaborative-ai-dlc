@@ -216,3 +216,60 @@ it('uses no text below 11 px and no native details', () => {
   expect(container.innerHTML).not.toMatch(/text-\[(?:[0-9]|10)px\]/);
   expect(container.querySelector('details')).toBeNull();
 });
+
+it('tracks hosted reviews and cleanup without offering manual delivery actions', () => {
+  const pr = {
+    prNumber: 8,
+    prUrl: 'https://github.com/owner/web/pull/8',
+    branch: repo.branch,
+    baseBranch: repo.baseBranch,
+  };
+  const published = { ...repo, pr, status: 'succeeded', retryable: false };
+  const { rerender } = render(
+    <DeliveryStatus {...props} delivery={{ ...preview.delivery, githubPhase: 'publishing' }} />,
+  );
+  expect(screen.getByText('Provider unavailable')).toBeInTheDocument();
+  expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  rerender(
+    <DeliveryStatus
+      {...props}
+      delivery={{
+        status: 'succeeded',
+        githubPhase: 'tracking',
+        repositories: [{ ...published, draft: true, prState: 'open' }],
+      }}
+    />,
+  );
+  expect(screen.getByRole('link')).toHaveAttribute('href', pr.prUrl);
+  expect(screen.getByText(/is a draft/)).toBeInTheDocument();
+  rerender(
+    <DeliveryStatus
+      {...props}
+      delivery={{
+        status: 'succeeded',
+        githubPhase: 'tracking',
+        repositories: [{ ...published, prState: 'closed' }],
+      }}
+    />,
+  );
+  expect(screen.getByText(/Reopen the closed pull request/)).toBeInTheDocument();
+  rerender(
+    <DeliveryStatus
+      {...props}
+      delivery={{
+        status: 'succeeded',
+        githubPhase: 'complete',
+        issueSync: 'closed',
+        repositories: [
+          { ...published, prState: 'merged', cleanup: 'removed' },
+          { ...repo, repoId: 'owner/lib', status: 'no_change', cleanup: 'retained' },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByText(/source GitHub issue closed/)).toBeInTheDocument();
+  expect(screen.getByText(/was merged/)).toBeInTheDocument();
+  expect(screen.getByText('Generated branches removed.')).toBeInTheDocument();
+  expect(screen.getByText(/kept for safety/)).toBeInTheDocument();
+  expect(screen.queryByRole('button')).not.toBeInTheDocument();
+});

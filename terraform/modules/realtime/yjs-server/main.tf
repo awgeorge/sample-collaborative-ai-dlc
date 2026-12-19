@@ -59,6 +59,8 @@ locals {
     "yjs-server/package-lock.json",
     "yjs-server/*.js",
     "shared/space-permissions.js",
+    "shared/space-role-policy.js",
+    "shared/cedar-policy.js",
     "shared/space-membership.js",
     "shared/business-roles.js",
     "shared/business-role-catalog.json",

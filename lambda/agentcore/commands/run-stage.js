@@ -1062,6 +1062,7 @@ const runSensorsWithGraph = async ({
         sensorId: v.sensorId,
         kind: v.kind,
         severity: v.severity,
+        ...(v.plane ? { plane: v.plane, applicability: v.applicability } : {}),
         result: v.result,
         held: v.held,
         detail: v.detail,
@@ -2129,6 +2130,11 @@ const runStageAttempt = async (
     mcpEntry,
     openGraph = null,
     availableClis = [],
+    selectCli: selectStageCli = selectCli,
+    getDriver: stageDriver = getDriver,
+    createCliOutputSink: stageOutputSink = createCliOutputSink,
+    runStageCli = runChild,
+    cliTimeoutMs = 0,
     credentialBindings = [],
     missingCredentialBindings = [],
     env = process.env,
@@ -3022,7 +3028,7 @@ const runStageAttempt = async (
     }
     if (!cli || !priorSessionId || preAgentGate) {
       demotedResume = true;
-      cli ??= selectCli({ requested: requestedCli, availableClis });
+      cli ??= selectStageCli({ requested: requestedCli, availableClis });
       if (!cli) {
         return fail(
           stageInstanceId,
@@ -3076,7 +3082,7 @@ const runStageAttempt = async (
       if (recoveryFailure) return recoveryFailure;
     }
   } else {
-    cli = selectCli({ requested: requestedCli, availableClis });
+    cli = selectStageCli({ requested: requestedCli, availableClis });
     if (!cli) {
       const missingBinding =
         credentialBindingForCli(missingCredentialBindings, requestedCli) ??
@@ -3107,7 +3113,14 @@ const runStageAttempt = async (
   // env default; bare tier aliases (opus/sonnet) resolve to full region-prefixed
   // Bedrock ids. Resolved here (before the RUNNING write) so it's persisted on the
   // stage row + threaded to the MCP scope for read-time token pricing.
-  const model = resolveStageModel({ cliModels, tierModels, agentBlock, cli, env });
+  const model = resolveStageModel({
+    cliModels,
+    tierModels,
+    agentBlock,
+    cli,
+    env,
+    backend: deps.backend,
+  });
   const priorStageRow = await store.getStage(executionId, stageInstanceId).catch(() => null);
   const carriedCodeCommitRefs = carryCommitRefs(priorStageRow);
   if (priorStageRow?.aidlcRepoRef && aidlcRepoRef && priorStageRow.aidlcRepoRef !== aidlcRepoRef) {
@@ -3747,7 +3760,7 @@ const runStageAttempt = async (
   // 3. Build the invocation. A fresh run materializes the full workspace (prompt +
   // rules + knowledge); a resume only re-attaches the MCP config (the parked
   // conversation already holds the prompt) and feeds the human's answer.
-  const driver = getDriver(cli);
+  const driver = stageDriver(cli);
 
   // Custom MCP servers (two tier maps → merged per-CLI map). Authoritative order
   // (see mcp-secret-resolver.js): compute survivors (project overrides global by
@@ -4226,7 +4239,7 @@ const runStageAttempt = async (
   // Error events the JSON-output CLIs report on stdout (never agent text or
   // tool output), kept for failure classification next to the stderr tail.
   const reportedErrors = [];
-  const cliOutput = createCliOutputSink({
+  const cliOutput = stageOutputSink({
     cli,
     emit: emitCliOutput,
     onUsage: usage.onUsage,
@@ -4269,7 +4282,7 @@ const runStageAttempt = async (
     argc: invocation.args.length,
   });
   const spawnCli = () =>
-    runChild({
+    runStageCli({
       command: invocation.command,
       args: invocation.args,
       env: childEnv,
@@ -4283,6 +4296,8 @@ const runStageAttempt = async (
       // still tees stderr to the container log; the captured value is never
       // persisted verbatim.
       captureStderrTail: 16_384,
+      timeoutMs: cliTimeoutMs,
+      processGroup: cliTimeoutMs > 0,
       logContext: { executionId, stageInstanceId, intentId, projectId },
       onStdout: (chunk) => cliOutput.write(chunk),
       spawnFn,
@@ -5272,7 +5287,7 @@ const runStageAttempt = async (
           model,
           ...mcpKwargs,
         });
-        const repairSink = createCliOutputSink({
+        const repairSink = stageOutputSink({
           cli,
           emit: emitCliOutput,
           onUsage: usage.onUsage,
@@ -5281,7 +5296,7 @@ const runStageAttempt = async (
           claudeModel: model,
         });
         const spawnRepair = () =>
-          runChild({
+          runStageCli({
             command: repair.command,
             args: repair.args,
             env: { ...childEnv, ...repair.env },

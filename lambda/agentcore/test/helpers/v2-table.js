@@ -11,6 +11,9 @@ import {
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
 export const makeDdb = () => {
+  if (!process.env.DYNAMODB_LOCAL_ENDPOINT?.trim()) {
+    throw new Error('Set DYNAMODB_LOCAL_ENDPOINT before running process table tests');
+  }
   const client = new DynamoDBClient({
     endpoint: process.env.DYNAMODB_LOCAL_ENDPOINT,
     region: process.env.AWS_REGION || 'us-east-1',

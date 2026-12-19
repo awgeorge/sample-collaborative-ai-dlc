@@ -96,17 +96,22 @@ export function GateCard({
   // has none, and nothing would deliver the note, so it is not offered. Files
   // with an answer sit in the same block; a native intent takes none either.
   const offersNote = !isNativeIntent(detail?.intent);
+  const executionDisabled = Boolean(intentExecutionDisabledReason(detail?.intent));
   const readOnly =
-    spaceReadOnly || !permission.access?.decide || (supportsAttachments && upload.busy);
-  const cannotEdit = spaceReadOnly || !permission.access?.edit;
+    executionDisabled ||
+    spaceReadOnly ||
+    !permission.access?.decide ||
+    (supportsAttachments && upload.busy);
+  const cannotEdit = executionDisabled || spaceReadOnly || !permission.access?.edit;
   // Recovery: any writer may choose Retry on the engine's failed-unit
   // questions; every other option keeps its decision permission.
   const recoveryRetry = (option: string) =>
     option === 'retry' && gate.humanTaskId.startsWith('eg-') && !spaceReadOnly;
   const optionDisabled = (option: string) =>
-    ['override-and-approve', 'grant-autonomy', 'autonomous'].includes(option)
+    executionDisabled ||
+    (['override-and-approve', 'grant-autonomy', 'autonomous'].includes(option)
       ? role !== 'owner'
-      : readOnly && !recoveryRetry(option);
+      : readOnly && !recoveryRetry(option));
   const resolvedStageName = gate.stageInstanceId ? gateStageNameOf(gate.stageInstanceId) : null;
   const stageLabel =
     resolvedStageName && resolvedStageName !== gate.stageInstanceId
@@ -125,7 +130,9 @@ export function GateCard({
       intentId,
       humanTaskId: gate.humanTaskId,
       userName,
+      draftFeedback: cannotEdit ? undefined : gate.draftFeedback,
       enabled:
+        gate.kind !== 'validation' &&
         gate.status === 'pending' &&
         Array.isArray(gate.options) &&
         gate.options.some((opt) => typeof opt === 'string' && /^request-changes/i.test(opt)),
@@ -343,7 +350,11 @@ export function GateCard({
               {options.length > 0 ? (
                 options.map((opt) => (
                   <Button
-                    disabled={optionDisabled(opt) || (supportsAttachments && upload.busy)}
+                    disabled={
+                      optionDisabled(opt) ||
+                      (supportsAttachments && upload.busy) ||
+                      (gate.draftFeedback !== undefined && /^request-changes/i.test(opt) && !synced)
+                    }
                     key={opt}
                     size="sm"
                     variant={engineGateStatusFor(opt) === 'rejected' ? 'outline' : 'default'}
@@ -471,3 +482,4 @@ export function GateCard({
     </div>
   );
 }
+import { intentExecutionDisabledReason } from '@/lib/intentActions';

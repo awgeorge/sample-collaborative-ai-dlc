@@ -357,7 +357,9 @@ function IntentsView({
     setCancellingIntent(target.id);
     setCancelError(null);
     try {
-      await intentsService.cancel(projectId, target.id);
+      const version = target.hostedCopilot?.runVersion;
+      if (version) await intentsService.cancel(projectId, target.id, version);
+      else await intentsService.cancel(projectId, target.id);
       setConfirmCancelIntent(null);
       void queryClient.invalidateQueries({ queryKey: qk.intentDetail(projectId, target.id) });
       void queryClient.invalidateQueries({ queryKey: qk.projectIntents(projectId) });

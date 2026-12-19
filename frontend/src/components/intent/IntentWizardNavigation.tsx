@@ -6,6 +6,7 @@ import type { AgentCli } from '@/services/projects';
 interface Props {
   wizardStep: number;
   readOnly: boolean;
+  executionDisabledReason?: string;
   advancing: boolean;
   changingSource: boolean;
   starting: boolean;
@@ -18,7 +19,7 @@ interface Props {
   hasDescription: boolean;
   configurationPending: boolean;
   editingVersion: boolean;
-  selectedCli: AgentCli | null;
+  selectedCli: AgentCli | 'copilot' | null;
   native: boolean;
   scope: string | null;
   previewErrors: string[];
@@ -35,6 +36,7 @@ interface Props {
 export function IntentWizardNavigation({
   wizardStep,
   readOnly,
+  executionDisabledReason,
   advancing,
   changingSource,
   starting,
@@ -60,21 +62,24 @@ export function IntentWizardNavigation({
   onNext,
   onStart,
 }: Props) {
-  const hints = navigationHints({
-    wizardStep,
-    starting,
-    hasTitle,
-    hasDescription,
-    configurationPending,
-    native,
-    scope,
-    selectedCli,
-    draftReady,
-    draftSynced,
-    editingVersion,
-    languageRejected,
-    gitDirty,
-  });
+  const hints = [
+    ...(executionDisabledReason ? [executionDisabledReason] : []),
+    ...navigationHints({
+      wizardStep,
+      starting,
+      hasTitle,
+      hasDescription,
+      configurationPending,
+      native,
+      scope,
+      selectedCli,
+      draftReady,
+      draftSynced,
+      editingVersion,
+      languageRejected,
+      gitDirty,
+    }),
+  ];
   return (
     <div className="flex items-center justify-between gap-3 pt-2">
       {wizardStep === 1 && (
@@ -110,6 +115,7 @@ export function IntentWizardNavigation({
                 variant={wizardStep === 2 ? 'outline' : 'default'}
                 disabled={
                   readOnly ||
+                  (wizardStep >= 2 && Boolean(executionDisabledReason)) ||
                   starting ||
                   advancing ||
                   savingGit ||
@@ -137,6 +143,7 @@ export function IntentWizardNavigation({
                 onClick={onStart}
                 disabled={
                   readOnly ||
+                  Boolean(executionDisabledReason) ||
                   starting ||
                   advancing ||
                   savingGit ||

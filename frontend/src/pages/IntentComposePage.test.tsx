@@ -409,6 +409,115 @@ describe('IntentComposePage', () => {
     expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
   });
 
+  it.each([false, true])(
+    'reconciles incoming hosted draft files after authenticated PUT with a lost response %s',
+    async (lostResponse) => {
+      useProjectCache.mockReturnValue({
+        project: baseProject({ intentAttachmentUploads: true }),
+        loading: false,
+      });
+      get.mockResolvedValue(
+        draftIntent({ hostedCopilot: { model: 'approved-model' }, executionEnabled: true }),
+      );
+      const file = new File(['note'], 'brief.txt', { type: 'text/plain' });
+      const descriptor = { filename: file.name, size: file.size, mimeType: file.type };
+      const upload = {
+        ...descriptor,
+        attachmentId: 'a',
+        transport: 'application',
+        contentType: file.type,
+        fields: {},
+        url: '/projects/p1/intents/i1/attachments/a/content',
+      };
+      attachmentUploadUrls.mockResolvedValue({ uploads: [upload] });
+      const put = vi.spyOn(api, 'putBinary').mockImplementation(async () => {
+        attachments.mockResolvedValue({ attachments: [upload], attachmentRevision: 1 });
+        if (lostResponse) throw new Error('Interrupted response');
+      });
+      if (lostResponse) deleteAttachment.mockRejectedValueOnce(new ApiError(409, 'Stale revision'));
+      try {
+        renderPage(undefined, { wizardStep: 1, incomingFiles: [file] });
+        expect(await screen.findByTestId('attachment-list')).toHaveTextContent('brief.txt');
+        expect(attachmentUploadUrls).toHaveBeenCalledWith('p1', 'i1', [descriptor]);
+        expect(put).toHaveBeenCalledExactlyOnceWith(
+          upload.url,
+          file,
+          file.type,
+          expect.any(AbortSignal),
+        );
+        await waitFor(() => expect(screen.getByTestId('attachment-picker')).toBeEnabled());
+        expect(screen.queryByText(/Failed to upload/)).not.toBeInTheDocument();
+        if (lostResponse) expect(deleteAttachment).toHaveBeenCalledWith('p1', 'i1', 'a', 0);
+      } finally {
+        put.mockRestore();
+      }
+    },
+  );
+
+  it('imports hosted GitHub attachments by ID and offers retry and removal without manual uploads', async () => {
+    trackerAttachments
+      .mockReset()
+      .mockResolvedValue({ attachments: [{ id: 'asset', filename: 'notes.txt' }] });
+    const file = {
+      attachmentId: 'id',
+      filename: 'notes.txt',
+      size: 12,
+      mimeType: 'text/plain',
+      source: { attachmentId: 'asset' },
+    };
+    importTrackerAttachment
+      .mockReset()
+      .mockResolvedValueOnce({ status: 'failed', reason: 'Temporary failure' })
+      .mockImplementation(async () => {
+        attachments.mockResolvedValue({ attachments: [file], attachmentRevision: 1 });
+        return { status: 'imported', attachment: file };
+      });
+    get.mockResolvedValue(
+      draftIntent({
+        hostedCopilot: { model: 'approved-model' },
+        executionEnabled: true,
+        source: {
+          bindingId: 'github-issues-1',
+          provider: 'github-issues',
+          instance: null,
+          resourceId: '7',
+          resourceType: 'issue',
+          resourceUrl: 'https://github.com/team/app/issues/7',
+        },
+      }),
+    );
+    renderPage(undefined, { wizardStep: 1, importTrackerAttachments: true });
+    expect(await screen.findByText('Start from an issue')).toBeInTheDocument();
+    expect(await screen.findByText(/Temporary failure/)).toBeInTheDocument();
+    expect(screen.getByText(/extract text and tables from PDF, DOCX and XLSX/)).toBeVisible();
+    expect(screen.queryByTestId('attachment-picker')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry import' }));
+    expect(await screen.findByText('From source issue')).toBeInTheDocument();
+    expect(importTrackerAttachment).toHaveBeenCalledWith('p1', 'i1', 'asset');
+    attachments.mockResolvedValue({ attachments: [], attachmentRevision: 2 });
+    await userEvent.click(screen.getByRole('button', { name: 'Remove notes.txt' }));
+    await waitFor(() => expect(deleteAttachment).toHaveBeenCalledWith('p1', 'i1', 'id', 1));
+  });
+
+  it('starts a hosted draft with its approved model and the saved revision without selecting an AWS CLI', async () => {
+    get.mockResolvedValue(
+      draftIntent({ hostedCopilot: { model: 'approved-model' }, executionEnabled: true }),
+    );
+    draftEditState.mockResolvedValue({ status: 'DRAFT', draftRevision: 4 });
+    renderPage(undefined, { wizardStep: 2 });
+    expect(await screen.findByText('approved-model')).toBeInTheDocument();
+    expect(screen.queryByTestId('agent-cli-kiro')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit AI-DLC version' })).not.toBeInTheDocument();
+    const launch = screen.getByRole('button', { name: 'Start Intent' });
+    await waitFor(() => expect(launch).toBeEnabled());
+    await userEvent.click(launch);
+    await waitFor(() =>
+      expect(start).toHaveBeenCalledWith('p1', 'i1', { agentCli: 'copilot', ifDraftRevision: 4 }),
+    );
+    expect(flushDraft).toHaveBeenCalledOnce();
+    expect(await screen.findByTestId('intent-view')).toBeInTheDocument();
+  });
+
   it('keeps the created issue visible through the intent read and draft hydration', async () => {
     const createdIntent = draftIntent({
       title: 'Imported title',

@@ -1,3 +1,4 @@
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { Suspense } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
@@ -17,7 +18,14 @@ import { TRACKER_PROVIDERS } from './lib/trackerProviders';
 import { UnsavedChangesGuard } from './components/UnsavedChangesGuard';
 import { RouteFallback } from './components/RouteFallback';
 import { APP_ROUTES, type RouteEntry } from './routes/registry';
-import { AppShell, GitOAuthCallback, JiraCallback, SlackCallback, NotFound } from './routes/pages';
+import {
+  AppShell,
+  GitOAuthCallback,
+  JiraCallback,
+  CopilotAuthCallback,
+  SlackCallback,
+  NotFound,
+} from './routes/pages';
 // Side effect: starts the bounded prefetch scheduler.
 import './lib/prefetch';
 
@@ -58,6 +66,16 @@ function AppRouteTree() {
           {/* Public routes (no shell) */}
           <Route path="/login" element={<Login />} />
           <Route path="/auth/callback" element={<AuthCallback />} />
+          {import.meta.env.VITE_COPILOT_CONSENT_ENABLED === 'true' && (
+            <Route
+              path="/auth/copilot/callback"
+              element={
+                <ProtectedRoute>
+                  <CopilotAuthCallback />
+                </ProtectedRoute>
+              }
+            />
+          )}
           {/* Git provider OAuth callbacks (GitHub, GitLab) — same shape,
                   driven from the tracker registry. Jira differs (auth-gated +
                   its own component) so it stays a separate route below. */}
@@ -70,22 +88,26 @@ function AppRouteTree() {
               />
             ),
           )}
-          <Route
-            path="/slack/account/callback"
-            element={
-              <ProtectedRoute>
-                <SlackCallback personal />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/slack/callback"
-            element={
-              <ProtectedRoute requirePlatformAdmin>
-                <SlackCallback />
-              </ProtectedRoute>
-            }
-          />
+          {supportsNotifications() && (
+            <>
+              <Route
+                path="/slack/account/callback"
+                element={
+                  <ProtectedRoute>
+                    <SlackCallback personal />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/slack/callback"
+                element={
+                  <ProtectedRoute requirePlatformAdmin>
+                    <SlackCallback />
+                  </ProtectedRoute>
+                }
+              />
+            </>
+          )}
           <Route
             path={TRACKER_PROVIDERS['jira-cloud'].callbackPath}
             element={
@@ -143,7 +165,7 @@ const router = createBrowserRouter([
     path: '*',
     element: (
       <>
-        <PushNotifications />
+        {supportsNotifications() && <PushNotifications />}
         <AppRouteTree />
       </>
     ),

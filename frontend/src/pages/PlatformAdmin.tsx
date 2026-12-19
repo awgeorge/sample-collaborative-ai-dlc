@@ -15,6 +15,7 @@
 // setting: it is shown on every tab because the canonical hostname it reports
 // is what the OAuth callback URLs on two of them are built from.
 
+import { supportsNotifications } from '@/lib/notificationSupport';
 import { useSearchParams } from 'react-router';
 import { Bell, Bot, Boxes, ClipboardList, GitBranch, Milestone, Shield, Users } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -43,7 +44,7 @@ const TAB_IDS = [
   'aidlc-versions',
   'source-control',
   'trackers',
-  'notifications',
+  ...(supportsNotifications() ? ['notifications' as const] : []),
 ] as const;
 type TabId = (typeof TAB_IDS)[number];
 const DEFAULT_TAB: TabId = 'users';
@@ -103,9 +104,11 @@ export default function PlatformAdmin() {
             <TabsTrigger value="trackers" className="gap-1.5 px-3.5">
               <ClipboardList className="h-3.5 w-3.5" /> Trackers
             </TabsTrigger>
-            <TabsTrigger value="notifications" className="gap-1.5 px-3.5">
-              <Bell className="h-3.5 w-3.5" /> Notifications
-            </TabsTrigger>
+            {supportsNotifications() && (
+              <TabsTrigger value="notifications" className="gap-1.5 px-3.5">
+                <Bell className="h-3.5 w-3.5" /> Notifications
+              </TabsTrigger>
+            )}
           </TabsList>
 
           <TabsContent value="users" className="mt-5 space-y-6">
@@ -162,9 +165,11 @@ export default function PlatformAdmin() {
             />
           </TabsContent>
 
-          <TabsContent value="notifications" className="mt-5">
-            <NotificationsTab />
-          </TabsContent>
+          {supportsNotifications() && (
+            <TabsContent value="notifications" className="mt-5">
+              <NotificationsTab />
+            </TabsContent>
+          )}
         </Tabs>
       </div>
     </div>

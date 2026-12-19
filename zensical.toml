@@ -50,6 +50,8 @@ nav = [
     "development/local-frontend.md",
     "development/demo-deployment.md",
     "development/testing.md",
+    "development/azure-platform.md",
+    "development/intent-release-variables.md",
     "development/git-integration.md",
     "development/ci-runners.md",
     "development/ui-conventions.md",
