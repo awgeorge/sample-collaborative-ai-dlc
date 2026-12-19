@@ -193,7 +193,7 @@ export async function prepareAzureRelease(
     functions,
     ...(runtimeVersion
       ? { kind: 'intent', runtime_version: runtimeVersion, npm_approval_sha256: npmApproval }
-      : {}),
+      : { quorum_admission: 1 }),
   };
   const bytes = JSON.stringify(release, null, 2) + '\n';
   await writeFile(path.join(directory, 'release.json'), bytes, { flag: 'wx' });

@@ -59,7 +59,14 @@ function taskHub(env, host, clientId, expectedPartitions) {
 export function azureQuorumConfiguration(env = process.env) {
   if (env.AZURE_QUORUM_ENABLED === undefined || env.AZURE_QUORUM_ENABLED === 'false')
     return undefined;
-  return quorumModelConfiguration(env, quorumTaskHub(env));
+  const configuration = quorumModelConfiguration(env, quorumTaskHub(env));
+  const release = env.QUORUM_RELEASE_SHA256;
+  if (release !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(release))
+      throw new PlatformError('INVALID_QUORUM_RELEASE', 'Invalid Quorum release pin', 503);
+    configuration.profile.releaseSha256 = release;
+  }
+  return configuration;
 }
 
 // The API submits a PostgreSQL outbox entry. Only the private controller

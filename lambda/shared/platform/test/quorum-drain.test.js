@@ -101,3 +101,59 @@ it('stops verification on a missing view or a lost lock connection without recon
   });
   await transaction(pool, admitQuorumEdit);
 });
+
+it('keeps managed edits closed across lock loss and fences stale, missing and concurrent releases', async () => {
+  const sql = await readFile(
+    new URL('../../../../infra/azure/quorum-activation.sql', import.meta.url),
+    'utf8',
+  );
+  await pool.query(sql);
+  await pool.query(`INSERT INTO executions(execution_id,project_id,status,started_at,data) VALUES
+    ('live','project','DONE','past','{}'), ('archive','project','DONE','past','{"migration":{"historical":true}}')`);
+  const sha = 'a'.repeat(64);
+  const api = await createPostgresPlatform({
+    pool,
+    provider: 'local',
+    binding: platform.binding,
+    quorum: { route: 'b'.repeat(64), oauthClientId: 'consent', releaseSha256: sha },
+  });
+  const write = (pin, id = 'live') =>
+    transaction(pool, async (db) => {
+      await admitQuorumEdit(db, pin);
+      await db.query(
+        "INSERT INTO process_records(execution_id,record_key,data) VALUES ($1,'QEDIT#one','{}')",
+        [id],
+      );
+    });
+  const denied = { code: 'QUORUM_DRAINING' };
+  const manage = (work) => withQuorumDrain(pool, work, { writable: true });
+  await write(undefined, 'archive');
+  await expect(write(sha)).rejects.toMatchObject(denied);
+  await expect(api.verifyReadiness()).rejects.toMatchObject(denied);
+  await expect(
+    manage(async (_, inspect) => {
+      expect(await inspect()).toBeNull();
+      throw new Error('startup interrupted');
+    }),
+  ).rejects.toThrow('startup interrupted');
+  await expect(write(sha)).rejects.toMatchObject(denied);
+  await manage(async (_, inspect, setActive) => {
+    await setActive(null, sha);
+    expect(await inspect()).toBe(sha);
+    await expect(write(sha)).rejects.toMatchObject(denied);
+  });
+  await pool.query(sql);
+  expect((await api.verifyReadiness()).quorumReleaseSha256).toBe(sha);
+  await expect(write('b'.repeat(64))).rejects.toMatchObject(denied);
+  await expect(write(undefined)).rejects.toMatchObject({ code: 'AI503' });
+  await write(sha);
+  await expect(manage((_, inspect, setActive) => setActive(null, sha))).rejects.toThrow(
+    /admission/,
+  );
+  await manage((_, inspect, setActive) => setActive(sha, null));
+  await pool.query("UPDATE process_records SET data='{}' WHERE record_key='QEDIT#one'");
+  await pool.query('ALTER TABLE process_records DISABLE TRIGGER quorum_admission_guard');
+  await expect(manage((_, inspect, setActive) => setActive(null, sha))).rejects.toThrow(
+    /admission/,
+  );
+});

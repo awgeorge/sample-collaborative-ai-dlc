@@ -285,7 +285,7 @@ export function createQuorumEdits({
         );
       return transaction(pool, async (db) => {
         const editor = await lockEditor(db, scope, actor);
-        await admitQuorumEdit(db);
+        await admitQuorumEdit(db, quorum?.releaseSha256);
         const { meta } = editor;
         await checkEditWindow(db, meta, { editing: true });
         if (meta.intentId !== scope.intentId) throw conditionalFailure();

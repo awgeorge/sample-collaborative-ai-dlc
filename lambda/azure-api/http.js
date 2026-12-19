@@ -33,11 +33,12 @@ export function createAzureApi({
         });
       if (request.method === 'GET' && route === '/platform/readiness') {
         try {
-          const { intentReleaseSha256 } = await platform.verifyReadiness();
+          const { intentReleaseSha256, quorumReleaseSha256 } = await platform.verifyReadiness();
           return response(200, {
             provider: 'azure',
             ready: true,
             intentReleaseSha256,
+            quorumReleaseSha256,
             cloudQualified: false,
           });
         } catch {

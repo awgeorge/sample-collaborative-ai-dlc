@@ -50,6 +50,7 @@ test('scans a fresh isolated amd64 layout and binds the exact image and all thre
   });
   assert.ok(scanned);
   assert.ok(!existsSync(context));
+  assert.equal(candidate.quorum_admission, 1);
   assert.equal(candidate.worker_digest, image.manifest.digest);
   assert.equal(candidate.sha256, hash(readFileSync(path.join(directory, 'release.json'))));
   const verify = () => verifyQuorumRelease(directory, revision, candidate.sha256);

@@ -13,7 +13,10 @@ import { bootstrapFixture, principalFixture } from './helpers/azure-bootstrap.mj
 it('bootstraps the managed database and publishes a reviewed methodology with a separate insert-only login', async ({
   onTestFinished,
 }) => {
-  const { binding, args, bundleFile } = bootstrapFixture(onTestFinished);
+  const { binding, args, bundleFile, save } = bootstrapFixture(onTestFinished);
+  binding.quorum_activation = true;
+  binding.principals.quorum = randomUUID();
+  save();
   const auth = randomUUID();
   const url = new URL(process.env.PLATFORM_TEST_DATABASE);
   const local = () => createDatabase({ provider: 'local', connectionString: url.href });
@@ -99,10 +102,22 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
     ).toBe(true);
     const verifier = login(binding.prefix + '-intent-drain');
     const writer = login(publisher);
+    const quorumVerifier = login(binding.prefix + '-quorum-drain');
+    const control = login(binding.prefix + '-control');
     try {
       expect(
         (await verifier.query('SELECT guarded FROM intent_drain_status')).rows[0].guarded,
       ).toBe(true);
+      await quorumVerifier.query('UPDATE quorum_admission SET active_sha256=$1', ['a'.repeat(64)]);
+      expect(
+        (await control.query('SELECT active_sha256 FROM quorum_admission')).rows[0].active_sha256,
+      ).toBe('a'.repeat(64));
+      await expect(
+        control.query('UPDATE quorum_admission SET active_sha256=null'),
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(quorumVerifier.query('SELECT * FROM process_records')).rejects.toMatchObject({
+        code: '42501',
+      });
       await expect(verifier.query('SELECT * FROM process_records')).rejects.toMatchObject({
         code: '42501',
       });
@@ -117,6 +132,8 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
     } finally {
       await writer.end();
       await verifier.end();
+      await control.end();
+      await quorumVerifier.end();
     }
     const fixture = JSON.parse(
       await readFile(

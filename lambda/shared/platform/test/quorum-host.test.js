@@ -292,10 +292,18 @@ it('enables only an explicit private model origin and pins both the endpoint and
     QUORUM_MODEL_AUDIENCE: randomUUID(),
   };
   expect(azureQuorumConfiguration({})).toBeUndefined();
+  const releaseSha256 = '1'.repeat(64);
+  expect(
+    azureQuorumConfiguration({ ...env, QUORUM_RELEASE_SHA256: releaseSha256 }).profile,
+  ).toEqual({
+    ...azureQuorumConfiguration(env).profile,
+    releaseSha256,
+  });
   expect(azureQuorumConfiguration({ ...env, AZURE_QUORUM_ENABLED: 'false' })).toBeUndefined();
   for (const change of [
     { PLATFORM_PROVIDER: 'local' },
     { AZURE_QUORUM_ENABLED: 'yes' },
+    { QUORUM_RELEASE_SHA256: 'invalid' },
     { QUORUM_MODEL_ORIGIN: 'http://model.example.invalid' },
     { QUORUM_MODEL_ORIGIN: 'https://model.example.invalid/path?query' },
     { QUORUM_MODEL_ORIGIN: 'https://user@model.example.invalid' },

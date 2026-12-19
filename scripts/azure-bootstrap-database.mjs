@@ -30,6 +30,7 @@ export function checkBootstrapBinding(binding) {
     'admin',
     'publisher',
     'principals',
+    'quorum_activation',
   ]);
   const { prefix, admin, publisher, principals } = binding;
   requireFields(admin, ['name', 'client_id', 'object_id']);
@@ -50,6 +51,8 @@ export function checkBootstrapBinding(binding) {
     admin.name.trim() !== admin.name ||
     ids.some((id) => typeof id !== 'string' || !uuid.test(id)) ||
     new Set(ids.map((id) => id.toLowerCase())).size !== ids.length ||
+    (binding.quorum_activation !== undefined &&
+      (binding.quorum_activation !== true || !principals['quorum-drain'] || !principals.quorum)) ||
     !principals.control ||
     !principals.broker ||
     ['seed', ...services].some((role) => admin.name.toLowerCase() === prefix + '-' + role)
@@ -90,14 +93,22 @@ function databaseGrants(binding) {
   }
   if (binding.principals['quorum-drain'])
     grant('quorum-drain', 'SELECT ON public.quorum_drain_status');
+  if (binding.quorum_activation) {
+    grant(
+      'quorum-drain',
+      'SELECT (active_sha256), UPDATE (active_sha256) ON public.quorum_admission',
+    );
+    grant('control', 'SELECT (active_sha256) ON public.quorum_admission');
+  }
   return grants;
 }
 
 export async function databasePlan(binding) {
   const schema = await reviewDatabaseSchema();
   const guards = [];
-  for (const name of ['intent-drain', 'quorum-drain']) {
-    if (!binding.principals[name]) continue;
+  const scripts = ['intent-drain', 'quorum-drain'].filter((name) => binding.principals[name]);
+  if (binding.quorum_activation) scripts.push('quorum-activation');
+  for (const name of scripts) {
     const sql = await readFile(new URL(`../infra/azure/${name}.sql`, import.meta.url), 'utf8');
     // The standalone admission script owns its transaction. Here both
     // guards and their grants share a single transaction.

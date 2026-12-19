@@ -1,3 +1,4 @@
+import { admitQuorumEdit } from './quorum-drain.js';
 import { requireActiveIntentRelease } from './intent-drain.js';
 import { createDatabase, transaction, verifyDatabase } from './database.js';
 import { createPostgresExecutionRepository } from './execution.js';
@@ -118,7 +119,11 @@ export async function createPostgresPlatform({
         await db.query('SET TRANSACTION READ ONLY');
         await verifyDatabase(db);
         if (intentLaunch) await requireActiveIntentRelease(db, intentLaunch.releaseSha256);
-        return { intentReleaseSha256: intentLaunch?.releaseSha256 ?? null };
+        if (quorum?.releaseSha256) await admitQuorumEdit(db, quorum.releaseSha256);
+        return {
+          intentReleaseSha256: intentLaunch?.releaseSha256 ?? null,
+          quorumReleaseSha256: quorum?.releaseSha256,
+        };
       });
     },
     capabilities: Object.freeze([
