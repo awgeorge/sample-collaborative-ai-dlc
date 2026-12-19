@@ -4,6 +4,7 @@ import path from 'node:path';
 import { mockRegistry, mockJournal } from './helpers/azure-release.mjs';
 import test from 'node:test';
 import { preflightAzure } from '../azure-preflight.mjs';
+import { smokeAzure } from '../azure-smoke.mjs';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
 import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
@@ -2071,4 +2072,47 @@ test('offline Quorum readiness validates the retained worker and backend without
   env.QUORUM_RESTORE_TFVARS = JSON.stringify(variables);
   await assert.rejects(run('restore'), /deployment settings/);
   assert.deepEqual(state.commands, []);
+});
+
+test('Quorum smoke verifies the anchored current stopped release without restoring or deploying', async (t) => {
+  const first = await candidate(t);
+  const receipt = await publishQuorumRelease(first.apps);
+  const { options, state } = guardedDeployment(first, first, 'recover');
+  const { binding } = options;
+  const env = {
+    ...options.env,
+    QUORUM_RELEASE_BINDING: JSON.stringify(binding),
+    QUORUM_APPROVED_SHA256: receipt.sha256,
+    QUORUM_CANDIDATE_REVISION: receipt.revision,
+    QUORUM_JOURNAL_ANCHOR: JSON.stringify(receipt.journal_anchor),
+    AZURE_TENANT_ID: binding.tenant_id,
+    AZURE_CLIENT_ID: binding.client_id,
+    AZURE_SUBSCRIPTION_ID: binding.subscription_id,
+  };
+  const run = (overrides) =>
+    smokeAzure(['quorum', 'stopped', options.directory, '--live'], {
+      ...options,
+      env: { ...env, ...overrides },
+    });
+  const before = first.journal.version;
+  const calls = first.calls.length;
+  await assert.rejects(run({ QUORUM_JOURNAL_ANCHOR: '' }), /release settings/);
+  await assert.rejects(run({ QUORUM_APPROVED_SHA256: hash('stale') }), /candidate and routes/);
+  assert.equal(first.calls.length, calls);
+  const result = await run();
+  assert.equal(result.queuesChecked, 5);
+  assert.equal(result.verified, true);
+  assert.equal(result.cloudQualified, false);
+  state.counts.edits = 1;
+  await assert.rejects(run(), /stopped Quorum sites and drain/);
+  state.counts.edits = 0;
+  state.hub = 'UnapprovedHub';
+  await assert.rejects(run(), /stopped Quorum sites and drain/);
+  assert.equal(first.journal.version, before);
+  state.hub = undefined;
+  first.journal.appendLinked(first.journal.state);
+  await assert.rejects(run(), /current Quorum journal/);
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.uploads, []);
+  assert.deepEqual(first.remote.writes, []);
 });

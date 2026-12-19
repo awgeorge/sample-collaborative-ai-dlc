@@ -1,3 +1,4 @@
+import { smokeRelease } from './azure-release-smoke.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAzureBlobStore } from '../lambda/shared/platform/azure/blob.js';
@@ -9,6 +10,8 @@ import { operatorDatabase, seedUser, verifySeedAccess } from './azure-bootstrap-
 import { federatedCredential, verifyReleaseIdentity } from './azure-release-identity.mjs';
 
 const usage = `npm run azure:smoke -- seed --binding bootstrap.json --file reviewed-bundle.json --live
+npm run azure:smoke -- intent <stopped|active> <candidate-directory> --live
+npm run azure:smoke -- quorum stopped <candidate-directory> --live
 Requires explicit --live. Use azure:preflight for offline checks.`;
 
 async function seedSmoke(
@@ -21,12 +24,13 @@ async function seedSmoke(
     openBlobs = createAzureBlobStore,
   },
 ) {
-  const { receipt, expected, identity } = await check('seed approval', async () => {
+  const approval = await check('seed approval', async () => {
     const { receipt, bundle } = await planAzureBootstrap('seed', values);
     const identity = approvedBootstrapIdentity(receipt, env);
     verifyReleaseIdentity(identity, env);
     return { receipt, identity, expected: validateReleaseBundle(bundle) };
   });
+  const { receipt, expected, identity } = approval;
   const { binding, blob_endpoint, container } = receipt.target;
   const credential = await check('publisher identity', () => authenticate(identity, env));
   const pool = connect(binding, credential, seedUser(binding), 'aidlc');
@@ -98,10 +102,19 @@ export async function smokeAzure(args, { env = process.env, ...services } = {}) 
         file: { type: 'string' },
       },
     });
-    const [stage] = positionals;
-    if (positionals.length !== 1 || !values.live) throw new Error();
+    const [stage, state, directory] = positionals;
+    if (!values.live) throw new Error();
     let evidence;
-    if (stage === 'seed' && values.binding && values.file) {
+    if (
+      (stage === 'intent' || stage === 'quorum') &&
+      positionals.length === 3 &&
+      directory &&
+      !Object.hasOwn(values, 'binding') &&
+      !Object.hasOwn(values, 'file') &&
+      (state === 'stopped' || (stage === 'intent' && state === 'active'))
+    ) {
+      evidence = await smokeRelease(stage, state, directory, check, { env, ...services });
+    } else if (stage === 'seed' && positionals.length === 1 && values.binding && values.file) {
       evidence = await seedSmoke(values, check, { env, ...services });
     } else throw new Error();
     return { stage, checks, ...evidence, verified: true, cloudQualified: false };

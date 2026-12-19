@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { preflightAzure } from '../azure-preflight.mjs';
+import { smokeAzure } from '../azure-smoke.mjs';
 import { intentRouteHash, publishIntentRelease } from '../publish-intent-release.mjs';
 import { intentFunctionTargets as targets } from '../package-azure-functions.mjs';
 import { fixture, group, operation } from './helpers/azure-functions-deployment.mjs';
@@ -1087,4 +1088,48 @@ test('offline maintenance checks historical candidates and permits artifact-free
   env.INTENT_RELEASE_FROM = hash('stale');
   await assert.rejects(run('drain'), /deployment settings/);
   assert.deepEqual(writes, []);
+});
+
+test('intent smoke requires the exact admission, peer and dashboard state without changing it', async (t) => {
+  const { first, initial, stage, state, writes, faults, journal } = await hosted(t, true, true);
+  const { apps } = first;
+  const { binding } = apps;
+  const env = {
+    ...apps.env,
+    INTENT_RELEASE_BINDING: JSON.stringify(binding),
+    INTENT_APPROVED_SHA256: initial.sha256,
+    INTENT_CANDIDATE_REVISION: apps.revision,
+    INTENT_RELEASE_FROM: initial.sha256,
+    INTENT_JOURNAL_ANCHOR: JSON.stringify(initial.journal_anchor),
+    AZURE_TENANT_ID: binding.tenant_id,
+    AZURE_CLIENT_ID: binding.client_id,
+    AZURE_SUBSCRIPTION_ID: binding.subscription_id,
+  };
+  const run = (expected) =>
+    smokeAzure(['intent', expected, apps.directory, '--live'], { ...apps, env });
+  const before = journal.version;
+  assert.equal((await run('stopped')).verified, true);
+  await assert.rejects(run('activate'), /Requires explicit/);
+  await assert.rejects(run('active'), /admission and host state/);
+  assert.deepEqual(writes, []);
+  assert.equal(state.row.active, null);
+  await stage(first, 'activate');
+  const changes = writes.length;
+  await assert.rejects(run('active'), /admission and host state/);
+  faults.liveApi = true;
+  await assert.rejects(run('stopped'), /admission and host state/);
+  const receipt = await run('active');
+  assert.equal(receipt.queuesChecked, 7);
+  assert.equal(receipt.sha256, initial.sha256);
+  assert.equal(receipt.cloudQualified, false);
+  state.depth = 1;
+  await assert.rejects(run('active'), /intent readiness/);
+  state.depth = 0;
+  faults.duringScan = () => {
+    faults.liveApi = false;
+  };
+  await assert.rejects(run('active'), /admission and host state/);
+  assert.equal(writes.length, changes);
+  assert.equal(journal.version, before);
+  assert.equal(state.row.active, initial.sha256);
 });

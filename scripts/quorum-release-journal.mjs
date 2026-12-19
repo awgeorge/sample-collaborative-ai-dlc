@@ -524,6 +524,25 @@ async function reconcileRollback(journal, target, from, pins) {
   };
 }
 
+// Unlike a rollback preview, a post-deployment check addresses only the
+// committed head. Never return a journal writer or a recovery plan.
+export async function currentQuorumRelease({
+  binding,
+  credential,
+  journalTransport,
+  anchor,
+  target,
+}) {
+  const journal = await openJournal(binding, credential, journalTransport, anchor, false);
+  const { current, pending } = journal.state;
+  if (!anchor || pending || !current?.pool_settings || !matches(current, target))
+    throw new Error('Expected the committed Quorum release');
+  const receipt = await journal.receipt(current);
+  if (!isDeepStrictEqual(receipt.journal_anchor, anchor))
+    throw new Error('Expected the current Quorum journal anchor');
+  return { operations: current.operations, verifyVersion: journal.verifyVersion };
+}
+
 export const planApplicationRelease = (options) => planRelease(options, false);
 // Intent rollback uses only the verified predecessor. The lifecycle stage
 // is read-only and can only address a fully committed current candidate.

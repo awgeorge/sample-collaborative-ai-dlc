@@ -280,7 +280,12 @@ export async function deployAzureFunctions({
     // before probing the hub, then recheck it after each drain scan.
     await verifyRoutes();
   }
-  if (preview) throw new Error('Expected a Quorum restoration preview');
+  // A smoke check must supply a complete successful history. Always
+  // return or throw before the first possible OneDeploy submission.
+  if (preview) {
+    if (!completed || restorePool) throw new Error('Expected a Quorum restoration preview');
+    return verifyDrainedSites();
+  }
   for (const site of sites.slice(operations.length)) {
     await verifyInventory?.();
     const { target } = site;

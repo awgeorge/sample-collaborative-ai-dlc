@@ -95,6 +95,7 @@ export function intentSiteControls({
       throw new Error('Dashboard launch profile does not match the intent release');
     // Exercise the same parser used at cold start, including hub separation.
     azureIntentLaunchConfiguration(live, request.credential);
+    return state === 'Running';
   }
 
   async function inspect(site, polling = false) {
@@ -249,7 +250,15 @@ export async function manageIntentSites({ stage, from, controls, plan, drain, ve
     await controls.verifyOperations(plan.supersede ?? plan.resume ?? [], true);
   else await controls.verifyOperations(plan.resume);
   if (stage !== 'drain') await controls.verifyDashboard(stage !== 'rollback' && active !== null);
-  if (stage === 'readiness') return { ready: true, drain: await guard(active) };
+  if (stage === 'readiness') {
+    const drainEvidence = await guard(active);
+    // A long drain scan can outlive an independent host or API transition.
+    const running = active !== null;
+    await controls.verifySites(running);
+    const dashboardRunning = await controls.verifyDashboard(running);
+    await plan.verifyVersion();
+    return { ready: true, active: running, dashboardRunning, drain: drainEvidence };
+  }
   if (stage === 'activate') {
     if (active === from) {
       await controls.verifySites(true);
