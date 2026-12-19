@@ -16,7 +16,7 @@ import {
 import { createAzureRealtimePublisher } from '../../lambda/shared/platform/azure/realtime.js';
 import { publishApplicationEvents } from '../../lambda/shared/platform/application-events.js';
 import { qualifyAzure } from '../azure-qualification.mjs';
-import { qualification } from './helpers/azure-dashboard.mjs';
+import { deploymentEvidence, qualification } from './helpers/azure-dashboard.mjs';
 
 // Use the real API, membership resolver, outbox and document service. Only
 // the managed PubSub service and public HTTPS ingress are simulated here.
@@ -114,9 +114,17 @@ async function deployment() {
 }
 
 it('qualifies three Entra identities and both transports with no execution or sensitive receipt data', async () => {
-  const { run, requests, owner, state, scope, stored, eventUrl } = await deployment();
+  const { run, requests, owner, state, scope, stored, eventUrl, fixture } = await deployment();
+  deploymentEvidence(fixture);
   const receipt = await run();
-  expect(receipt).toMatchObject({ verified: true, cloudQualified: false, assetsVerified: 3 });
+  expect(receipt).toMatchObject({
+    stage: 'deployment',
+    evidenceSha256: fixture.env.AZURE_DEPLOYMENT_EVIDENCE_SHA256,
+    seedSha256: fixture.env.AZURE_BOOTSTRAP_APPROVED_SHA256,
+    verified: true,
+    cloudQualified: false,
+    assetsVerified: 3,
+  });
   expect(receipt.checks).toContain('viewer redaction readback');
   for (const value of [
     scope.projectId,

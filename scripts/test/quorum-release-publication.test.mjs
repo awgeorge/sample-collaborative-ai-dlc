@@ -1,3 +1,4 @@
+import { deploymentDigest, quorumDashboardDigest } from '../azure-deployment-evidence.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -2157,7 +2158,7 @@ async function managedDeployment(t, { managed = true, egress = true } = {}) {
 }
 
 test('Quorum activates peers before the API, verifies active sites without writes and drains in reverse', async (t) => {
-  const { first, state, receipt, run, smoke, preview } = await managedDeployment(t);
+  const { first, options, state, receipt, run, smoke, preview } = await managedDeployment(t);
   const before = first.journal.version;
   for (const stage of ['activate', 'deactivate', 'smoke-active', 'smoke-stopped'])
     assert.ok((await preview(stage)).offline);
@@ -2179,6 +2180,15 @@ test('Quorum activates peers before the API, verifies active sites without write
   await run('activate');
   const result = await smoke('active', { QUORUM_ACTIVATION_ENABLED: '' });
   assert.ok(result.verified);
+  assert.equal(result.deploymentSha256, deploymentDigest(options.binding));
+  assert.equal(
+    result.dashboardRouteSha256,
+    quorumDashboardDigest(
+      'aidlctest-api.region.azurewebsites.net',
+      'aidlctest-broker.region.azurewebsites.net',
+    ),
+  );
+  assert.ok(Number.isFinite(Date.parse(result.verifiedAt)));
   assert.equal(result.queuesChecked, 5);
   assert.equal(result.sha256, receipt.sha256);
   await assert.rejects(smoke('stopped'), /stopped Quorum/);

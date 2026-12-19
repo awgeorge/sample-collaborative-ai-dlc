@@ -68,7 +68,12 @@ export async function readDashboardApproval(file, env) {
     )
   )
     throw new Error('Invalid dashboard deployment');
-  return { frontend: config.frontend, assets: files, sha256: receipt.sha256 };
+  return {
+    frontend: config.frontend,
+    routes: receipt.value.binding.routes,
+    assets: files,
+    sha256: receipt.sha256,
+  };
 }
 
 function validAssetType(name, headers) {

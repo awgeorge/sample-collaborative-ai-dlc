@@ -1,3 +1,4 @@
+import { quorumDashboardDigest } from './azure-deployment-evidence.mjs';
 import {
   drainTarget,
   federatedCredential,
@@ -207,6 +208,14 @@ async function currentDeployment(
       ),
   );
   await check('stable Quorum journal', verifyVersion);
+  if (stage === 'smoke-active')
+    return {
+      ...evidence,
+      dashboardRouteSha256: quorumDashboardDigest(
+        pins.sites['azure-api'].hostname,
+        pins.sites['azure-broker'].hostname,
+      ),
+    };
   return evidence;
 }
 

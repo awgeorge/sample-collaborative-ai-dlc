@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, unlinkSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { qualifyAzure } from '../azure-qualification.mjs';
-import { qualification } from './helpers/azure-dashboard.mjs';
+import { deploymentEvidence, qualification } from './helpers/azure-dashboard.mjs';
 
 test('offline qualification pins the target without reading credentials, contacting a host or claiming live success', async (t) => {
   const { args, env, requests, fetcher, scope, tokenFile } = qualification(t);
@@ -80,4 +80,64 @@ test('requires the exact active deployment and connected owner before exercising
   state.status = 'revoked';
   await assert.rejects(run(), /owner Copilot consent/);
   assert.ok(!requests.some((url) => url.endsWith('/auth/me')));
+});
+
+test('deployment mode binds the seed and each active host to one subscription and approved application', async (t) => {
+  const fixture = qualification(t);
+  const { args, env, fetcher, requests, approve, scope } = fixture;
+  const { evidence, seal } = deploymentEvidence(fixture);
+  const run = () => qualifyAzure(args, { env, fetcher });
+  const result = await run();
+  assert.equal(result.stage, 'deployment');
+  assert.equal(result.verified, false);
+  assert.equal(result.evidenceSha256, env.AZURE_DEPLOYMENT_EVIDENCE_SHA256);
+  assert.equal(result.seedSha256, env.AZURE_BOOTSTRAP_APPROVED_SHA256);
+  assert.equal(result.deploymentSha256, evidence.intent.deploymentSha256);
+  await assert.rejects(qualifyAzure(args.slice(0, -2), { env, fetcher }), /--deployment/);
+  const subscription = env.AZURE_SUBSCRIPTION_ID;
+  env.AZURE_SUBSCRIPTION_ID = randomUUID();
+  await assert.rejects(run(), /host evidence/);
+  env.AZURE_SUBSCRIPTION_ID = subscription;
+  delete env.QUORUM_APPROVED_SHA256;
+  delete scope.quorumReleaseSha256;
+  approve();
+  await assert.rejects(run(), /host evidence/);
+  seal({ seed: evidence.seed, intent: evidence.intent });
+  assert.equal((await run()).stage, 'deployment');
+  assert.deepEqual(requests, []);
+});
+
+test('rejects stale, mismatched or incomplete evidence before reading tokens or changing the draft', async (t) => {
+  const fixture = qualification(t);
+  const { args, env, fetcher, requests, tokenFile } = fixture;
+  unlinkSync(tokenFile);
+  const { evidence, seal } = deploymentEvidence(fixture);
+  const run = () => qualifyAzure([...args, '--live'], { env, fetcher });
+  delete env.AZURE_DEPLOYMENT_EVIDENCE_SHA256;
+  await assert.rejects(run(), /host evidence/);
+  env.AZURE_DEPLOYMENT_EVIDENCE_SHA256 = '1'.repeat(64);
+  await assert.rejects(run(), /host evidence/);
+  seal({ intent: evidence.intent, seed: evidence.seed });
+  await assert.rejects(run(), /host evidence/);
+  for (const [stage, patch] of [
+    ['seed', { objectsVerified: 0 }],
+    ['seed', { verifiedAt: new Date(Date.now() - 3600000).toISOString() }],
+    ['intent', { verifiedAt: new Date(Date.now() + 3600000).toISOString() }],
+    ['intent', { state: 'stopped' }],
+    ['intent', { verified: false }],
+    ['intent', { checks: ['release settings'] }],
+    ['intent', { dashboardRouteSha256: '0'.repeat(64) }],
+    ['intent', { queuesChecked: 0 }],
+    ['quorum', { dashboardRouteSha256: evidence.intent.dashboardRouteSha256 }],
+    ['quorum', { deploymentSha256: '0'.repeat(64) }],
+    ['quorum', { sha256: evidence.intent.sha256 }],
+    ['quorum', { revision: undefined }],
+    ['quorum', { stage: 'intent' }],
+  ]) {
+    seal({ ...evidence, [stage]: { ...evidence[stage], ...patch } });
+    await assert.rejects(run(), /host evidence/);
+  }
+  seal();
+  await assert.rejects(run(), /delegated API tokens/);
+  assert.deepEqual(requests, []);
 });

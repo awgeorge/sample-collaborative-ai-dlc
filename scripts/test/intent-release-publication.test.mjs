@@ -1,3 +1,4 @@
+import { deploymentDigest, intentDashboardDigest } from '../azure-deployment-evidence.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -1132,6 +1133,12 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
   await assert.rejects(run('stopped'), /admission and host state/);
   const receipt = await run('active');
   assert.equal(receipt.queuesChecked, 7);
+  assert.equal(receipt.deploymentSha256, deploymentDigest(binding));
+  assert.equal(
+    receipt.dashboardRouteSha256,
+    intentDashboardDigest('https://app.example.org', 'api://' + id(6) + '/access'),
+  );
+  assert.ok(Number.isFinite(Date.parse(receipt.verifiedAt)));
   assert.equal(receipt.sha256, initial.sha256);
   assert.equal(receipt.cloudQualified, false);
   state.depth = 1;

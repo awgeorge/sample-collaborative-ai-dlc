@@ -1,3 +1,8 @@
+import {
+  deploymentDigest,
+  intentDashboardDigest,
+  quorumDashboardDigest,
+} from '../../azure-deployment-evidence.mjs';
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -194,4 +199,59 @@ export function qualification(t, options = {}) {
     writeFileSync(target, 'fixture.' + payload + '.signature', { mode: 0o600 });
   }
   return { ...fixture, scope, approve, args: ['--binding', file, '--file', input] };
+}
+
+export function deploymentEvidence({ env, receipt, file, args }) {
+  env.AZURE_BOOTSTRAP_APPROVED_SHA256 = sha('seed');
+  env.AZURE_SUBSCRIPTION_ID = randomUUID();
+  const deploymentSha256 = deploymentDigest({
+    tenant_id: env.AZURE_TENANT_ID,
+    subscription_id: env.AZURE_SUBSCRIPTION_ID,
+    prefix: 'aidlctest',
+  });
+  const checked = {
+    verifiedAt: new Date().toISOString(),
+    deploymentSha256,
+    verified: true,
+    cloudQualified: false,
+  };
+  const active = { ...checked, revision: 'a'.repeat(40), state: 'active', queuesChecked: 5 };
+  const evidence = {
+    seed: {
+      ...checked,
+      stage: 'seed',
+      checks: ['methodology blobs'],
+      sha256: env.AZURE_BOOTSTRAP_APPROVED_SHA256,
+      objectsVerified: 5,
+    },
+    intent: {
+      ...active,
+      stage: 'intent',
+      checks: ['intent admission and host state'],
+      sha256: env.INTENT_APPROVED_SHA256,
+      dashboardRouteSha256: intentDashboardDigest(
+        origin,
+        receipt.binding.frontend.VITE_ENTRA_API_SCOPE,
+      ),
+    },
+    quorum: {
+      ...active,
+      stage: 'quorum',
+      checks: ['stable Quorum journal'],
+      sha256: env.QUORUM_APPROVED_SHA256,
+      dashboardRouteSha256: quorumDashboardDigest(
+        'aidlctest-api.region.azurewebsites.net',
+        'aidlctest-broker.region.azurewebsites.net',
+      ),
+    },
+  };
+  const target = path.join(path.dirname(file), 'evidence.json');
+  args.push('--deployment', target);
+  function seal(input = evidence) {
+    const bytes = JSON.stringify(input);
+    writeFileSync(target, bytes);
+    env.AZURE_DEPLOYMENT_EVIDENCE_SHA256 = sha(bytes);
+  }
+  seal();
+  return { evidence, seal };
 }

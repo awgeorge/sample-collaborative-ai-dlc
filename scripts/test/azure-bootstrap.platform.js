@@ -1,3 +1,4 @@
+import { deploymentDigest } from '../azure-deployment-evidence.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { BlobServiceClient } from '@azure/storage-blob';
@@ -201,6 +202,8 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
       verified: true,
       cloudQualified: false,
       objectsVerified: bundle.objects.length + 2,
+      deploymentSha256: deploymentDigest(binding),
+      verifiedAt: expect.stringMatching(/Z$/),
     });
     expect(uploads).toBe(before);
     const last = bundle.objects.at(-1).key;

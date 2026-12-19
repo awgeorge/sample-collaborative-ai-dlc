@@ -1,3 +1,4 @@
+import { deploymentDigest } from './azure-deployment-evidence.mjs';
 import { smokeDashboard } from './azure-dashboard-smoke.mjs';
 import { smokeRelease } from './azure-release-smoke.mjs';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +79,11 @@ async function seedSmoke(
   } finally {
     await pool.end();
   }
-  return { sha256: receipt.sha256, objectsVerified: objects.size + 2 };
+  return {
+    deploymentSha256: deploymentDigest(binding),
+    sha256: receipt.sha256,
+    objectsVerified: objects.size + 2,
+  };
 }
 
 class SmokeError extends Error {}
@@ -126,7 +131,14 @@ export async function smokeAzure(args, { env = process.env, ...services } = {}) 
     } else if (stage === 'seed' && positionals.length === 1 && values.binding && values.file) {
       evidence = await seedSmoke(values, check, { env, ...services });
     } else throw new Error();
-    return { stage, checks, ...evidence, verified: true, cloudQualified: false };
+    return {
+      stage,
+      checks,
+      ...evidence,
+      verifiedAt: new Date().toISOString(),
+      verified: true,
+      cloudQualified: false,
+    };
   } catch {
     throw new SmokeError(
       current === 'arguments' ? usage : 'Azure smoke check failed at ' + current,

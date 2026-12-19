@@ -1,3 +1,4 @@
+import { deploymentDigest, intentDashboardDigest } from './azure-deployment-evidence.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { verifyReleaseIdentity } from './azure-release-identity.mjs';
 import { approvedAnchor } from './quorum-release-journal.mjs';
@@ -51,7 +52,18 @@ export async function smokeRelease(name, state, directory, check, services) {
   } else {
     drain = await smokeQuorumDeployment({ ...input, state }, check, services);
   }
+  const dashboard = input.binding.dashboard;
+  const dashboardRouteSha256 =
+    name === 'quorum'
+      ? drain.dashboardRouteSha256
+      : dashboard &&
+        intentDashboardDigest(
+          dashboard.APPLICATION_ORIGIN,
+          `api://${dashboard.ENTRA_API_AUDIENCE}/${dashboard.ENTRA_API_SCOPE}`,
+        );
   return {
+    deploymentSha256: deploymentDigest(input.binding),
+    ...(dashboardRouteSha256 && { dashboardRouteSha256 }),
     state,
     sha256: input.approvedHash,
     revision: input.revision,

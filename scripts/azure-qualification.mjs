@@ -1,3 +1,4 @@
+import { readDeploymentEvidence } from './azure-deployment-evidence.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
@@ -10,7 +11,7 @@ import {
 import { readPlatformJsonFile } from './platform-json.mjs';
 import { exerciseRealtime } from './azure-qualification-realtime.mjs';
 
-const usage = `npm run azure:qualify -- --binding smoke.json --file qualification.json [--live]
+const usage = `npm run azure:qualify -- --binding smoke.json --file qualification.json [--deployment evidence.json] [--live]
 Offline by default. --live exercises an approved disposable draft and posts and redacts a test message.`;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const identities = ['ownerUserId', 'viewerUserId', 'outsiderUserId'];
@@ -118,19 +119,32 @@ export async function qualifyAzure(args, { env = process.env, fetcher, connect, 
       args,
       options: {
         file: { type: 'string' },
+        deployment: { type: 'string' },
         binding: { type: 'string' },
         live: { type: 'boolean' },
       },
     }));
-    if (!values.file || !values.binding) throw new Error();
+    if (
+      !values.file ||
+      !values.binding ||
+      values.deployment === '' ||
+      (env.AZURE_DEPLOYMENT_EVIDENCE_SHA256 !== undefined && !values.deployment)
+    )
+      throw new Error();
   } catch {
     throw new QualificationError(usage);
   }
   const { approval, scope, sha256 } = await check('tenant and release approvals', () =>
     plan(values, env),
   );
+  const deployment =
+    values.deployment &&
+    (await check('seed and active host evidence', () =>
+      readDeploymentEvidence(values, approval, env),
+    ));
   const evidence = {
-    stage: 'qualification',
+    stage: deployment ? 'deployment' : 'qualification',
+    ...deployment,
     qualificationSha256: sha256,
     dashboardSha256: approval.sha256,
     intentReleaseSha256: scope.intentReleaseSha256,
@@ -201,8 +215,14 @@ export async function qualifyAzure(args, { env = process.env, fetcher, connect, 
   await check('unchanged draft and active releases', async () => {
     if (revision !== (await inspect(owner, scope, 'owner'))) throw new Error('Draft changed');
     await verifyActiveRelease(owner, env, true);
+    if (deployment && Date.now() >= deployment.validUntil) throw new Error('Expired evidence');
   });
-  return { ...evidence, assetsVerified: dashboard.assetsVerified, verified: true };
+  return {
+    ...evidence,
+    verifiedAt: new Date().toISOString(),
+    assetsVerified: dashboard.assetsVerified,
+    verified: true,
+  };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
