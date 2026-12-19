@@ -978,3 +978,60 @@ run "reject_invalid_trace_sample_ratio" {
   }
   expect_failures = [var.telemetry]
 }
+
+run "reject_public_network" {
+  command = plan
+  variables {
+    address_space = "203.0.112.0/22"
+  }
+  expect_failures = [var.address_space]
+}
+
+run "reject_misaligned_network" {
+  command = plan
+  variables {
+    address_space = "10.240.0.1/20"
+  }
+  expect_failures = [var.address_space]
+}
+
+run "reject_undersized_network" {
+  command = plan
+  variables {
+    address_space = "10.240.0.0/23"
+  }
+  expect_failures = [var.address_space]
+}
+
+run "reject_private_network_overflow" {
+  command = plan
+  variables {
+    address_space = "172.16.0.0/11"
+  }
+  expect_failures = [var.address_space]
+}
+
+run "reject_missing_foundation_settings" {
+  command = plan
+  variables {
+    location              = " "
+    tags                  = {}
+    postgres_admin_name   = ""
+    postgres_sku          = ""
+    postgres_storage_mb   = 0
+    backup_retention_days = 14.5
+  }
+  expect_failures = [var.location, var.tags, var.postgres_admin_name, var.postgres_sku, var.postgres_storage_mb, var.backup_retention_days]
+}
+
+run "reject_invalid_foundation_ids" {
+  command = plan
+  variables {
+    subscription_id          = "------------------------------------"
+    tenant_id                = "------------------------------------"
+    deployer_client_id       = "bad"
+    deployer_object_id       = "bad"
+    postgres_admin_object_id = "bad"
+  }
+  expect_failures = [var.subscription_id, var.tenant_id, var.deployer_client_id, var.deployer_object_id, var.postgres_admin_object_id]
+}
