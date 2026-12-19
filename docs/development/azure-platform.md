@@ -243,7 +243,8 @@ the input leaves the existing deployment unchanged.
    result as input to `npm run package:azure-dashboard -- <file.json>` at
    repository root with frontend dependencies installed. The fresh
    `lambda/dist/azure-dashboard` directory contains `site/` and a separate
-   `routes.conf` include for an existing private NGINX HTTPS server. Serve
+   `routes.conf` include for an existing private NGINX HTTPS server. Retain
+   `smoke.json` separately for [deployment checks](#live-deployment-smoke-checks). Serve
    only `site/`. Check upstream CA trust, private DNS and TLS, disable logging
    of query strings and authorization headers throughout the path, and
    validate the configuration with the actual server before use. The API
@@ -777,7 +778,8 @@ acceptance is implied by the local suite.
 Run `npm run azure:preflight -- --help` on the trusted checkout. Select one
 operation and supply its proposed settings in the local environment. Use
 `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` for the
-identity that will perform that operation. No token or Azure login is needed.
+identity that will perform that operation. Dashboard preflight takes only
+the tenant ID and the two approval hashes below. No token or Azure login is needed.
 Use separate invocations when the identity changes.
 
 ```bash
@@ -787,6 +789,9 @@ npm run azure:preflight -- seed --binding /private/bootstrap.json --file /privat
 npm run azure:preflight -- intent applications /private/intent-candidate
 npm run azure:preflight -- intent drain
 npm run azure:preflight -- quorum readiness /private/quorum-candidate
+npm run azure:preflight -- quorum smoke-stopped /private/quorum-candidate
+npm run azure:preflight -- intent smoke-active /private/intent-candidate
+npm run azure:preflight -- dashboard --binding /private/smoke.json
 ```
 
 - **Foundation** uses the deployer's client ID and one complete JSON
@@ -818,6 +823,82 @@ A nonzero exit blocks the check. Successful JSON receipts report `offline: true`
 control. Local checks cannot establish GitHub environment protection, actual
 permissions, service availability, live journal history, drain status or recovery
 readiness. Continue to use the protected workflows and live verification gates.
+
+### Live deployment smoke checks
+
+Run one check at a time from a trusted runner with private DNS and network
+access after the corresponding deployment step. Each command requires
+`--live`. The offline preflight above checks the same inputs without a token.
+For release preflight, use the workflow stage name and repository switch.
+Live checks never run on pushes or pull requests.
+
+```bash
+npm run azure:smoke -- seed --binding /private/bootstrap.json --file /private/bundle.json --live
+npm run azure:smoke -- quorum stopped /private/quorum-candidate --live
+npm run azure:smoke -- intent stopped /private/intent-candidate --live
+npm run azure:smoke -- intent active /private/intent-candidate --live
+npm run azure:smoke -- dashboard --binding /private/smoke.json --live
+```
+
+**Seed.** Reuse the [reviewed seed inputs](#hosted-database-bootstrap-and-methodology-seeding),
+publisher identity and approved `AZURE_BOOTSTRAP_APPROVED_SHA256`. The
+check reads the schema, publisher grants and publication record in a
+read-only transaction and verifies the manifest, catalog and every referenced
+Blob against the reviewed bundle. It does not publish or change a channel.
+
+**Release.** Dispatch `smoke-stopped` on the default branch after deploying
+with admission closed. For Intent, use `smoke-active` after activating the
+release and starting any bound dashboard API. Supply the current candidate's
+original `candidate_run_id`. Use `INTENT_RELEASES_ENABLED=true` with
+`intent-maintenance` or `QUORUM_RELEASES_ENABLED=true` with
+`quorum-zip-recovery`. Actions derives the revision and requests OIDC
+assertions on the protected runner. The CLI takes the unpacked candidate.
+
+- Set `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_ID`
+  to the deployment binding's values. For standalone seed and release
+  commands, supply `AZURE_FEDERATED_TOKEN_FILE` for the selected identity.
+  Release checks also use the separate drain verifier.
+- With the `INTENT_` or `QUORUM_` prefix, set `RELEASE_BINDING` to the
+  current deployment output, `DRAIN_BINDING` to the matching drain output,
+  `APPROVED_SHA256` to the approved manifest hash and `JOURNAL_ANCHOR` to
+  the latest independently retained anchor. For the CLI, set
+  `CANDIDATE_REVISION` to the original 40-character commit. Set
+  `INTENT_RELEASE_FROM` to `INTENT_APPROVED_SHA256`. Quorum smoke omits
+  `QUORUM_RELEASE_FROM` and does not need a Terraform backend or rollback plan.
+
+The checks verify the current journal, packages, registry image, pool, host
+settings, recorded OneDeploy operations and drain evidence. Run during an
+idle window. The drain verifier takes the maintenance lock and checks for
+work in progress, sessions and task hub queues. During the Intent check,
+new starts and dashboard readiness can temporarily return 503. Wait for
+the check to finish before probing the dashboard. Active Intent requires
+open admission for the approved release and running hosts. Quorum
+smoke checks stopped hosts only. Its separate `readiness` workflow assesses
+rollback to a predecessor.
+
+**Dashboard.** Package with `npm run package:azure-dashboard` and deploy
+the API containing `GET /api/platform/readiness`. Keep the generated
+`smoke.json` outside the web root. Set `AZURE_SMOKE_DASHBOARD_SHA256`
+to the independently approved file hash printed by packaging,
+`AZURE_TENANT_ID` to the dashboard tenant and `INTENT_APPROVED_SHA256`
+to the expected active release. For the live command only, point
+`AZURE_SMOKE_ACCESS_TOKEN_FILE` at a regular owner-only file (mode `0600`)
+containing a short-lived delegated Entra v2 token for the dashboard API
+scope. Never use deployment credentials for this check.
+
+The probe checks HTML, entry JavaScript and CSS hashes and media types,
+Yjs `/readyz` and anonymous authentication challenges before sending the
+token to the approved dashboard origin. It rejects redirects. Authenticated
+GETs check platform capabilities, the consent broker and live database
+readiness. Normal sign-in may refresh the user's identity and role mappings.
+The API returns 503 on schema or configured release admission failure.
+The dashboard probe requires execution enabled and an exact release match.
+`copilotConnected` reports consent separately.
+
+A failed check exits nonzero. Successful JSON receipts include the checks
+and approved hashes with `verified: true` and `cloudQualified: false`.
+These point-in-time checks do not open WebSockets, start an intent, call a
+model or prove end-to-end delivery. Keep tenant qualification separate.
 
 ### Hosted database bootstrap and methodology seeding
 
@@ -2895,7 +2976,8 @@ workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
 to match the dispatch commit on the default branch. Only `recover`,
-`rollback`, `history`, `reconcile`, `readiness` and `restore` accept an earlier
+`rollback`, `history`, `reconcile`, `readiness`, `restore` and
+[`smoke-stopped`](#live-deployment-smoke-checks) accept an earlier
 preparation from that branch. The runner always executes release tooling
 from the dispatch commit.
 
@@ -2920,12 +3002,12 @@ default-branch restrictions and independent reviewers. Bind each Entra
 federated identity to the approved repository and environments. Configure these
 environment variables through GitHub Actions configuration variables.
 
-| Variable                                                      | Value                                                                                  |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                   |
-| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                      |
-| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file |
-| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` |
+| Variable                                                      | Value                                                                                                      |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                                       |
+| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                                          |
+| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file                     |
+| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` and `smoke-stopped` |
 
 **Publish in order.** Set `candidate_run_id` to the original prepare run
 ID for both dispatches. The GitHub path requests an Entra OIDC assertion

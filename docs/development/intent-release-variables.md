@@ -33,19 +33,25 @@ workflow selects the artifact for that run attempt and derives
 `INTENT_CANDIDATE_REVISION` itself. A default-branch change to
 the approved npm catalog also starts `prepare` automatically.
 
-| Stage                | Protected GitHub environment | Target candidate                                                         | `INTENT_RELEASE_FROM`                                                        |
-| -------------------- | ---------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `prepare`            | None                         | Builds the default-branch revision                                       | Omit                                                                         |
-| `worker`             | `intent-worker`              | New release at the current default-branch revision                       | Omit                                                                         |
-| `applications`       | `intent-applications`        | Same candidate as `worker`                                               | `initial` for the first deployment, then the current release's manifest hash |
-| `readiness`, `drain` | `intent-maintenance`         | Current committed release                                                | Current manifest hash                                                        |
-| `activate`           | `intent-activation`          | Current committed release                                                | Current manifest hash                                                        |
-| `rollback`           | `intent-rollback`            | Verified predecessor, or last completed release if an upgrade is pending | Outgoing or pending release's manifest hash                                  |
+| Stage                                                 | Protected GitHub environment | Target candidate                                                         | `INTENT_RELEASE_FROM`                                                        |
+| ----------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `prepare`                                             | None                         | Builds the default-branch revision                                       | Omit                                                                         |
+| `worker`                                              | `intent-worker`              | New release at the current default-branch revision                       | Omit                                                                         |
+| `applications`                                        | `intent-applications`        | Same candidate as `worker`                                               | `initial` for the first deployment, then the current release's manifest hash |
+| `readiness`, `drain`, `smoke-stopped`, `smoke-active` | `intent-maintenance`         | Current committed release                                                | Current manifest hash                                                        |
+| `activate`                                            | `intent-activation`          | Current committed release                                                | Current manifest hash                                                        |
+| `rollback`                                            | `intent-rollback`            | Verified predecessor, or last completed release if an upgrade is pending | Outgoing or pending release's manifest hash                                  |
 
 Maintenance, activation and rollback can select an earlier revision.
 The workflow retains candidate artifacts for seven days. Only `drain`
 can proceed after the artifact expires. It still requires the preparation
 run ID and a verified journal anchor.
+
+Both [smoke checks](azure-platform.md#live-deployment-smoke-checks) require
+the latest trusted journal anchor and an idle deployment. `smoke-stopped`
+requires closed admission and stopped sites. `smoke-active` requires the
+approved release to admit work and the hosts, including any bound dashboard
+API, to be running. Neither stage changes site state or admission.
 
 ## Protected environment variables
 
