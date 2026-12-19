@@ -281,6 +281,7 @@ test('protected manual smoke dispatch verifies the selected release without call
     ['intent', 'stopped'],
     ['intent', 'active'],
     ['quorum', 'stopped'],
+    ['quorum', 'active'],
   ]) {
     const profile = { name, label: name, publicationStages: [], historicalStage: () => false };
     const stage = 'smoke-' + state;

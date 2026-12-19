@@ -41,7 +41,7 @@ export function activationPins(binding, verifier, pins) {
 export function settingsDigest(settings) {
   const sorted = Object.fromEntries(
     Object.keys(settings)
-      .sort()
+      .toSorted()
       .map((key) => [key, settings[key]]),
   );
   const bytes = JSON.stringify(sorted).replace(
@@ -51,6 +51,7 @@ export function settingsDigest(settings) {
   return hash('sha256', bytes);
 }
 
+const broker = (site) => site.target === 'azure-broker';
 function registrations(target, settings) {
   if (target === 'azure-quorum') return ['quorum-model'];
   if (target === 'azure-broker') return ['copilot-consent'];
@@ -76,7 +77,6 @@ export function quorumSiteControls({
 }) {
   const sites = deploymentSites(binding);
   const { arm, registered, verifyOperations } = siteManagement(request, sites);
-  const broker = (site) => site.target === 'azure-broker';
 
   async function inspect(site, polling = false) {
     const resource = await arm(site);

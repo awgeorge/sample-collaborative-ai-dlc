@@ -32,6 +32,9 @@ test('only manual protected publication can request OIDC and the build only prod
     'readiness',
     'restore',
     'smoke-stopped',
+    'activate',
+    'smoke-active',
+    'deactivate',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
     'stage',
@@ -71,6 +74,24 @@ test('only manual protected publication can request OIDC and the build only prod
   );
   assert.equal(last.env.QUORUM_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
+});
+
+test('managed Quorum startup requires a second opt-in, and shutdown and smoke keep the protected environment', () => {
+  const { publish } = workflow.jobs;
+  assert.match(
+    publish.if,
+    /inputs.stage == 'activate' && vars.QUORUM_ACTIVATION_ENABLED == 'true'/,
+  );
+  assert.match(
+    publish.environment,
+    /\(inputs.stage == 'activate' \|\| inputs.stage == 'deactivate' \|\| inputs.stage == 'smoke-active'\) && 'quorum-activation'/,
+  );
+  const { env } = publish.steps.at(-1);
+  assert.equal(
+    env.QUORUM_ACTIVATION_ENABLED,
+    "${{ inputs.stage == 'activate' && vars.QUORUM_ACTIVATION_ENABLED || '' }}",
+  );
+  assert.match(env.QUORUM_ACTIVATION_BINDING, /vars.QUORUM_ACTIVATION_BINDING/);
 });
 
 test('pool restoration requires the separate protected environment and a second opt-in', () => {
@@ -146,7 +167,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
   assert.deepEqual(await check({}), { name: 'quorum-123-2', revision });
   const older = 'b'.repeat(40);
   await assert.rejects(check({ head_sha: older }, '123', 'applications'), /successful Quorum/);
-  await assert.rejects(check({}, '123', 'smoke-active'), /Unknown/);
+  await assert.rejects(check({}, '123', 'start'), /Unknown/);
   for (const stage of [
     'recover',
     'rollback',
@@ -155,6 +176,9 @@ test('download is pinned to the successful prepare attempt on the same repositor
     'readiness',
     'restore',
     'smoke-stopped',
+    'activate',
+    'smoke-active',
+    'deactivate',
   ]) {
     assert.deepEqual(await check({ head_sha: older }, '123', stage), {
       name: 'quorum-123-2',
@@ -290,4 +314,46 @@ test('requests the Entra assertion lazily and reports only the verified release 
   assert.equal(failures.length, 9);
   assert.doesNotMatch(failures.join(' '), /private provider message|fixture-assertion/);
   assert.deepEqual(summaries, expected);
+});
+
+test('managed stages route an approved older candidate to the lifecycle handler and redact provider errors', async () => {
+  const failures = [],
+    summaries = [];
+  const core = {
+    setFailed: (reason) => failures.push(reason),
+    getIDToken: assert.fail,
+    summary: {
+      addHeading() {
+        return this;
+      },
+      addCodeBlock(value) {
+        summaries.push(JSON.parse(value));
+        return this;
+      },
+      write() {},
+    },
+  };
+  const env = {
+    RUNNER_TEMP: '/runner',
+    QUORUM_RELEASE_BINDING: '{}',
+    QUORUM_APPROVED_SHA256: 'a'.repeat(64),
+    QUORUM_CANDIDATE_REVISION: 'b'.repeat(40),
+  };
+  for (const stage of ['activate', 'deactivate']) {
+    const event = { ...context, payload: { ...context.payload, inputs: { stage } } };
+    const run = (action) => publishFromActions(core, event, env, assert.fail, action);
+    await run(async (options) => {
+      assert.equal(options.revision, env.QUORUM_CANDIDATE_REVISION);
+      return { stage: options.stage };
+    });
+    await run(async () => {
+      throw new Error('private provider details');
+    });
+  }
+  assert.deepEqual(summaries, [{ stage: 'activate' }, { stage: 'deactivate' }]);
+  assert.equal(failures.length, 2);
+  for (const error of failures) {
+    assert.match(error, /Quorum transition/);
+    assert.doesNotMatch(error, /private provider/);
+  }
 });

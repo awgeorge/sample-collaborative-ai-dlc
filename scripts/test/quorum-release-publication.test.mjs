@@ -2133,7 +2133,7 @@ test('Quorum smoke verifies the anchored current stopped release without restori
   assert.deepEqual(first.remote.writes, []);
 });
 
-async function managed(t, { managed = true, egress = true } = {}) {
+async function managedDeployment(t, { managed = true, egress = true } = {}) {
   const first = await candidate(t, { managed });
   if (egress) {
     first.apps.binding.pool_settings.copilot_egress = 'business';
@@ -2155,7 +2155,7 @@ async function managed(t, { managed = true, egress = true } = {}) {
 }
 
 test('Quorum activates peers before the API, verifies active sites without writes and drains in reverse', async (t) => {
-  const { first, state, receipt, run, smoke, preview } = await managed(t);
+  const { first, state, receipt, run, smoke, preview } = await managedDeployment(t);
   const before = first.journal.version;
   for (const stage of ['activate', 'deactivate', 'smoke-active', 'smoke-stopped'])
     assert.ok((await preview(stage)).offline);
@@ -2210,7 +2210,7 @@ test('Quorum activates peers before the API, verifies active sites without write
 });
 
 test('activation requires independent approvals, guarded packages, live routes and an idle hub', async (t) => {
-  const { first, run, smoke, state, preview } = await managed(t);
+  const { first, run, smoke, state, preview } = await managedDeployment(t);
   const before = first.calls.length;
   for (const change of [
     { QUORUM_ACTIVATION_ENABLED: 'false' },
@@ -2239,14 +2239,14 @@ test('activation requires independent approvals, guarded packages, live routes a
   await assert.rejects(run('activate'), /active Quorum release/);
   assert.deepEqual(state.writes, []);
   for (const change of [{ managed: false }, { egress: false }]) {
-    const blocked = await managed(t, change);
+    const blocked = await managedDeployment(t, change);
     await assert.rejects(blocked.run('activate'), /admission-aware/);
     assert.deepEqual(blocked.state.writes, []);
   }
 });
 
 test('interrupted activation is resumable and missing registrations cannot open admission', async (t) => {
-  const { run, state, smoke } = await managed(t);
+  const { run, state, smoke } = await managedDeployment(t);
   state.afterWrite = (name) => {
     if (name === 'azure-broker/start') throw new Error('lost response');
   };
@@ -2264,7 +2264,7 @@ test('interrupted activation is resumable and missing registrations cannot open 
 });
 
 test('journal drift after starting the API leaves Quorum closed', async (t) => {
-  const { first, state, run } = await managed(t);
+  const { first, state, run } = await managedDeployment(t);
   state.afterWrite = (name) => {
     if (name === 'azure-api/start') first.journal.appendLinked(first.journal.state);
   };

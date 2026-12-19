@@ -65,7 +65,7 @@ export function smokeQuorumDeployment({ state, ...input }, check, services) {
 }
 
 export async function manageQuorumDeployment(options) {
-  const { stage, env, binding, approvedHash, revision, directory } = options;
+  const { stage, binding, approvedHash, revision, directory } = options;
   if (!quorumTransitions.includes(stage)) throw new Error('Expected a Quorum transition');
   const drain = await currentDeployment(
     { stage, binding, approvedHash, revision, directory },
@@ -133,7 +133,7 @@ async function currentDeployment(
   });
   const transition = quorumTransitions.includes(stage);
   const expectedActive = stage === 'activate' || stage === 'smoke-active';
-  const drain = await check(
+  const evidence = await check(
     expectedActive ? 'active Quorum sites and drain' : 'stopped Quorum sites and drain',
     () =>
       withVerifiedDrain(
@@ -191,7 +191,7 @@ async function currentDeployment(
       ),
   );
   await check('stable Quorum journal', verifyVersion);
-  return drain;
+  return evidence;
 }
 
 async function verifyManagedSites({

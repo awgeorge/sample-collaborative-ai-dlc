@@ -1,3 +1,4 @@
+import { manageQuorumDeployment, quorumTransitions } from './quorum-lifecycle.mjs';
 import { findCandidate, runPublication } from './azure-release-workflow.mjs';
 import {
   historicalStage,
@@ -5,7 +6,12 @@ import {
   publishQuorumRelease,
 } from './publish-quorum-release.mjs';
 
-const profile = { name: 'quorum', label: 'Quorum', publicationStages, historicalStage };
+const profile = {
+  name: 'quorum',
+  label: 'Quorum',
+  publicationStages: [...publicationStages, ...quorumTransitions],
+  historicalStage: (stage) => quorumTransitions.includes(stage) || historicalStage(stage),
+};
 export const candidateArtifact = (github, context, runId) =>
   findCandidate(profile, github, context, runId);
 export async function publishFromActions(
@@ -13,13 +19,21 @@ export async function publishFromActions(
   context,
   env = process.env,
   publish = publishQuorumRelease,
+  manage = manageQuorumDeployment,
 ) {
+  const stage = context.payload.inputs?.stage;
+  const transition = quorumTransitions.includes(stage);
   try {
-    await runPublication(profile, core, context, env, publish);
+    await runPublication(profile, core, context, env, transition ? manage : publish);
   } catch {
     // SDK failures can include request bodies or headers.
-    const stage = context.payload.inputs?.stage;
-    if (stage === 'smoke-stopped') {
+    if (transition) {
+      core.setFailed(
+        'Quorum transition could not be confirmed. Verify the anchored release, admission, site registrations and drain evidence before retrying.',
+      );
+      return;
+    }
+    if (stage === 'smoke-stopped' || stage === 'smoke-active') {
       core.setFailed(
         'Quorum smoke check failed. Verify the current journal anchor, approved candidate, host state and drain evidence.',
       );
