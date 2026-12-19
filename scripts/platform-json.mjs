@@ -28,6 +28,7 @@ export async function readPlatformJsonFile(file, { code, kind, maxBytes = 128 * 
     try {
       const bytes = Buffer.concat(chunks);
       return {
+        bytes,
         value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
         sha256: hash('sha256', bytes),
       };

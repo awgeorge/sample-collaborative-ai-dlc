@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { filesFromCompatibilityFixture } from '../../lambda/shared/aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../lambda/shared/aidlc-release.js';
 import { bootstrapAzure } from '../azure-bootstrap.mjs';
 import { preflightAzure } from '../azure-preflight.mjs';
+import { mockAzureFoundation } from '../azure-terraform.mjs';
 import { intentFunctionTargets } from '../package-azure-functions.mjs';
 import { bootstrapFixture } from './helpers/azure-bootstrap.mjs';
 import { group, subscription } from './helpers/azure-functions-deployment.mjs';
@@ -208,4 +209,74 @@ test('CLI returns failure without echoing malformed JSON, paths or protected val
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /INTENT_RELEASE_BINDING/);
   assert.doesNotMatch(result.stderr, new RegExp(marker));
+});
+
+test('foundation binds the deployer and approved dashboard before invoking Terraform', async (t) => {
+  const { binding, bundleFile } = bootstrapFixture(t.after.bind(t));
+  const env = { ...identity(binding), AZURE_CLIENT_ID: binding.admin.client_id };
+  writeFileSync(
+    bundleFile,
+    JSON.stringify({
+      subscription_id: binding.subscription_id,
+      tenant_id: binding.tenant_id,
+      deployer_client_id: binding.publisher.client_id,
+      intent_dashboard: { release_sha256: hash('release') },
+    }),
+  );
+  const run = () => preflightAzure(['foundation', '--file', bundleFile], { env });
+  await assert.rejects(run(), /AZURE_CLIENT_ID/);
+  env.AZURE_CLIENT_ID = binding.publisher.client_id;
+  await assert.rejects(run(), /INTENT_APPROVED_SHA256/);
+  env.INTENT_APPROVED_SHA256 = hash('stale');
+  await assert.rejects(run(), /INTENT_APPROVED_SHA256/);
+});
+
+test('foundation runs only an isolated mock plan and redacts Terraform failures before cleanup', async () => {
+  const value = { name: 'privatevalue' };
+  const bytes = Buffer.from(JSON.stringify(value));
+  let directory;
+  const commands = [];
+  const result = await mockAzureFoundation(
+    { value, bytes },
+    '/fixture/providers',
+    async (program, args, { env, cwd }) => {
+      directory = cwd;
+      commands.push(args[0]);
+      assert.equal(program, 'terraform');
+      assert.deepEqual(Object.keys(env).sort(), [
+        'CHECKPOINT_DISABLE',
+        'HOME',
+        'PATH',
+        'TF_INPUT',
+        'TF_IN_AUTOMATION',
+      ]);
+      assert.equal(env.HOME, cwd);
+      assert.match(readFileSync(join(cwd, 'preflight_override.tf'), 'utf8'), /backend "local"/);
+      const testFile = readFileSync(join(cwd, 'preflight.tftest.hcl'), 'utf8');
+      assert.match(testFile, /mock_provider "azurerm"/);
+      assert.match(testFile, /command = plan/);
+      assert.doesNotMatch(testFile, /apply/);
+      assert.doesNotMatch(readFileSync(join(cwd, 'preflight.tf'), 'utf8'), /privatevalue/);
+      const file = join(cwd, 'inputs.tfvars.json');
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+      assert.deepEqual(readFileSync(file), bytes);
+      if (args[0] === 'init') {
+        assert.ok(args.includes('-lockfile=readonly'));
+        assert.ok(args.includes('-plugin-dir=/fixture/providers'));
+        return;
+      }
+      assert.ok(args.includes('-filter=preflight.tftest.hcl'));
+      assert.ok(args.includes('-var-file=inputs.tfvars.json'));
+      const values = [
+        { traversal: 'var.name', statement: value.name },
+        { traversal: 'var.privatevalue' },
+      ];
+      throw Object.assign(new Error(value.name), {
+        stdout: JSON.stringify({ diagnostic: { snippet: { values } } }),
+      });
+    },
+  );
+  assert.deepEqual(commands, ['init', 'test']);
+  assert.deepEqual(result, { invalid: 'Check Terraform inputs: name' });
+  assert.equal(existsSync(directory), false);
 });

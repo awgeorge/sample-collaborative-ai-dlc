@@ -2,6 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { approvedBootstrapIdentity, planAzureBootstrap } from './azure-bootstrap.mjs';
+import { intentGitHubConfiguration } from '../lambda/shared/platform/azure/intent-github.js';
+import { mockAzureFoundation } from './azure-terraform.mjs';
+import { readPlatformJsonFile } from './platform-json.mjs';
 import { verifyReleaseIdentity } from './azure-release-identity.mjs';
 import {
   intentMaintenance,
@@ -14,7 +17,8 @@ import {
   publicationStages,
 } from './publish-quorum-release.mjs';
 
-const usage = `npm run azure:preflight -- schema --binding target.json
+const usage = `npm run azure:preflight -- foundation --file reviewed.tfvars.json
+npm run azure:preflight -- schema --binding target.json
 npm run azure:preflight -- seed --binding target.json --file bundle.json
 npm run azure:preflight -- intent <${intentStages.join('|')}> [candidate-directory]
 npm run azure:preflight -- quorum <${publicationStages.join('|')}> <candidate-directory>
@@ -44,6 +48,57 @@ const checkIdentity = (binding, env) =>
     'Check AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_CLIENT_ID and workload identity settings',
     () => verifyReleaseIdentity(binding, env),
   );
+
+// Terraform object conversion can drop unknown fields or coerce strings
+// to numbers and booleans. Permit defaults only for omitted properties.
+function preserved(input, resolved) {
+  if (!input || typeof input !== 'object') return input === resolved;
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(input) !== Array.isArray(resolved))
+    return false;
+  return Object.keys(input).every(
+    (key) => Object.hasOwn(resolved, key) && preserved(input[key], resolved[key]),
+  );
+}
+
+async function foundation(file, env, providers) {
+  requireSettings(env, []);
+  const source = await check('Supply a reviewed Terraform JSON variables file', () =>
+    readPlatformJsonFile(file, {
+      code: 'INVALID_TFVARS',
+      kind: 'Terraform variables',
+      maxBytes: 1024 * 1024,
+    }),
+  );
+  const vars = source.value;
+  if (!vars || typeof vars !== 'object' || Array.isArray(vars))
+    throw new PreflightError('Expected a Terraform variables object');
+  await checkIdentity({ ...vars, client_id: vars.deployer_client_id }, env);
+  if (
+    vars.intent_dashboard &&
+    (!/^[a-f0-9]{64}$/.test(env.INTENT_APPROVED_SHA256) ||
+      vars.intent_dashboard.release_sha256 !== env.INTENT_APPROVED_SHA256)
+  )
+    throw new PreflightError(
+      'Check intent_dashboard.release_sha256 against INTENT_APPROVED_SHA256',
+    );
+  const { inputs, github, invalid } = await check(
+    'Terraform mock plan failed. Check variables and the locked local AzureRM provider',
+    () => mockAzureFoundation(source, providers),
+  );
+  if (invalid) throw new PreflightError(invalid);
+  for (const name of Object.keys(inputs)) {
+    if (Object.hasOwn(vars, name) && !preserved(vars[name], inputs[name]))
+      throw new PreflightError(
+        'Terraform dropped or converted a value. Check field names and JSON types in ' + name,
+      );
+  }
+  if (vars.intent_applications?.github) {
+    await check('Check GitHub repository, installation and branch bindings', () => {
+      if (!intentGitHubConfiguration(github)) throw new Error();
+    });
+  }
+  return { stage: 'foundation', sha256: source.sha256, mockPlan: true };
+}
 
 async function bootstrap(stage, values, env) {
   requireSettings(env, ['AZURE_BOOTSTRAP_APPROVED_SHA256']);
@@ -128,7 +183,10 @@ async function release([name, stage, directory, ...rest], env, head) {
   return { name, stage, revision, sha256: approvedHash, candidateChecked: stage !== 'drain' };
 }
 
-export async function preflightAzure(args, { env = process.env, head = currentRevision } = {}) {
+export async function preflightAzure(
+  args,
+  { env = process.env, head = currentRevision, providers } = {},
+) {
   const { positionals, values } = await check(usage, () =>
     parseArgs({
       args,
@@ -138,7 +196,11 @@ export async function preflightAzure(args, { env = process.env, head = currentRe
   );
   const [stage] = positionals;
   let result;
-  if (stage === 'schema' || stage === 'seed') {
+  if (stage === 'foundation') {
+    if (positionals.length !== 1 || !values.file || values.binding !== undefined)
+      throw new PreflightError(usage);
+    result = await foundation(values.file, env, providers);
+  } else if (stage === 'schema' || stage === 'seed') {
     if (
       positionals.length !== 1 ||
       !values.binding ||

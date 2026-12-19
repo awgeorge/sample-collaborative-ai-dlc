@@ -22,7 +22,8 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 
 import { drainTarget } from './azure-release-identity.mjs';
 import { checkBootstrapBinding } from './azure-bootstrap-database.mjs';
-import { copyAzureFoundation } from './azure-terraform.mjs';
+import { preflightAzure } from './azure-preflight.mjs';
+import { addPreflightOutputs, copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
 import { intentFunctionTargets } from './package-azure-functions.mjs';
 import { verifyIntentDrainTarget } from './quorum-drain.mjs';
@@ -306,6 +307,39 @@ function verifyQuorumPlan(plan) {
   );
 }
 
+// Round-trip the dashboard deployment through the same offline path used
+// for operator files, using the provider already installed by this test.
+async function verifyPreflight(vars, cwd) {
+  const file = path.join(cwd, 'reviewed.tfvars.json');
+  const options = {
+    providers: path.join(cwd, '.terraform/providers'),
+    env: {
+      AZURE_SUBSCRIPTION_ID: vars.subscription_id,
+      AZURE_TENANT_ID: vars.tenant_id,
+      AZURE_CLIENT_ID: vars.deployer_client_id,
+      INTENT_APPROVED_SHA256: vars.intent_dashboard.release_sha256,
+    },
+  };
+  async function preflight(change = {}) {
+    await writeFile(file, JSON.stringify({ ...vars, ...change }));
+    return preflightAzure(['foundation', '--file', file], options);
+  }
+  const receipt = await preflight();
+  assert.equal(receipt.mockPlan, true);
+  assert.equal(receipt.cloudQualified, false);
+  await assert.rejects(preflight({ typo: true }), /Unknown Terraform input/);
+  await assert.rejects(
+    preflight({ intent_host: { ...vars.intent_host, partiton_count: 8 } }),
+    /converted.*intent_host/,
+  );
+  await assert.rejects(preflight({ address_space: '10.240.0.1/20' }), /address_space/);
+  await assert.rejects(
+    preflight({ backup_retention_days: '14' }),
+    /converted.*backup_retention_days/,
+  );
+  console.log('Offline deployment configuration verified.');
+}
+
 const source = fileURLToPath(new URL('../infra/azure/', import.meta.url));
 const temporary = await mkdtemp(path.join(tmpdir(), 'aidlc-azure-validate-'));
 const run = (args, onEvent) =>
@@ -331,6 +365,7 @@ const run = (args, onEvent) =>
   });
 try {
   await copyAzureFoundation(temporary);
+  await addPreflightOutputs(temporary);
   await cp(path.join(source, 'tests'), path.join(temporary, 'tests'), { recursive: true });
   await writeFile(
     path.join(temporary, 'ci_backend_override.tf'),
@@ -388,6 +423,7 @@ try {
       resource.index === 'api',
   ).change.after.app_settings;
   verifyCollaboration(dashboardPlan, api);
+  await verifyPreflight(dashboardPlan.output_changes.preflight_inputs.after, temporary);
   if (process.argv.includes('--build-dashboard')) {
     const file = path.join(temporary, 'dashboard.json');
     await writeFile(

@@ -5,6 +5,7 @@
 !terraform/.terraform.lock.hcl
 !infra/azure/.terraform.lock.hcl
 infra/azure/*.tfvars
+infra/azure/*.tfvars.json
 infra/azure/*.tfbackend
 !infra/azure/*.tfvars.example
 !infra/azure/*.tfbackend.example
