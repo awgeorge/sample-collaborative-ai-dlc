@@ -1,5 +1,6 @@
 import { hash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { readHttpJson } from '../lambda/shared/platform/http.js';
 import { azureQuorumConfiguration } from '../lambda/azure-api/config.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 import { uuid } from './azure-release-identity.mjs';
@@ -157,6 +158,36 @@ export function quorumSiteControls({
       throw new Error('Inconsistent Quorum peer routes');
   }
 
+  // The admission lock excludes authenticated starts. Exercise each private
+  // HTTP handler without an assertion, user token, grant, prompt or cookie.
+  async function probeHosts() {
+    for (const [target, path] of [
+      ['azure-quorum', '/api/quorum/invoke'],
+      ['azure-broker', '/api/agent-auth/copilot/status'],
+      ['azure-api', '/api/platform/readiness'],
+    ]) {
+      const model = target === 'azure-quorum';
+      const response = await request.fetcher('https://' + pins.sites[target].hostname + path, {
+        method: model ? 'POST' : 'GET',
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(30000),
+      });
+      if (
+        response.status !== (model ? 403 : 401) ||
+        !response.headers
+          .get('cache-control')
+          ?.split(/\s*,\s*/)
+          .includes('no-store') ||
+        (!model &&
+          (response.headers.get('www-authenticate') !== 'Bearer' ||
+            (await readHttpJson(response, 65536)).code !== 'UNAUTHENTICATED'))
+      )
+        throw new Error('Missing private authentication challenge for ' + target);
+    }
+  }
+
   async function settle(site, running, enabled) {
     for (let attempt = 0; attempt < 30; attempt++) {
       const current = await inspect(site, true);
@@ -209,6 +240,7 @@ export function quorumSiteControls({
   }
   return {
     inventory,
+    probeHosts,
     transition,
     verifyOperations: (operations) => {
       validateOperations(operations, true);

@@ -2272,3 +2272,22 @@ test('journal drift after starting the API leaves Quorum closed', async (t) => {
   assert.equal(state.admitted, null);
   assert.ok(!state.writes.includes('open'));
 });
+
+test('private host probe failures do not open admission or require enabling a broken listener to shut down', async (t) => {
+  const { run, state, smoke } = await managedDeployment(t);
+  for (const name of targets) {
+    state.badProbe = name;
+    await assert.rejects(run('activate'), /private authentication challenge/);
+    assert.equal(state.admitted, null);
+  }
+  state.badProbe = undefined;
+  await run('activate');
+  const before = state.writes.length;
+  state.badProbe = 'azure-api';
+  await assert.rejects(smoke('active'), /active Quorum/);
+  assert.equal(state.writes.length, before);
+  state.disabled = 'quorum-check-v1';
+  await run('deactivate');
+  assert.equal(state.admitted, null);
+  assert.equal(state.running.size, 0);
+});

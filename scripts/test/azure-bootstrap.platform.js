@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { it, expect } from 'vitest';
+import { withQuorumDrain } from '../../lambda/shared/platform/postgres/quorum-drain.js';
 import { createDatabase } from '../../lambda/shared/platform/postgres/database.js';
 import { createAzureBlobStore } from '../../lambda/shared/platform/azure/blob.js';
 import { filesFromCompatibilityFixture } from '../../lambda/shared/aidlc-compatibility.js';
@@ -108,7 +109,19 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
       expect(
         (await verifier.query('SELECT guarded FROM intent_drain_status')).rows[0].guarded,
       ).toBe(true);
-      await quorumVerifier.query('UPDATE quorum_admission SET active_sha256=$1', ['a'.repeat(64)]);
+      await withQuorumDrain(
+        quorumVerifier,
+        async (counts, inspect, setActive) => {
+          expect(await inspect()).toBeNull();
+          expect(await counts()).toEqual({ edits: 0, signals: 0, dispatches: 0 });
+          await setActive(null, 'a'.repeat(64));
+        },
+        { writable: true },
+      );
+      await withQuorumDrain(quorumVerifier, async (_, inspect, setActive) => {
+        expect(await inspect()).toBe('a'.repeat(64));
+        expect(setActive).toBeUndefined();
+      });
       expect(
         (await control.query('SELECT active_sha256 FROM quorum_admission')).rows[0].active_sha256,
       ).toBe('a'.repeat(64));

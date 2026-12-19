@@ -49,7 +49,8 @@ export async function readDashboardApproval(file, env) {
   if (
     receipt.sha256 !== env.AZURE_SMOKE_DASHBOARD_SHA256 ||
     receipt.value.version !== 1 ||
-    !digest(env.INTENT_APPROVED_SHA256)
+    !digest(env.INTENT_APPROVED_SHA256) ||
+    (env.QUORUM_APPROVED_SHA256 !== undefined && !digest(env.QUORUM_APPROVED_SHA256))
   )
     throw new Error('Missing dashboard approvals');
   const config = dashboardConfiguration(receipt.value.binding);
@@ -173,7 +174,9 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
       body.provider !== 'azure' ||
       body.ready !== true ||
       body.cloudQualified !== false ||
-      body.intentReleaseSha256 !== env.INTENT_APPROVED_SHA256
+      body.intentReleaseSha256 !== env.INTENT_APPROVED_SHA256 ||
+      (env.QUORUM_APPROVED_SHA256 !== undefined &&
+        body.quorumReleaseSha256 !== env.QUORUM_APPROVED_SHA256)
     )
       throw new Error('Unexpected release');
   });
@@ -182,5 +185,6 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
     assetsVerified: Object.keys(assets).length,
     copilotConnected: connected,
     intentReleaseSha256: env.INTENT_APPROVED_SHA256,
+    ...(env.QUORUM_APPROVED_SHA256 && { quorumReleaseSha256: env.QUORUM_APPROVED_SHA256 }),
   };
 }

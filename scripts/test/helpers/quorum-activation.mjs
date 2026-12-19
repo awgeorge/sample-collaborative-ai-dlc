@@ -121,6 +121,31 @@ export function managedSites(options, state, receipt) {
     );
   options.fetcher = async (url, request) => {
     const { hostname, pathname } = new URL(url);
+    if (hostname.endsWith('.azurewebsites.net')) {
+      const target = Object.keys(pins.sites).find((name) => pins.sites[name].hostname === hostname);
+      assert.ok(running.has(target));
+      assert.equal(request.headers, undefined);
+      assert.equal(request.body, undefined);
+      assert.equal(request.credentials, 'omit');
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.cache, 'no-store');
+      if (state.badProbe === target) return Response.redirect('https://example.invalid');
+      const headers = { 'Cache-Control': 'no-store' };
+      if (target === 'azure-quorum') {
+        assert.equal(pathname, '/api/quorum/invoke');
+        assert.equal(request.method, 'POST');
+        return new Response(null, { status: 403, headers });
+      }
+      assert.equal(request.method, 'GET');
+      assert.equal(
+        pathname,
+        target === 'azure-api' ? '/api/platform/readiness' : '/api/agent-auth/copilot/status',
+      );
+      return Response.json(
+        { code: 'UNAUTHENTICATED' },
+        { status: 401, headers: { ...headers, 'WWW-Authenticate': 'Bearer' } },
+      );
+    }
     const site = Object.entries(binding.sites).find(([, id]) => pathname.startsWith(id));
     if (!site) return fetcher(url, request);
     const [name, id] = site;

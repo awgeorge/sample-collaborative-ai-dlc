@@ -99,7 +99,10 @@ function dashboard(t) {
     verifyReadiness() {
       state.checks++;
       if (state.failed) throw new Error(token);
-      return { intentReleaseSha256: state.release ?? env.INTENT_APPROVED_SHA256 };
+      return {
+        intentReleaseSha256: state.release ?? env.INTENT_APPROVED_SHA256,
+        quorumReleaseSha256: state.quorum,
+      };
     },
   };
   const api = createAzureApi({ platform, origin });
@@ -191,6 +194,16 @@ test('dashboard verifies reviewed assets, Yjs and both authenticated Functions t
   assert.doesNotMatch(JSON.stringify(result), /private-user|https:/);
   state.status = 'not-connected';
   assert.equal((await run()).copilotConnected, false);
+});
+
+test('a shared dashboard can require both the active Intent and Quorum releases', async (t) => {
+  const { run, env, state } = dashboard(t);
+  env.QUORUM_APPROVED_SHA256 = sha('approved Quorum');
+  await assert.rejects(run(), /active dashboard release/);
+  state.quorum = sha('old Quorum');
+  await assert.rejects(run(), /active dashboard release/);
+  state.quorum = env.QUORUM_APPROVED_SHA256;
+  assert.equal((await run()).quorumReleaseSha256, state.quorum);
 });
 
 test('invalid approvals, paths and delegated credentials fail before any request', async (t) => {

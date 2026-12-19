@@ -211,7 +211,11 @@ async function verifyManagedSites({
     throw new Error('Unexpected active Quorum release');
   await verifyVersion();
   await controls.verifyOperations(operations);
-  await controls.inventory(transition && active === null ? undefined : active !== null);
+  // A broken listener must not prevent closing admission. Still require
+  // the approved private sites, settings and release before changing them.
+  await controls.inventory(
+    stage === 'deactivate' || (transition && active === null) ? undefined : active !== null,
+  );
 
   // A blocked shutdown keeps existing work running on its pinned route,
   // while refusing new edits even if the runner exits before stopping sites.
@@ -229,6 +233,7 @@ async function verifyManagedSites({
   }
   await guard();
   if (transition && active === null) await controls.transition(expectedActive, guard);
+  if (expectedActive) await controls.probeHosts();
   const evidence = await guard();
   await controls.verifyOperations(operations);
   await controls.inventory(expectedActive);

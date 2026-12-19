@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createDatabase, migrateDatabase, transaction } from '../postgres/database.js';
+import { createCopilotAuthorizationRepository } from '../postgres/copilot-authorizations.js';
 import { admitQuorumEdit, withQuorumDrain } from '../postgres/quorum-drain.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { humanArtifactScope } from './artifact-fixture.js';
@@ -155,5 +156,61 @@ it('keeps managed edits closed across lock loss and fences stale, missing and co
   await pool.query('ALTER TABLE process_records DISABLE TRIGGER quorum_admission_guard');
   await expect(manage((_, inspect, setActive) => setActive(null, sha))).rejects.toThrow(
     /admission/,
+  );
+});
+
+it('commits a managed request and its outbox signal only after activation and lets it finish while closed', async () => {
+  await pool.query(
+    await readFile(
+      new URL('../../../../infra/azure/quorum-activation.sql', import.meta.url),
+      'utf8',
+    ),
+  );
+  const releaseSha256 = 'c'.repeat(64);
+  const quorum = { route: 'd'.repeat(64), oauthClientId: 'consent', releaseSha256 };
+  const api = await createPostgresPlatform({
+    provider: 'local',
+    pool,
+    binding: platform.binding,
+    quorum,
+  });
+  const f = await humanArtifactScope(api, {
+    agentCli: 'copilot',
+    cliModels: { copilot: 'legacy' },
+    tierModels: { quorum: { copilot: 'pinned' } },
+  });
+  await createCopilotAuthorizationRepository(pool).connect({
+    userId: f.actor.userId,
+    expectedRevision: 0,
+    connection: {
+      status: 'connected',
+      oauthClientId: quorum.oauthClientId,
+      githubUserId: 'gh-' + f.actor.userId,
+      connectionId: randomUUID(),
+      secretReference: { name: 'fixture', version: randomUUID() },
+    },
+  });
+  const request = () =>
+    api.knowledge.requestQuorumEdit(f.scope, {
+      actor: f.actor,
+      artifactId: f.source.logicalKey,
+      changeDescription: 'Adjust timing',
+    });
+  const manage = (work) => withQuorumDrain(pool, work, { writable: true });
+  await expect(request()).rejects.toMatchObject({ code: 'QUORUM_DRAINING' });
+  await manage(async (counts, _, setActive) => {
+    expect(await counts()).toEqual({ edits: 0, signals: 0, dispatches: 0 });
+    await setActive(null, releaseSha256);
+  });
+  await expect(request()).resolves.toMatchObject({ state: 'PLANNING' });
+  await manage(async (counts, _, setActive) => {
+    expect(await counts()).toEqual({ edits: 1, signals: 1, dispatches: 0 });
+    await setActive(releaseSha256, null);
+  });
+  const [signal] = await api.outbox.claim({ executionId: f.scope.intentId, quorumOnly: true });
+  await api.controllerActivities.closeQuorumEdit({ ...signal.payload, fromState: 'PLANNING' });
+  await api.outbox.acknowledge(signal);
+  await manage(async (counts) =>
+    expect(await counts()).toEqual({ edits: 0, signals: 0, dispatches: 0 }),
   );
 });
