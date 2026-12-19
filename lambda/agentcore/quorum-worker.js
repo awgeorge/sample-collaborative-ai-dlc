@@ -1,3 +1,4 @@
+import { forwardedCredentials, isolationReply } from './worker-isolation.js';
 import { randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
@@ -8,7 +9,7 @@ import { runQuorumCopilot } from './cli/quorum-copilot.js';
 
 // A custom-container session has one worker process and one signing challenge.
 // Only the trusted host can sign. The worker holds a public verification key.
-export function createQuorumWorker({ verificationKey, command, root }) {
+export function createQuorumWorker({ verificationKey, command, root, isolation }) {
   if (
     verificationKey?.type !== 'public' ||
     verificationKey.asymmetricKeyType !== 'ec' ||
@@ -32,15 +33,16 @@ export function createQuorumWorker({ verificationKey, command, root }) {
     if (req.method !== 'POST') return reply(404);
     // The management plane must strip its own credentials before forwarding.
     // Fail closed on the empty probe, before the host sends any user material.
-    if (
-      Object.entries(req.headers).some(
-        ([name, value]) => /authorization|access-token/i.test(name) || /\bBearer\s/i.test(value),
-      )
-    ) {
+    if (forwardedCredentials(req.headers)) {
       spent = true;
       return reply(403);
     }
     if (spent) return reply(409);
+    if (route === '/quorum/isolation') {
+      spent = true;
+      if (challenge) return reply(409);
+      return isolationReply(req, reply, isolation);
+    }
     if (route === '/quorum/challenge') {
       if (challenge) return reply(409);
       challenge = randomBytes(32).toString('base64url');

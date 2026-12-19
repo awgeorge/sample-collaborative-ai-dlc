@@ -1,3 +1,4 @@
+import { createIsolationProbe, requireCleanWorker } from './worker-isolation.js';
 import { createPublicKey } from 'node:crypto';
 import { access, constants, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -15,14 +16,8 @@ const asset = (name) => fileURLToPath(new URL(name, import.meta.url));
 // The trusted worker receives a verification key and routing metadata only.
 // Network and metadata isolation must also be enforced by the session pool.
 export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}) {
-  if (
-    env.RUNTIME_MCP_CREDENTIALS !== 'gateway_only' ||
-    Object.keys(env).some((key) =>
-      /^(?:AZURE_|AWS_|IDENTITY_|MSI_|GITHUB_|GH_|COPILOT_|ENGINE_DATA_FUNCTION$|AIDLC_|NODE_OPTIONS$|NODE_TLS_REJECT_UNAUTHORIZED$|NODE_EXTRA_CA_CERTS$|LD_PRELOAD$|.*(?:TOKEN|PASSWORD|SECRET|PRIVATE_KEY)$)/i.test(
-        key,
-      ),
-    )
-  )
+  requireCleanWorker(env);
+  if (env.RUNTIME_MCP_CREDENTIALS !== 'gateway_only')
     throw new Error('Intent worker requires a credential-free gateway-only container');
   const endpoints = hostedIntentEndpoints(env);
   const encoded = env.INTENT_SESSION_PUBLIC_KEY;
@@ -56,6 +51,7 @@ export async function loadIntentWorker(env, { fetcher = privateIntentPost } = {}
     verificationKey,
     ...endpoints,
     runtimeVersion,
+    isolation: createIsolationProbe('intent', env),
     copilotCommand,
     fetcher,
     root: '/tmp',

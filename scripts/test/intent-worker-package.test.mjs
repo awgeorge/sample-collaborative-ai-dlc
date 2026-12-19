@@ -145,6 +145,8 @@ test('the isolated worker starts from a reproducible standalone context with pin
     { NODE_TLS_REJECT_UNAUTHORIZED: '0' },
     { NODE_EXTRA_CA_CERTS: '/tmp/untrusted' },
     { IDENTITY_ENDPOINT: 'injected' },
+    { HTTP_PROXY: 'injected' },
+    { WORKER_NETWORK_PROFILE: 'anything' },
     { AZURE_CLIENT_ID: 'injected' },
     { COPILOT_PROVIDER_BASE_URL: 'injected' },
     { AWS_ACCESS_KEY_ID: 'injected' },

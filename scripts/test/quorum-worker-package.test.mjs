@@ -35,7 +35,16 @@ test('runs the standalone Quorum package with only a fixture executable and a pu
   const key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
   const env = { QUORUM_SESSION_PUBLIC_KEY: key };
   await assert.rejects(loadQuorumWorker({ QUORUM_SESSION_PUBLIC_KEY: 'invalid' }));
-  for (const name of ['IDENTITY_ENDPOINT', 'MSI_ENDPOINT', 'AZURE_CLIENT_SECRET', 'GITHUB_TOKEN'])
+  for (const name of [
+    'IDENTITY_ENDPOINT',
+    'MSI_ENDPOINT',
+    'AZURE_CLIENT_SECRET',
+    'GITHUB_TOKEN',
+    'AZURE_CLIENT_ID',
+    'AWS_ACCESS_KEY_ID',
+    'https_proxy',
+    'NODE_OPTIONS',
+  ])
     await assert.rejects(loadQuorumWorker({ ...env, [name]: 'fixture' }), /credential-free/);
   await assert.rejects(loadQuorumWorker(env), { code: 'ENOENT' });
   const folder = path.join(dir, cli);

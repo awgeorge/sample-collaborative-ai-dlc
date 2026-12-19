@@ -1,3 +1,4 @@
+import { forwardedCredentials, isolationReply } from './worker-isolation.js';
 import { runIntentChecks } from './intent-check.js';
 import {
   supportedCheckProfile,
@@ -322,6 +323,7 @@ async function run(input, { root, invoke, runtimeFor, execute, signal }) {
 // credential, signing capability or controller operations enter the worker.
 export function createIntentWorker({
   verificationKey,
+  isolation,
   engineEndpoint,
   modelEndpoint,
   copilotEndpoint,
@@ -358,6 +360,7 @@ export function createIntentWorker({
   const challenge = randomBytes(32).toString('hex');
   let dispatchId,
     output,
+    virgin = true,
     blocked = false;
   return createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
     function reply(status, value) {
@@ -371,13 +374,15 @@ export function createIntentWorker({
     const route = req.url.split('?')[0];
     if (req.method === 'GET' && route === '/health') return reply(204);
     if (req.method !== 'POST') return reply(404);
-    if (
-      Object.entries(req.headers).some(
-        ([key, value]) => /authorization|access-token/i.test(key) || /\bBearer\s/i.test(value),
-      )
-    )
-      blocked = true;
+    if (forwardedCredentials(req.headers)) blocked = true;
     if (blocked) return reply(403);
+    if (route === '/intent/isolation') {
+      if (!virgin) return reply(409);
+      blocked = true;
+      return isolationReply(req, reply, isolation);
+    }
+    // Reserve before reading a signed body, even if it arrives slowly.
+    virgin = false;
     if (route === '/intent/challenge')
       return dispatchId ? reply(409) : reply(200, { challenge, runtimeVersion, ...endpoints });
     if (!['/intent/start', '/intent/result', '/intent/check'].includes(route)) return reply(404);
