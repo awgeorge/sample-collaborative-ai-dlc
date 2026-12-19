@@ -23,7 +23,7 @@ const isVersion = (value) =>
   new Date(value).toISOString().slice(0, 23) === value.slice(0, 23);
 
 // Approvals identify immutable bytes, never a caller-provided URL or worker.
-function reconciliationApproval(value) {
+export function reconciliationApproval(value) {
   const pins = JSON.parse(value || 'null');
   if (
     !isVersion(pins?.source_version) ||
@@ -38,7 +38,7 @@ function reconciliationApproval(value) {
   return pins;
 }
 
-function approvedAnchor(value) {
+export function approvedAnchor(value) {
   if (value === undefined || value === '') return;
   const anchor = JSON.parse(value);
   if (

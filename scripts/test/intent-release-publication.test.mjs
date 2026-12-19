@@ -1021,3 +1021,38 @@ test('a dashboard still pinned to the newer release blocks rollback and a retry 
   first.dashboard.INTENT_RELEASE_SHA256 = next.sha256;
   await assert.rejects(restore(), /Dashboard launch profile/);
 });
+
+test('malformed anchors, conflicting sources and forbidden settings stop before intent credentials', async (t) => {
+  const { first, initial, candidate } = await hosted(t);
+  const { apps } = await candidate(hash('another'));
+  const { binding } = apps;
+  let calls = 0;
+  const publish = (extra) =>
+    publishIntentRelease({
+      ...apps,
+      credential: {
+        getToken() {
+          calls++;
+          throw new Error('Unexpected authentication');
+        },
+      },
+      env: {
+        ...apps.env,
+        INTENT_RELEASE_FROM: initial.sha256,
+        INTENT_JOURNAL_ANCHOR: JSON.stringify(initial.journal_anchor),
+        INTENT_SOURCE_BINDING: JSON.stringify(first.apps.binding),
+        ...extra,
+      },
+    });
+  await assert.rejects(publish({ INTENT_JOURNAL_ANCHOR: '{}' }), /journal anchor/);
+  await assert.rejects(
+    publish({
+      INTENT_SOURCE_BINDING: JSON.stringify({ ...first.apps.binding, tenant_id: id(9) }),
+    }),
+    /release source/,
+  );
+  binding.settings['azure-intent-gateway'].WEBSITE_RUN_FROM_PACKAGE = '1';
+  binding.pool_settings.route_sha256 = intentRouteHash(binding.settings);
+  await assert.rejects(publish(), /private intent settings/);
+  assert.equal(calls, 0);
+});

@@ -23,6 +23,7 @@ import {
   intentJournalTarget,
   planIntentRelease,
   validatePoolSettings,
+  approvedAnchor,
 } from './quorum-release-journal.mjs';
 
 // Match Terraform jsonencode, including the legacy HTML and line escapes.
@@ -37,6 +38,9 @@ export function intentRouteHash(settings, dashboard) {
 }
 
 const roleName = (target) => target.slice('azure-intent-'.length);
+
+const forbiddenHostSetting =
+  /^(?:AzureWebJobsStorage|WEBSITE_RUN_FROM_PACKAGE|DATABASE_URL|AZURE_CLIENT_SECRET|AZURE_QUORUM_ENABLED)$/i;
 
 const sharedSettings = [
   'AZURE_WORKFLOW_VERSION',
@@ -58,6 +62,12 @@ function verifyHostBinding(binding, target) {
   const hostname = binding.hostnames[role];
   const settings = binding.settings[target];
   const controller = binding.settings['azure-intent-controller'];
+  if (
+    Object.entries(settings).some(
+      ([key, value]) => forbiddenHostSetting.test(key) || typeof value !== 'string',
+    )
+  )
+    throw new Error('Unexpected private intent settings for ' + target);
   const github = Object.keys(settings).filter((key) => /^INTENT_GITHUB_/i.test(key));
   if (
     github.length &&
@@ -172,8 +182,6 @@ function verifyManagedSite(binding, role, app, expected, settings) {
 
 function verifyLiveHost(binding, target, site, settings) {
   const expected = binding.settings[target];
-  const forbidden =
-    /^(?:AzureWebJobsStorage|WEBSITE_RUN_FROM_PACKAGE|DATABASE_URL|AZURE_CLIENT_SECRET|AZURE_QUORUM_ENABLED)$/i;
   const owned =
     /^(?:AZURE_INTENT_|INTENT_|IntentStorage|AzureFunctionsJobHost__extensions__durableTask__|AZURE_COPILOT_|COPILOT_|AZURE_KEY_VAULT_|AZURE_BLOB_|AZURE_POSTGRES_)/i;
   const [identity] = Object.values(site.identity.userAssignedIdentities);
@@ -187,7 +195,7 @@ function verifyLiveHost(binding, target, site, settings) {
       ([key, value]) => typeof value !== 'string' || settings[key] !== value,
     ) ||
     Object.keys(settings).some(
-      (key) => forbidden.test(key) || (owned.test(key) && !Object.hasOwn(expected, key)),
+      (key) => forbiddenHostSetting.test(key) || (owned.test(key) && !Object.hasOwn(expected, key)),
     )
   )
     throw new Error('Unexpected private intent settings for ' + target);
@@ -246,20 +254,20 @@ export const intentMaintenance = (stage) =>
 
 // Only the worker image, capacity, pool and matching runtime may change.
 // Rebuild the permitted source binding and compare it with the protected
-// output as well as the release journal before using either pool.
-function verifySource(binding, source, record) {
+// output. Publication must also match the source against the live journal.
+function verifySource(binding, source) {
   const settings = structuredClone(binding.settings);
   const controller = settings['azure-intent-controller'];
-  controller.INTENT_SESSION_POOL_ORIGIN = record.pool_origin;
+  controller.INTENT_SESSION_POOL_ORIGIN = source.pool_origin;
   controller.INTENT_RUNTIME_VERSION = intentRuntimeVersion(
     source.settings['azure-intent-controller'].INTENT_RUNTIME_VERSION,
   );
   const expected = {
     ...binding,
     settings,
-    worker_digest: record.worker_digest,
-    pool_origin: record.pool_origin,
-    pool_settings: record.pool_settings,
+    worker_digest: source.worker_digest,
+    pool_origin: source.pool_origin,
+    pool_settings: source.pool_settings,
   };
   if (
     !isDeepStrictEqual(source, expected) ||
@@ -269,28 +277,19 @@ function verifySource(binding, source, record) {
   )
     throw new Error('Unverified intent release source');
   verifyIntentBinding(source, {
-    worker_digest: record.worker_digest,
+    worker_digest: source.worker_digest,
     runtime_version: controller.INTENT_RUNTIME_VERSION,
   });
   return source;
 }
 
-export async function publishIntentRelease({
+export async function preflightIntentRelease({
   stage,
   directory,
   binding,
   revision,
   approvedHash,
   env = process.env,
-  credential,
-  getAssertion,
-  fetcher = fetch,
-  registryTransport,
-  journalTransport,
-  drainCredential,
-  drainDatabase,
-  wait,
-  log,
 }) {
   const publish = stage === 'worker';
   if (!intentStages.includes(stage)) throw new Error('Unknown intent release stage');
@@ -314,7 +313,7 @@ export async function publishIntentRelease({
   // Forward publication must match both the trusted checkout and the
   // protected approval. Lifecycle work follows the anchored release hash,
   // even after the default branch has adopted a different catalog.
-  const { worker_digest, runtime_version, npm_approval_sha256 } = release;
+  const { npm_approval_sha256 } = release;
   if (
     !lifecycle &&
     (release.version !== 2 ||
@@ -322,9 +321,9 @@ export async function publishIntentRelease({
       npm_approval_sha256 !== verifiedCatalog().sha256)
   )
     throw new Error('Missing or mismatched intent npm approval');
-  const reference = registry.hostname + '/intent-worker@' + worker_digest;
   const from = env.INTENT_RELEASE_FROM;
   let pool;
+  let sourceBinding = binding;
   if (publish) {
     if (
       binding.kind !== 'intent-worker' ||
@@ -334,8 +333,25 @@ export async function publishIntentRelease({
       throw new Error('Expected a dedicated intent worker publisher');
   } else {
     pool = verifyIntentBinding(binding, release);
+    approvedAnchor(env.INTENT_JOURNAL_ANCHOR);
+    if (lifecycle && !rollback && from !== approvedHash)
+      throw new Error('Expected the current verified intent release');
+    if (rollback && (from === 'initial' || from === approvedHash))
+      throw new Error('Rollback requires the approved source and last verified release');
+    if (
+      stage === 'drain' &&
+      (!/^[a-f0-9]{40}$/.test(revision) || !/^[a-f0-9]{64}$/.test(approvedHash))
+    )
+      throw new Error('Invalid intent drain release pins');
     if (lifecycle || Object.hasOwn(binding, 'drain_client_id') || env.INTENT_DRAIN_BINDING) {
-      verifyIntentDrainTarget(binding, JSON.parse(env.INTENT_DRAIN_BINDING || 'null'));
+      const verifier = verifyIntentDrainTarget(
+        binding,
+        JSON.parse(env.INTENT_DRAIN_BINDING || 'null'),
+      );
+      if ((stage === 'applications' || rollback) && env.INTENT_SOURCE_BINDING) {
+        sourceBinding = verifySource(binding, JSON.parse(env.INTENT_SOURCE_BINDING));
+        verifyIntentDrainTarget(sourceBinding, verifier);
+      }
       if (
         !binding.settings['azure-intent-controller'].AzureWebJobsStorage__accountName ||
         ((lifecycle || from !== 'initial') && !env.INTENT_JOURNAL_ANCHOR) ||
@@ -349,11 +365,44 @@ export async function publishIntentRelease({
     if (!/^(initial|[a-f0-9]{64})$/.test(from))
       throw new Error('Expected the approved intent source');
   }
+  return { registry, release, image, from, pool, sourceBinding };
+}
+
+export async function publishIntentRelease({
+  stage,
+  directory,
+  binding,
+  revision,
+  approvedHash,
+  env = process.env,
+  credential,
+  getAssertion,
+  fetcher = fetch,
+  registryTransport,
+  journalTransport,
+  drainCredential,
+  drainDatabase,
+  wait,
+  log,
+}) {
+  const publish = stage === 'worker';
+  const lifecycle = intentMaintenance(stage);
+  const rollback = stage === 'rollback';
+  const { registry, release, image, from, pool, sourceBinding } = await preflightIntentRelease({
+    stage,
+    directory,
+    binding,
+    revision,
+    approvedHash,
+    env,
+  });
   const request = {
     credential: credential ?? federatedCredential(binding, env, getAssertion),
     fetcher,
     signal: AbortSignal.timeout(15 * 60 * 1000),
   };
+  const { worker_digest, runtime_version, npm_approval_sha256 } = release;
+  const reference = registry.hostname + '/intent-worker@' + worker_digest;
   if (stage !== 'drain')
     await publishRegistryImage(
       registry,
@@ -388,14 +437,15 @@ export async function publishIntentRelease({
       pool_settings: binding.pool_settings,
     },
   });
-  const source =
-    plan.drainSource && binding.drain_client_id
-      ? verifySource(
-          binding,
-          env.INTENT_SOURCE_BINDING ? JSON.parse(env.INTENT_SOURCE_BINDING) : binding,
-          plan.drainSource,
-        )
-      : binding;
+  const source = plan.drainSource && binding.drain_client_id ? sourceBinding : binding;
+  if (
+    plan.drainSource &&
+    binding.drain_client_id &&
+    (source.worker_digest !== plan.drainSource.worker_digest ||
+      source.pool_origin !== plan.drainSource.pool_origin ||
+      !isDeepStrictEqual(source.pool_settings, plan.drainSource.pool_settings))
+  )
+    throw new Error('Unverified intent release source');
   async function verifyPools() {
     const probe = { ...request, signal: AbortSignal.timeout(30000) };
     await checkPool(binding, pool, reference, probe, 'intent');

@@ -1978,3 +1978,65 @@ test('a retained image cannot restore a pool exposing its pull identity or runni
   assert.deepEqual(state.commands, []);
   assert.deepEqual(state.uploads, []);
 });
+
+test('Quorum rejects invalid verifier, journal and restore configuration before acquiring tokens', async (t) => {
+  const { options, state } = await pairedReleases(t);
+  let calls = 0;
+  const publish = (stage, extra) =>
+    publishQuorumRelease({
+      ...options,
+      stage,
+      credential: {
+        getToken() {
+          calls++;
+          throw new Error('Unexpected authentication');
+        },
+      },
+      env: { ...options.env, ...extra },
+    });
+  const verifier = JSON.parse(options.env.QUORUM_DRAIN_BINDING);
+  await assert.rejects(
+    publish('restore', {
+      QUORUM_DRAIN_BINDING: JSON.stringify({ ...verifier, client_id: options.binding.client_id }),
+    }),
+    /drain binding/,
+  );
+  await assert.rejects(publish('restore', { QUORUM_JOURNAL_ANCHOR: '{}' }), /journal anchor/);
+  await assert.rejects(publish('readiness', { QUORUM_RESTORE_BACKEND: '{}' }), /protected backend/);
+  const vars = JSON.parse(options.env.QUORUM_RESTORE_TFVARS);
+  vars.quorum_host.hub_name = 'DifferentHub';
+  await assert.rejects(
+    publish('restore', { QUORUM_RESTORE_TFVARS: JSON.stringify(vars) }),
+    /protected backend/,
+  );
+  const { apps, worker } = await releaseFixture(t);
+  const credential = {
+    getToken() {
+      calls++;
+      throw new Error('Unexpected authentication');
+    },
+  };
+  await assert.rejects(
+    publishQuorumRelease({
+      ...apps,
+      stage: 'reconcile',
+      credential,
+      env: {
+        ...apps.env,
+        QUORUM_DRAIN_BINDING: JSON.stringify(verifier),
+        QUORUM_JOURNAL_RECONCILIATION: '{}',
+      },
+    }),
+    /journal versions/,
+  );
+  await assert.rejects(
+    publishQuorumRelease({
+      ...worker,
+      credential,
+      binding: { ...worker.binding, kind: 'intent-worker' },
+    }),
+    /dedicated image publisher/,
+  );
+  assert.equal(calls, 0);
+  assert.deepEqual(state.commands, []);
+});

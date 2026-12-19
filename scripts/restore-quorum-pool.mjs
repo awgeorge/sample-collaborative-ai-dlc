@@ -90,7 +90,9 @@ export function checkRestorationPlan(plan, source, target, retry, routes) {
   return update;
 }
 
-function restoreInputs(env, source, target, verifier) {
+// Before authentication we know the candidate digest. Only the journal
+// can supply its retained capacity and settings for the final comparison.
+export function restoreInputs(env, source, digest, verifier) {
   const backend = JSON.parse(env.QUORUM_RESTORE_BACKEND);
   const variables = JSON.parse(env.QUORUM_RESTORE_TFVARS);
   const { quorum } = variables;
@@ -112,12 +114,16 @@ function restoreInputs(env, source, target, verifier) {
     variables.quorum_host?.hub_name !== verifier.hub_name ||
     (variables.quorum_host?.partition_count ?? 4) !== verifier.partition_count ||
     limit(source.worker_digest) !== source.pool_settings.max_sessions ||
-    limit(target.worker_digest) !== target.pool_settings.max_sessions ||
-    (quorum.copilot_egress ?? 'disabled') !== target.pool_settings.copilot_egress
+    source.worker_digest === digest ||
+    !Number.isSafeInteger(limit(digest)) ||
+    limit(digest) < 1 ||
+    (quorum.copilot_egress ?? 'disabled') !== source.pool_settings.copilot_egress
   )
-    throw new Error('Expected the protected backend and configured worker pools');
-  quorum.active_worker_digest = target.worker_digest;
-  return { backend, variables };
+    throw new Error(
+      'Expected the protected backend and configured worker pools with matching source',
+    );
+  quorum.active_worker_digest = digest;
+  return { backend, variables, capacity: limit(digest) };
 }
 
 export async function restoreQuorumPool({
@@ -132,7 +138,17 @@ export async function restoreQuorumPool({
   getAssertion,
   execute = run,
 }) {
-  const { backend, variables } = restoreInputs(env, source, target, verifier);
+  const { backend, variables, capacity } = restoreInputs(
+    env,
+    source,
+    target.worker_digest,
+    verifier,
+  );
+  if (
+    capacity !== target.pool_settings?.max_sessions ||
+    target.pool_settings.copilot_egress !== source.pool_settings.copilot_egress
+  )
+    throw new Error('Expected the protected backend and configured worker pools');
   const cwd = await mkdtemp(path.join(tmpdir(), 'quorum-restore-'));
   async function terraform(...args) {
     const assertion = getAssertion

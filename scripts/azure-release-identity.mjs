@@ -15,14 +15,19 @@ export function releaseGroup(binding) {
   return '/subscriptions/' + subscription_id + '/resourceGroups/' + prefix + '-platform';
 }
 
-export function federatedCredential(binding, env, getAssertion) {
+export function verifyReleaseIdentity(binding, env) {
   if (
     env.AZURE_SUBSCRIPTION_ID !== binding.subscription_id ||
     env.AZURE_TENANT_ID !== binding.tenant_id ||
     env.AZURE_CLIENT_ID !== binding.client_id ||
-    (!env.AZURE_FEDERATED_TOKEN_FILE && !getAssertion) ||
     env.AZURE_KUBERNETES_TOKEN_PROXY
   )
+    throw new Error('Expected the deployment workload identity and explicit subscription');
+}
+
+export function federatedCredential(binding, env, getAssertion) {
+  verifyReleaseIdentity(binding, env);
+  if (!env.AZURE_FEDERATED_TOKEN_FILE && !getAssertion)
     throw new Error('Expected the deployment workload identity and explicit subscription');
   const authorityHost = 'https://login.microsoftonline.com';
   if (getAssertion)

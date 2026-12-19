@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { federatedCredential } from './azure-release-identity.mjs';
+import { drainTarget, federatedCredential } from './azure-release-identity.mjs';
 import {
   registryTarget,
   poolTarget,
@@ -10,12 +10,14 @@ import {
 export { registryTarget, poolTarget };
 import { deployAzureFunctions, deploymentSites } from './deploy-azure-functions.mjs';
 import { withVerifiedDrain } from './quorum-drain.mjs';
-import { restoreQuorumPool } from './restore-quorum-pool.mjs';
+import { restoreInputs, restoreQuorumPool } from './restore-quorum-pool.mjs';
 import { verifyQuorumRelease } from './package-quorum-release.mjs';
 import {
   journalTarget,
   planApplicationRelease,
   validatePoolSettings,
+  approvedAnchor,
+  reconciliationApproval,
 } from './quorum-release-journal.mjs';
 
 export const publicationStages = [
@@ -106,6 +108,52 @@ async function deployDrainedApplications(
   return plan.complete(result);
 }
 
+export async function preflightQuorumRelease({
+  stage,
+  directory,
+  binding,
+  revision,
+  approvedHash,
+  env = process.env,
+}) {
+  if (!publicationStages.includes(stage)) throw new Error('Unknown Quorum release stage');
+  const publish = stage === 'worker';
+  const preview = stage === 'readiness';
+  const restore = stage === 'restore' || preview;
+  const registry = registryTarget(binding);
+  const { hostname } = registry;
+  const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
+  const reference = hostname + '/' + repository + '@' + release.worker_digest;
+  if (publish) {
+    if (binding.sites !== undefined || binding.kind !== undefined)
+      throw new Error('Expected a dedicated image publisher');
+  } else {
+    deploymentSites(binding);
+    poolTarget(binding, restore ? binding.worker_digest : release.worker_digest);
+    if (
+      restore &&
+      ((!preview && env.QUORUM_POOL_RESTORE_ENABLED !== 'true') ||
+        !/^[a-f0-9]{64}$/.test(env.QUORUM_RELEASE_FROM) ||
+        !env.QUORUM_DRAIN_BINDING ||
+        !binding.pool_settings)
+    )
+      throw new Error('Expected protected source and drain verifier settings');
+    if (zipStage(stage) && !env.QUORUM_DRAIN_BINDING)
+      throw new Error('Expected a protected ZIP drain verifier');
+    approvedAnchor(env.QUORUM_JOURNAL_ANCHOR);
+    if (stage === 'reconcile') reconciliationApproval(env.QUORUM_JOURNAL_RECONCILIATION);
+    if (historicalStage(stage)) {
+      const verifier = drainTarget(binding, JSON.parse(env.QUORUM_DRAIN_BINDING));
+      if (restore) restoreInputs(env, binding, release.worker_digest, verifier);
+    }
+    journalTarget(binding);
+    if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
+    if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
+      throw new Error('Expected an approved release source');
+  }
+  return { publish, preview, restore, registry, release, image, reference };
+}
+
 export async function publishQuorumRelease({
   stage,
   directory,
@@ -124,34 +172,8 @@ export async function publishQuorumRelease({
   wait,
   log = console.log,
 }) {
-  if (!publicationStages.includes(stage)) throw new Error('Unknown Quorum release stage');
-  const publish = stage === 'worker';
-  const preview = stage === 'readiness';
-  const restore = stage === 'restore' || preview;
-  const registry = registryTarget(binding);
-  const { hostname } = registry;
-  const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
-  const reference = hostname + '/' + repository + '@' + release.worker_digest;
-  if (publish) {
-    if (binding.sites !== undefined) throw new Error('Expected a dedicated image publisher');
-  } else {
-    deploymentSites(binding);
-    poolTarget(binding, restore ? binding.worker_digest : release.worker_digest);
-    if (
-      restore &&
-      ((!preview && env.QUORUM_POOL_RESTORE_ENABLED !== 'true') ||
-        !/^[a-f0-9]{64}$/.test(env.QUORUM_RELEASE_FROM) ||
-        !env.QUORUM_DRAIN_BINDING ||
-        !binding.pool_settings)
-    )
-      throw new Error('Expected protected source and drain verifier settings');
-    if (zipStage(stage) && !env.QUORUM_DRAIN_BINDING)
-      throw new Error('Expected a protected ZIP drain verifier');
-    journalTarget(binding);
-    if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
-    if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
-      throw new Error('Expected an approved release source');
-  }
+  const { publish, preview, restore, registry, release, image, reference } =
+    await preflightQuorumRelease({ stage, directory, binding, revision, approvedHash, env });
   const request = {
     credential: credential ?? federatedCredential(binding, env, getAssertion),
     fetcher,
@@ -220,7 +242,7 @@ export async function publishQuorumRelease({
         checkPool(
           source,
           poolTarget(source, source.worker_digest),
-          hostname + '/' + repository + '@' + source.worker_digest,
+          registry.hostname + '/' + repository + '@' + source.worker_digest,
           { ...request, signal: AbortSignal.timeout(30000) },
         );
       await verifySource();
