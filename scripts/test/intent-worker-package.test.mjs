@@ -35,6 +35,11 @@ test('the isolated worker starts from a reproducible standalone context with pin
   assert.equal(binary.optional, undefined);
   const docker = await read('Dockerfile');
   assert.match(docker, /FROM node:.+@sha256:[0-9a-f]{64}/);
+  // Installing tools alone leaves vulnerable packages inherited from the pinned base.
+  assert.match(
+    docker.replaceAll(/\\\n/g, ' '),
+    /^RUN apt-get update\s+&& apt-get upgrade\b.*&& apt-get install\b/m,
+  );
   assert.match(docker, /USER node\nEXPOSE 8080/);
   assert.doesNotMatch(docker, /COPY \. |ADD |--mount=type=secret/);
   assert.match(await read('.dockerignore'), /^\*\n/);
