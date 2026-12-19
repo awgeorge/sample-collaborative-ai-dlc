@@ -362,7 +362,10 @@ export async function preflightIntentRelease({
       )
         throw new Error('Missing protected intent lifecycle settings');
     }
-    if (!/^(initial|[a-f0-9]{64})$/.test(from))
+    if (
+      !/^(initial|[a-f0-9]{64})$/.test(from) ||
+      (stage === 'applications' && from === approvedHash)
+    )
       throw new Error('Expected the approved intent source');
   }
   return { registry, release, image, from, pool, sourceBinding };

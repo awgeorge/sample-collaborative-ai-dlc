@@ -1046,6 +1046,7 @@ test('malformed anchors, conflicting sources and forbidden settings stop before 
       },
     });
   await assert.rejects(publish({ INTENT_JOURNAL_ANCHOR: '{}' }), /journal anchor/);
+  await assert.rejects(publish({ INTENT_RELEASE_FROM: apps.approvedHash }), /intent source/);
   await assert.rejects(
     publish({
       INTENT_SOURCE_BINDING: JSON.stringify({ ...first.apps.binding, tenant_id: id(9) }),

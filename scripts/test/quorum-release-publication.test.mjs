@@ -2025,10 +2025,15 @@ test('Quorum rejects invalid verifier, journal and restore configuration before 
       env: {
         ...apps.env,
         QUORUM_DRAIN_BINDING: JSON.stringify(verifier),
+        QUORUM_RELEASE_FROM: hash('previous'),
         QUORUM_JOURNAL_RECONCILIATION: '{}',
       },
     }),
     /journal versions/,
+  );
+  await assert.rejects(
+    publishQuorumRelease({ ...apps, credential, env: { QUORUM_RELEASE_FROM: apps.approvedHash } }),
+    /release source/,
   );
   await assert.rejects(
     publishQuorumRelease({
@@ -2044,13 +2049,13 @@ test('Quorum rejects invalid verifier, journal and restore configuration before 
 
 test('offline Quorum readiness validates the retained worker and backend without running Terraform', async (t) => {
   const { options, state } = await pairedReleases(t);
-  const { binding, directory, approvedHash, revision } = options;
+  const { binding, directory, approvedHash } = options;
   const env = {
     ...options.env,
     QUORUM_RELEASES_ENABLED: 'true',
     QUORUM_RELEASE_BINDING: JSON.stringify(binding),
     QUORUM_APPROVED_SHA256: approvedHash,
-    QUORUM_CANDIDATE_REVISION: revision,
+    QUORUM_CANDIDATE_REVISION: options.revision,
     AZURE_SUBSCRIPTION_ID: binding.subscription_id,
     AZURE_TENANT_ID: binding.tenant_id,
     AZURE_CLIENT_ID: binding.client_id,

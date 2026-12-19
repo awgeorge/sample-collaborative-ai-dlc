@@ -96,8 +96,8 @@ export function restoreInputs(env, source, digest, verifier) {
   const backend = JSON.parse(env.QUORUM_RESTORE_BACKEND);
   const variables = JSON.parse(env.QUORUM_RESTORE_TFVARS);
   const { quorum } = variables;
-  const limit = (digest) =>
-    quorum.worker_digest === digest ? quorum.max_sessions : quorum.additional_workers?.[digest];
+  const limit = (worker) =>
+    quorum.worker_digest === worker ? quorum.max_sessions : quorum.additional_workers?.[worker];
   if (
     !Object.values(backend).every((value) => typeof value === 'string') ||
     !/^[a-z0-9]{3,24}$/.test(backend.storage_account_name ?? '') ||

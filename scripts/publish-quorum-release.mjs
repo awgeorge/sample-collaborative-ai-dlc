@@ -148,7 +148,10 @@ export async function preflightQuorumRelease({
     }
     journalTarget(binding);
     if (binding.pool_settings !== undefined) validatePoolSettings(binding.pool_settings);
-    if (!/^(initial|[a-f0-9]{64})$/.test(env.QUORUM_RELEASE_FROM))
+    const from = env.QUORUM_RELEASE_FROM;
+    if (from === 'initial' && zipStage(stage) && stage !== 'recover')
+      throw new Error('Rollback requires the approved source and last verified release');
+    if (!/^(initial|[a-f0-9]{64})$/.test(from) || from === approvedHash)
       throw new Error('Expected an approved release source');
   }
   return { publish, preview, restore, registry, release, image, reference };
