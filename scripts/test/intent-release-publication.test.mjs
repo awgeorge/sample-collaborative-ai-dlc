@@ -1171,6 +1171,9 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
   await assert.rejects(run('isolation'), /intent readiness/);
   assert.equal(isolated.probes, 7);
   assert.equal(receipt.queuesChecked, 7);
+  assert.equal(receipt.poolSha256, proof.poolSha256);
+  assert.equal(receipt.copilotEgress, proof.isolation.copilotEgress);
+  assert.equal(receipt.workerDigest, proof.isolation.workerDigest);
   assert.equal(receipt.deploymentSha256, deploymentDigest(binding));
   assert.equal(
     receipt.dashboardRouteSha256,

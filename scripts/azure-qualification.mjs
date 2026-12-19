@@ -11,7 +11,7 @@ import {
 import { readPlatformJsonFile } from './platform-json.mjs';
 import { exerciseRealtime } from './azure-qualification-realtime.mjs';
 
-const usage = `npm run azure:qualify -- --binding smoke.json --file qualification.json [--deployment evidence.json] [--live]
+const usage = `npm run azure:qualify -- --binding smoke.json --file qualification.json [--deployment evidence.json [--require-isolation]] [--live]
 Offline by default. --live exercises an approved disposable draft and posts and redacts a test message.`;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const identities = ['ownerUserId', 'viewerUserId', 'outsiderUserId'];
@@ -120,6 +120,7 @@ export async function qualifyAzure(args, { env = process.env, fetcher, connect, 
       options: {
         file: { type: 'string' },
         deployment: { type: 'string' },
+        'require-isolation': { type: 'boolean' },
         binding: { type: 'string' },
         live: { type: 'boolean' },
       },
@@ -128,6 +129,7 @@ export async function qualifyAzure(args, { env = process.env, fetcher, connect, 
       !values.file ||
       !values.binding ||
       values.deployment === '' ||
+      (values['require-isolation'] && !values.deployment) ||
       (env.AZURE_DEPLOYMENT_EVIDENCE_SHA256 !== undefined && !values.deployment)
     )
       throw new Error();

@@ -1,5 +1,9 @@
 import { workerNetworkProfile } from './azure-release-registry.mjs';
-import { deploymentDigest, intentDashboardDigest } from './azure-deployment-evidence.mjs';
+import {
+  deploymentDigest,
+  intentDashboardDigest,
+  workerPoolDigest,
+} from './azure-deployment-evidence.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { verifyReleaseIdentity } from './azure-release-identity.mjs';
 import { approvedAnchor } from './quorum-release-journal.mjs';
@@ -71,6 +75,11 @@ export async function smokeRelease(name, state, directory, check, services) {
         );
   return {
     deploymentSha256: deploymentDigest(input.binding),
+    ...(state !== 'stopped' && { poolSha256: workerPoolDigest(input.binding) }),
+    ...(state === 'active' && {
+      workerDigest: input.binding.worker_digest,
+      copilotEgress: input.binding.pool_settings.copilot_egress,
+    }),
     ...(dashboardRouteSha256 && { dashboardRouteSha256 }),
     state,
     ...(state === 'isolation' && { isolation: drain.isolation }),

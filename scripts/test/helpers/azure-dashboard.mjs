@@ -201,7 +201,7 @@ export function qualification(t, options = {}) {
   return { ...fixture, scope, approve, args: ['--binding', file, '--file', input] };
 }
 
-export function deploymentEvidence({ env, receipt, file, args }) {
+export function deploymentEvidence({ env, receipt, file, args }, { isolation = false } = {}) {
   env.AZURE_BOOTSTRAP_APPROVED_SHA256 = sha('seed');
   env.AZURE_SUBSCRIPTION_ID = randomUUID();
   const deploymentSha256 = deploymentDigest({
@@ -247,6 +247,20 @@ export function deploymentEvidence({ env, receipt, file, args }) {
   };
   const target = path.join(path.dirname(file), 'evidence.json');
   args.push('--deployment', target);
+  if (isolation) {
+    args.push('--require-isolation');
+    for (const role of ['intent', 'quorum']) {
+      evidence[role].poolSha256 = sha(role + '-pool');
+      evidence[role].workerDigest = 'sha256:' + sha(role);
+      evidence[role].copilotEgress = 'business';
+      evidence[role + '-isolation'] = {
+        ...evidence[role],
+        state: 'isolation',
+        checks: ['worker isolation and session retirement'],
+        isolation: { version: 1, workerDigest: 'sha256:' + sha(role), copilotEgress: 'business' },
+      };
+    }
+  }
   function seal(input = evidence) {
     const bytes = JSON.stringify(input);
     writeFileSync(target, bytes);

@@ -115,10 +115,11 @@ async function deployment() {
 
 it('qualifies three Entra identities and both transports with no execution or sensitive receipt data', async () => {
   const { run, requests, owner, state, scope, stored, eventUrl, fixture } = await deployment();
-  deploymentEvidence(fixture);
+  deploymentEvidence(fixture, { isolation: true });
   const receipt = await run();
   expect(receipt).toMatchObject({
     stage: 'deployment',
+    isolationReceipts: 2,
     evidenceSha256: fixture.env.AZURE_DEPLOYMENT_EVIDENCE_SHA256,
     seedSha256: fixture.env.AZURE_BOOTSTRAP_APPROVED_SHA256,
     verified: true,

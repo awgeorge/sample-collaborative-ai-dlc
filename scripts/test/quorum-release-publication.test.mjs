@@ -2217,6 +2217,10 @@ test('Quorum isolates a stopped disposable worker and rechecks pool, journal, se
   first.pool.customContainerTemplate.containers[0].env.push(profile);
   await run('activate');
   await assert.rejects(smoke('isolation'), /stopped Quorum/);
+  const active = await smoke('active');
+  assert.equal(active.poolSha256, proof.poolSha256);
+  assert.equal(active.workerDigest, proof.isolation.workerDigest);
+  assert.equal(active.copilotEgress, proof.isolation.copilotEgress);
   assert.equal(isolated.probes, 6);
 });
 

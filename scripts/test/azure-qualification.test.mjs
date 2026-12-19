@@ -141,3 +141,43 @@ test('rejects stale, mismatched or incomplete evidence before reading tokens or 
   await assert.rejects(run(), /delegated API tokens/);
   assert.deepEqual(requests, []);
 });
+
+test('optional deployment gate requires fresh pre-activation evidence from every exact worker pool', async (t) => {
+  const fixture = qualification(t);
+  const { args, env, fetcher, requests } = fixture;
+  await assert.rejects(
+    qualifyAzure([...args, '--require-isolation'], { env, fetcher }),
+    /--deployment/,
+  );
+  const { evidence, seal } = deploymentEvidence(fixture, { isolation: true });
+  const run = () => qualifyAzure(args, { env, fetcher });
+  assert.equal((await run()).isolationReceipts, 2);
+  const probe = evidence['intent-isolation'];
+  for (const patch of [
+    { state: 'active' },
+    { poolSha256: evidence.quorum.poolSha256 },
+    { revision: 'f'.repeat(40) },
+    { verifiedAt: new Date(Date.now() - 3600000).toISOString() },
+    { stage: 'quorum' },
+    { queuesChecked: 7 },
+    { isolation: { ...probe.isolation, copilotEgress: 'disabled' } },
+    { isolation: { ...probe.isolation, copilotEgress: 'enterprise' } },
+    { isolation: { ...probe.isolation, workerDigest: evidence.quorum.workerDigest } },
+    { sha256: evidence.quorum.sha256 },
+    { deploymentSha256: 'b'.repeat(64) },
+  ]) {
+    seal({ ...evidence, 'intent-isolation': { ...probe, ...patch } });
+    await assert.rejects(run(), /host evidence/);
+  }
+  seal({
+    ...evidence,
+    intent: {
+      ...evidence.intent,
+      verifiedAt: new Date(Date.parse(probe.verifiedAt) - 1).toISOString(),
+    },
+  });
+  await assert.rejects(run(), /host evidence/);
+  seal({ ...evidence, 'quorum-isolation': undefined });
+  await assert.rejects(run(), /host evidence/);
+  assert.deepEqual(requests, []);
+});
