@@ -9,7 +9,18 @@ on:
       stage:
         description: Prepare, publish or manage a hosted intent release
         type: choice
-        options: [prepare, worker, applications, readiness, drain, activate, rollback]
+        options:
+          [
+            prepare,
+            worker,
+            applications,
+            readiness,
+            drain,
+            activate,
+            rollback,
+            smoke-stopped,
+            smoke-active,
+          ]
         default: prepare
         required: true
       candidate_run_id:
@@ -71,6 +82,7 @@ jobs:
       vars.INTENT_RELEASES_ENABLED == 'true' &&
       (inputs.stage == 'worker' || inputs.stage == 'applications' ||
        inputs.stage == 'readiness' || inputs.stage == 'drain' ||
+       inputs.stage == 'smoke-stopped' || inputs.stage == 'smoke-active' ||
        (inputs.stage == 'activate' && vars.INTENT_ACTIVATION_ENABLED == 'true') ||
        (inputs.stage == 'rollback' && vars.INTENT_ROLLBACK_ENABLED == 'true')) &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)

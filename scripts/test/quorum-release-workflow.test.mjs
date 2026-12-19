@@ -31,6 +31,7 @@ test('only manual protected publication can request OIDC and the build only prod
     'reconcile',
     'readiness',
     'restore',
+    'smoke-stopped',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
     'stage',
@@ -49,6 +50,7 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.match(publish.if, /inputs.stage == 'rollback'/);
   assert.match(publish.if, /inputs.stage == 'history'/);
   assert.match(publish.if, /inputs.stage == 'reconcile'/);
+  assert.match(publish.if, /inputs.stage == 'smoke-stopped'/);
   assert.equal(publish.steps[0].with.ref, undefined);
   for (const job of [prepare, publish]) {
     assert.match(job.if, /default_branch/);
@@ -103,7 +105,7 @@ test('ZIP recovery, rollback, history and reconciliation select the protected ZI
   const { publish } = workflow.jobs;
   assert.match(
     publish.environment,
-    /\(inputs.stage == 'recover' \|\| inputs.stage == 'rollback' \|\| inputs.stage == 'history' \|\| inputs.stage == 'reconcile'\) && 'quorum-zip-recovery'/,
+    /\(inputs.stage == 'recover' \|\| inputs.stage == 'rollback' \|\| inputs.stage == 'smoke-stopped' \|\| inputs.stage == 'history' \|\| inputs.stage == 'reconcile'\) && 'quorum-zip-recovery'/,
   );
   assert.equal(
     publish.steps.at(-1).env.QUORUM_DRAIN_BINDING,
@@ -144,7 +146,16 @@ test('download is pinned to the successful prepare attempt on the same repositor
   assert.deepEqual(await check({}), { name: 'quorum-123-2', revision });
   const older = 'b'.repeat(40);
   await assert.rejects(check({ head_sha: older }, '123', 'applications'), /successful Quorum/);
-  for (const stage of ['recover', 'rollback', 'history', 'reconcile', 'readiness', 'restore']) {
+  await assert.rejects(check({}, '123', 'smoke-active'), /Unknown/);
+  for (const stage of [
+    'recover',
+    'rollback',
+    'history',
+    'reconcile',
+    'readiness',
+    'restore',
+    'smoke-stopped',
+  ]) {
     assert.deepEqual(await check({ head_sha: older }, '123', stage), {
       name: 'quorum-123-2',
       revision: older,

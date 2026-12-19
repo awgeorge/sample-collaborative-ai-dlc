@@ -19,6 +19,12 @@ export async function publishFromActions(
   } catch {
     // SDK failures can include request bodies or headers.
     const stage = context.payload.inputs?.stage;
+    if (stage === 'smoke-stopped') {
+      core.setFailed(
+        'Quorum smoke check failed. Verify the current journal anchor, approved candidate, host state and drain evidence.',
+      );
+      return;
+    }
     if (stage === 'history') {
       core.setFailed(
         'Quorum journal history could not be verified. Check retained versions, operation IDs, stopped routes and drain evidence before selecting a source.',

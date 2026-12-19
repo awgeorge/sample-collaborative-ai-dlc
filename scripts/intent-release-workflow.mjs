@@ -25,6 +25,12 @@ export async function publishFromActions(
   } catch {
     // Never report raw SDK errors, settings, IDs of runs or session data.
     const stage = context.payload.inputs?.stage;
+    if (stage === 'smoke-stopped' || stage === 'smoke-active') {
+      core.setFailed(
+        'Intent smoke check failed. Verify the current journal anchor, approved candidate, host state and drain evidence.',
+      );
+      return;
+    }
     if (intentMaintenance(stage)) {
       core.setFailed(
         stage === 'drain' || stage === 'rollback'

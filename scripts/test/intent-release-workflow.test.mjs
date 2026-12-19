@@ -32,6 +32,8 @@ test('only manual protected publication can request OIDC and the build only prod
     'drain',
     'activate',
     'rollback',
+    'smoke-stopped',
+    'smoke-active',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
     'stage',
@@ -60,6 +62,7 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.match(publish.environment, /'activate' && 'intent-activation'/);
   assert.match(publish.environment, /'rollback' && 'intent-rollback'/);
   assert.match(publish.environment, /'intent-maintenance'/);
+  assert.match(publish.if, /inputs.stage == 'smoke-stopped' \|\| inputs.stage == 'smoke-active'/);
   assert.match(publish.if, /'activate' && vars.INTENT_ACTIVATION_ENABLED == 'true'/);
   assert.match(publish.if, /'rollback' && vars.INTENT_ROLLBACK_ENABLED == 'true'/);
   assert.equal(publish.steps[0].with.ref, undefined);
@@ -137,7 +140,16 @@ test('accepts the same-revision intent candidate from the successful default bra
     await assert.rejects(check({ event: 'push', ...change }), /successful Intent/);
   for (const stage of ['prepare', 'recover', 'restore'])
     await assert.rejects(check({}, '123', stage), /Unknown/);
-  for (const stage of ['worker', 'applications', 'readiness', 'drain', 'activate', 'rollback']) {
+  for (const stage of [
+    'worker',
+    'applications',
+    'readiness',
+    'drain',
+    'activate',
+    'rollback',
+    'smoke-stopped',
+    'smoke-active',
+  ]) {
     const historical = { head_sha: 'b'.repeat(40) };
     if (['worker', 'applications'].includes(stage)) {
       await assert.rejects(check(historical, '123', stage), /successful Intent/);

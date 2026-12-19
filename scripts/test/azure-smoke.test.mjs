@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createAzureApi } from '../../lambda/azure-api/http.js';
 import { createCopilotBrokerApi } from '../../lambda/azure-broker/http.js';
+import { runPublication } from '../azure-release-workflow.mjs';
 import { smokeAzure } from '../azure-smoke.mjs';
 
 const origin = 'https://dashboard.example.test';
@@ -248,4 +249,61 @@ test('CLI requires explicit live mode and never echoes a supplied path or token'
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /Requires explicit --live/);
   assert.ok(!result.stderr.includes(marker));
+});
+
+test('protected manual smoke dispatch verifies the selected release without calling publication', async () => {
+  for (const [name, state] of [
+    ['intent', 'stopped'],
+    ['intent', 'active'],
+    ['quorum', 'stopped'],
+  ]) {
+    const profile = { name, label: name, publicationStages: [], historicalStage: () => false };
+    const stage = 'smoke-' + state;
+    const context = {
+      eventName: 'workflow_dispatch',
+      ref: 'refs/heads/main',
+      sha: 'a'.repeat(40),
+      payload: { inputs: { stage }, repository: { default_branch: 'main' } },
+    };
+    const prefix = name.toUpperCase();
+    const env = {
+      RUNNER_TEMP: '/runner',
+      [prefix + '_APPROVED_SHA256']: sha('approved'),
+      [prefix + '_CANDIDATE_REVISION']: 'b'.repeat(40),
+    };
+    const calls = [];
+    const core = {
+      getIDToken(audience) {
+        calls.push(audience);
+        return 'assertion';
+      },
+      summary: {
+        addHeading(heading) {
+          assert.equal(heading, 'Verified ' + name + ' ' + stage);
+          return this;
+        },
+        addCodeBlock(body) {
+          assert.deepEqual(JSON.parse(body), { verified: true });
+          return this;
+        },
+        write() {
+          calls.push('summary');
+        },
+      },
+    };
+    const run = (ctx, settings) =>
+      runPublication(profile, core, ctx, settings, assert.fail, async (args, options) => {
+        calls.push('smoke');
+        assert.deepEqual(args, [name, state, path.join('/runner', name + '-candidate'), '--live']);
+        assert.equal(options.env, env);
+        assert.equal(await options.getAssertion(), 'assertion');
+        return { verified: true };
+      });
+    await assert.rejects(run({ ...context, ref: 'refs/heads/other' }, env), /protected/);
+    await assert.rejects(run({ ...context, eventName: 'push' }, env), /protected/);
+    await assert.rejects(run(context, { ...env, [prefix + '_APPROVED_SHA256']: '' }), /protected/);
+    assert.deepEqual(calls, []);
+    await run(context, env);
+    assert.deepEqual(calls, ['smoke', 'api://AzureADTokenExchange', 'summary']);
+  }
 });
