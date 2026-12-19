@@ -34,6 +34,8 @@ export async function preflightQuorumDeployment({
   const transition = quorumTransitions.includes(stage);
   if (
     (!transition && stage !== 'smoke-active' && stage !== 'smoke-stopped') ||
+    !/^[a-f0-9]{40}$/.test(revision) ||
+    !/^[a-f0-9]{64}$/.test(approvedHash) ||
     (transition && env.QUORUM_RELEASE_FROM !== approvedHash) ||
     (stage === 'activate' && env.QUORUM_ACTIVATION_ENABLED !== 'true')
   )
@@ -44,17 +46,23 @@ export async function preflightQuorumDeployment({
   journalTarget(binding);
   validatePoolSettings(binding.pool_settings);
   const verifier = drainTarget(binding, JSON.parse(env.QUORUM_DRAIN_BINDING));
+  const pins =
+    stage !== 'smoke-stopped' || env.QUORUM_ACTIVATION_BINDING
+      ? activationPins(binding, verifier, JSON.parse(env.QUORUM_ACTIVATION_BINDING))
+      : undefined;
+  // An active deployment can outlive its preparation artifact. Shutdown
+  // checks the exact journal head, live pool and all operation IDs below.
+  if (stage === 'deactivate') {
+    const release = { worker_digest: binding.worker_digest };
+    return { registry, pool: poolTarget(binding, release.worker_digest), release, pins };
+  }
   const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
   const pool = poolTarget(binding, release.worker_digest);
-  let pins;
-  if (stage !== 'smoke-stopped' || env.QUORUM_ACTIVATION_BINDING) {
-    pins = activationPins(binding, verifier, JSON.parse(env.QUORUM_ACTIVATION_BINDING));
-    if (
-      release.quorum_admission !== 1 ||
-      (stage !== 'smoke-stopped' && binding.pool_settings.copilot_egress === 'disabled')
-    )
-      throw new Error('Expected an admission-aware Quorum release with restricted egress');
-  }
+  if (
+    stage !== 'smoke-stopped' &&
+    (release.quorum_admission !== 1 || binding.pool_settings.copilot_egress === 'disabled')
+  )
+    throw new Error('Expected an admission-aware Quorum release with restricted egress');
   return { registry, pool, release, image, pins };
 }
 
@@ -128,7 +136,15 @@ async function currentDeployment(
       request,
     );
   await check('Quorum registry and pool', async () => {
-    await publishRegistryImage(registry, 'quorum-worker', image, false, request, registryTransport);
+    if (stage !== 'deactivate')
+      await publishRegistryImage(
+        registry,
+        'quorum-worker',
+        image,
+        false,
+        request,
+        registryTransport,
+      );
     await verifyPool();
   });
   const transition = quorumTransitions.includes(stage);

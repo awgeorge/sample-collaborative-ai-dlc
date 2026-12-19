@@ -2150,7 +2150,9 @@ async function managedDeployment(t, { managed = true, egress = true } = {}) {
       env: { ...options.env, ...overrides },
     });
   const preview = (stage, overrides) =>
-    preflightAzure(['quorum', stage, options.directory], { env: { ...options.env, ...overrides } });
+    preflightAzure(['quorum', stage, ...(stage === 'deactivate' ? [] : [options.directory])], {
+      env: { ...options.env, ...overrides },
+    });
   return { first, options, state, receipt, run, smoke, preview };
 }
 
@@ -2288,6 +2290,26 @@ test('private host probe failures do not open admission or require enabling a br
   assert.equal(state.writes.length, before);
   state.disabled = 'quorum-check-v1';
   await run('deactivate');
+  assert.equal(state.admitted, null);
+  assert.equal(state.running.size, 0);
+});
+
+test('shutdown remains anchored after the original artifact expires and never reopens admission', async (t) => {
+  const { run, smoke, options, state, first, preview } = await managedDeployment(t);
+  await run('activate');
+  options.directory = undefined;
+  first.remote.denied = true;
+  const before = state.writes.length;
+  assert.equal((await preview('deactivate')).candidateChecked, false);
+  await assert.rejects(run('activate'));
+  await assert.rejects(smoke('active'));
+  await assert.rejects(run('deactivate', { QUORUM_JOURNAL_ANCHOR: '' }), /journal anchor/);
+  await assert.rejects(
+    manageQuorumDeployment({ ...options, stage: 'deactivate', revision: 'b'.repeat(40) }),
+    /committed Quorum release/,
+  );
+  assert.equal(state.writes.length, before);
+  await run('deactivate', { QUORUM_ACTIVATION_ENABLED: '' });
   assert.equal(state.admitted, null);
   assert.equal(state.running.size, 0);
 });

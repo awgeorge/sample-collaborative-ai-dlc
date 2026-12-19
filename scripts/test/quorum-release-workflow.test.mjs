@@ -73,6 +73,7 @@ test('only manual protected publication can request OIDC and the build only prod
     "${{ inputs.stage != 'worker' && vars.QUORUM_JOURNAL_ANCHOR || '' }}",
   );
   assert.equal(last.env.QUORUM_CANDIDATE_REVISION, '${{ steps.candidate.outputs.revision }}');
+  assert.equal(publish.steps.at(-2).if, "inputs.stage != 'deactivate'");
   assert.equal(publish.steps.at(-2).with.name, '${{ steps.candidate.outputs.name }}');
 });
 

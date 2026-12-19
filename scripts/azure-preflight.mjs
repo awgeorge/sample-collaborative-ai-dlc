@@ -25,8 +25,8 @@ npm run azure:preflight -- schema --binding target.json
 npm run azure:preflight -- seed --binding target.json --file bundle.json
 npm run azure:preflight -- dashboard --binding smoke.json
 npm run azure:preflight -- intent <${intentStages.join('|')}|smoke-stopped|smoke-active> [candidate-directory]
-npm run azure:preflight -- quorum <${[...publicationStages, ...quorumTransitions].join('|')}|smoke-stopped|smoke-active> <candidate-directory>
-Use the stage's approved environment settings. Only intent drain omits the candidate directory.
+npm run azure:preflight -- quorum <${[...publicationStages, ...quorumTransitions].join('|')}|smoke-stopped|smoke-active> [candidate-directory]
+Use the stage's approved environment settings. Omit the directory for intent drain and quorum deactivate.
 Offline checks only. No authentication, publication or cloud readiness verification.`;
 
 // Only fixed labels may reach the terminal. JSON, SDK and filesystem
@@ -159,13 +159,14 @@ const currentRevision = () =>
 
 async function release([name, stage, directory, ...rest], env, head) {
   const intent = name === 'intent';
+  const needsCandidate = stage !== 'drain' && stage !== 'deactivate';
   const smoke = releaseSmokeState(name, stage);
   const currentQuorum = name === 'quorum' && (Boolean(smoke) || quorumTransitions.includes(stage));
   if (
     (!intent && name !== 'quorum') ||
     (!currentQuorum && !smoke && !(intent ? intentStages : publicationStages).includes(stage)) ||
     rest.length ||
-    (stage === 'drain' ? directory !== undefined : !directory)
+    (needsCandidate ? !directory : directory !== undefined)
   )
     throw new PreflightError(usage);
   const historical =
@@ -203,7 +204,7 @@ async function release([name, stage, directory, ...rest], env, head) {
         env,
       }),
   );
-  return { name, stage, revision, sha256: approvedHash, candidateChecked: stage !== 'drain' };
+  return { name, stage, revision, sha256: approvedHash, candidateChecked: needsCandidate };
 }
 
 export async function preflightAzure(
