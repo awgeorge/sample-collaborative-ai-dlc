@@ -1108,14 +1108,17 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
   const run = (expected) =>
     smokeAzure(['intent', expected, apps.directory, '--live'], { ...apps, env });
   const before = journal.version;
-  const preview = (stage, overrides) =>
-    preflightAzure(['intent', stage, apps.directory], {
+  const preview = (smokeStage, overrides) =>
+    preflightAzure(['intent', smokeStage, apps.directory], {
       env: { ...env, INTENT_RELEASES_ENABLED: 'true', ...overrides },
       head: () => assert.fail('unexpected head lookup'),
     });
-  for (const stage of ['smoke-active', 'smoke-stopped']) {
-    assert.equal((await preview(stage)).offline, true);
-    await assert.rejects(preview(stage, { INTENT_RELEASE_FROM: 'initial' }), /deployment settings/);
+  for (const smokeStage of ['smoke-active', 'smoke-stopped']) {
+    assert.equal((await preview(smokeStage)).offline, true);
+    await assert.rejects(
+      preview(smokeStage, { INTENT_RELEASE_FROM: 'initial' }),
+      /deployment settings/,
+    );
   }
   assert.equal((await run('stopped')).verified, true);
   await assert.rejects(run('activate'), /Requires explicit/);
