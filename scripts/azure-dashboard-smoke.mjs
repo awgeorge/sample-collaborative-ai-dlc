@@ -9,7 +9,7 @@ const digest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(val
 
 // This is a delegated token for the application API. Never fall back to
 // a deployment assertion, managed identity or a command-line argument.
-async function readToken(file, frontend) {
+export async function readToken(file, frontend) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -79,25 +79,87 @@ function validAssetType(name, headers) {
 }
 
 export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
-  const { frontend, assets, sha256 } = await check('dashboard approval', () =>
-    readDashboardApproval(file, env),
+  const approval = await check('dashboard approval', () => readDashboardApproval(file, env));
+  const token = await check('delegated API token', () =>
+    readToken(env.AZURE_SMOKE_ACCESS_TOKEN_FILE, approval.frontend),
   );
+  return verifyDashboard(approval, token, check, { env, fetcher });
+}
+
+function request(fetcher, url, deadline, headers = {}, body) {
+  return fetcher(url, {
+    method: body === undefined ? 'GET' : 'POST',
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+    cache: 'no-store',
+    redirect: 'error',
+    credentials: 'omit',
+    headers,
+    signal: AbortSignal.any([deadline, AbortSignal.timeout(15000)]),
+  });
+}
+
+export function dashboardApi(
+  frontend,
+  token,
+  fetcher = fetch,
+  deadline = AbortSignal.timeout(120000),
+) {
+  const origin = frontend.VITE_APP_ORIGIN;
+  return async function api(path, { status = 200, body: input } = {}) {
+    const response = await request(
+      fetcher,
+      frontend.VITE_API_BASE_URL + '/' + path,
+      deadline,
+      {
+        Origin: origin,
+        ...(status !== 401 && { Authorization: 'Bearer ' + token }),
+        ...(input !== undefined && { 'Content-Type': 'application/json' }),
+      },
+      input,
+    );
+    if (
+      response.status !== status ||
+      response.headers.get('access-control-allow-origin') !== origin ||
+      !response.headers
+        .get('cache-control')
+        ?.split(/\s*,\s*/)
+        .includes('no-store')
+    )
+      throw new Error('Unexpected API response');
+    const body = await readHttpJson(response, 65536);
+    if (
+      status === 401 &&
+      (response.headers.get('www-authenticate') !== 'Bearer' || body.code !== 'UNAUTHENTICATED')
+    )
+      throw new Error('Expected an authentication challenge');
+    return body;
+  };
+}
+
+export async function verifyActiveRelease(api, env, exact = false) {
+  const body = await api('platform/readiness');
+  if (
+    body.provider !== 'azure' ||
+    body.ready !== true ||
+    body.cloudQualified !== false ||
+    body.intentReleaseSha256 !== env.INTENT_APPROVED_SHA256 ||
+    ((exact || env.QUORUM_APPROVED_SHA256 !== undefined) &&
+      body.quorumReleaseSha256 !== env.QUORUM_APPROVED_SHA256)
+  )
+    throw new Error('Unexpected release');
+}
+
+export async function verifyDashboard(
+  { frontend, assets, sha256 },
+  token,
+  check,
+  { env, fetcher = fetch, exact = false },
+) {
+  const deadline = AbortSignal.timeout(120000);
   const origin = frontend.VITE_APP_ORIGIN;
   const documents = frontend.VITE_YJS_SERVER_URL.replace(/^wss:/, 'https:');
-  const token = await check('delegated API token', () =>
-    readToken(env.AZURE_SMOKE_ACCESS_TOKEN_FILE, frontend),
-  );
-  const deadline = AbortSignal.timeout(120000);
-  async function get(url, headers = {}) {
-    return fetcher(url, {
-      method: 'GET',
-      cache: 'no-store',
-      redirect: 'error',
-      credentials: 'omit',
-      headers,
-      signal: AbortSignal.any([deadline, AbortSignal.timeout(15000)]),
-    });
-  }
+  const api = dashboardApi(frontend, token, fetcher, deadline);
+  const get = (url) => request(fetcher, url, deadline);
   await check('dashboard assets', async () => {
     for (const [name, expected] of Object.entries(assets)) {
       const response = await get(origin + '/' + (name === 'index.html' ? '' : name));
@@ -114,36 +176,14 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
     if (response.status !== 200 || (await readHttpBytes(response, 32)).toString() !== 'ok')
       throw new Error('Document server unavailable');
   });
-  async function api(path, authorized) {
-    const response = await get(origin + '/api/' + path, {
-      Origin: origin,
-      ...(authorized && { Authorization: 'Bearer ' + token }),
-    });
-    if (
-      response.status !== (authorized ? 200 : 401) ||
-      response.headers.get('access-control-allow-origin') !== origin ||
-      !response.headers
-        .get('cache-control')
-        ?.split(/\s*,\s*/)
-        .includes('no-store')
-    )
-      throw new Error('Unexpected API response');
-    const body = await readHttpJson(response, 65536);
-    if (
-      !authorized &&
-      (response.headers.get('www-authenticate') !== 'Bearer' || body.code !== 'UNAUTHENTICATED')
-    )
-      throw new Error('Expected an authentication challenge');
-    return body;
-  }
   const readiness = 'platform/readiness';
   const consent = 'agent-auth/copilot/status';
   await check('API and broker authentication', async () => {
-    await api(readiness, false);
-    await api(consent, false);
+    await api(readiness, { status: 401 });
+    await api(consent, { status: 401 });
   });
   await check('platform capabilities', async () => {
-    const body = await api('platform/capabilities', true);
+    const body = await api('platform/capabilities');
     if (
       body.provider !== 'azure' ||
       body.executionEnabled !== true ||
@@ -159,7 +199,7 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
       throw new Error('Incomplete platform');
   });
   const connected = await check('consent broker', async () => {
-    const body = await api(consent, true);
+    const body = await api(consent);
     if (
       !['connected', 'not-connected', 'revoked', 'reconnect-required'].includes(body.status) ||
       !Number.isSafeInteger(body.revision) ||
@@ -168,18 +208,7 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
       throw new Error('Unexpected consent response');
     return body.status === 'connected';
   });
-  await check('active dashboard release', async () => {
-    const body = await api(readiness, true);
-    if (
-      body.provider !== 'azure' ||
-      body.ready !== true ||
-      body.cloudQualified !== false ||
-      body.intentReleaseSha256 !== env.INTENT_APPROVED_SHA256 ||
-      (env.QUORUM_APPROVED_SHA256 !== undefined &&
-        body.quorumReleaseSha256 !== env.QUORUM_APPROVED_SHA256)
-    )
-      throw new Error('Unexpected release');
-  });
+  await check('active dashboard release', () => verifyActiveRelease(api, env, exact));
   return {
     sha256,
     assetsVerified: Object.keys(assets).length,

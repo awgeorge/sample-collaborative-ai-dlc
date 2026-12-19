@@ -20,7 +20,7 @@ import {
 // awaiting its HTTP response. Keep the observation, never a queue of frames.
 export function observeSocket(
   url,
-  { origin, connect = (url, options) => new WebSocket(url, options), timeout = 15000 },
+  { origin, connect = (target, settings) => new WebSocket(target, settings), timeout = 15000 },
   receive,
 ) {
   const ws = connect(url, {
