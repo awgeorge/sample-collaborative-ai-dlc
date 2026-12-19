@@ -908,6 +908,98 @@ and approved hashes with `verified: true` and `cloudQualified: false`.
 These point-in-time checks do not open WebSockets, start an intent, call a
 model or prove end-to-end delivery. Keep tenant qualification separate.
 
+### Tenant qualification and deployment checks
+
+`azure:qualify` checks the signed-in application path through the private
+dashboard, API, consent broker, document service and Web PubSub. Add
+`--deployment` to require proof of the seed and active hosts in the same
+deployment. A successful result covers those paths only. It leaves
+`cloudQualified: false` and never starts an intent, invokes a model, changes
+admission, grants membership or deploys resources.
+
+**Prepare a disposable space.** Use a dedicated owner with a connected
+Copilot account, a viewer and a third signed-in user who has no membership.
+All three must be distinct non-administrators. As the owner, create an
+unconfigured business draft. Keep the space idle and restrict it to test
+data. Use the application's `userId` from `GET /api/auth/me` for each user.
+Store the following fields in a private `qualification.json`, replacing the
+placeholders with the actual lowercase UUIDs and reviewed SHA-256 digests.
+
+```json
+{
+  "version": 1,
+  "purpose": "disposable-draft",
+  "tenantId": "<dashboard tenant>",
+  "dashboardSha256": "<smoke.json digest>",
+  "intentReleaseSha256": "<active Intent manifest digest>",
+  "quorumReleaseSha256": "<active Quorum manifest digest>",
+  "projectId": "<space ID>",
+  "intentId": "<draft ID>",
+  "ownerUserId": "<owner ID>",
+  "viewerUserId": "<viewer ID>",
+  "outsiderUserId": "<nonmember ID>"
+}
+```
+
+Reuse the dashboard smoke variables `AZURE_TENANT_ID`,
+`AZURE_SMOKE_DASHBOARD_SHA256`, `INTENT_APPROVED_SHA256` and
+`QUORUM_APPROVED_SHA256`. Omit both Quorum pins only for an API with no
+Quorum release. Run from a trusted checkout with the root dependencies and
+the separate Yjs dependencies installed. A preview reads local files only,
+needs no tokens and returns `verified: false`. Check the target independently
+before approving the exact file bytes as `AZURE_QUALIFICATION_APPROVED_SHA256`.
+
+```bash
+npm ci --prefix lambda/yjs-server --ignore-scripts
+npm run azure:qualify -- --binding /private/smoke.json --file /private/qualification.json
+```
+
+**Bind deployment evidence.** Use the [smoke checks](#live-deployment-smoke-checks)
+under their separate identities. Capture the JSON from the seed, active
+Intent and, where configured, active Quorum checks. For CLI capture use
+`npm run --silent azure:smoke -- …` to omit npm's banner. Use fresh receipts
+from this version of the tools. A trusted job can assemble the receipts
+with `jq`, omitting `quorum.json` for deployments without Quorum.
+
+```bash
+jq -s 'map({key: .stage, value: .}) | from_entries' seed.json intent.json quorum.json > /private/evidence.json
+npm run azure:qualify -- --binding /private/smoke.json --file /private/qualification.json --deployment /private/evidence.json
+```
+
+Set `AZURE_SUBSCRIPTION_ID` and the seed plan's `AZURE_BOOTSTRAP_APPROVED_SHA256`
+before previewing this mode. Supply the exact evidence file digest from the
+trusted job through `AZURE_DEPLOYMENT_EVIDENCE_SHA256` for a live run. Receipts
+are unsigned. Protect the producing jobs and transfer the digest independently
+of the JSON. The probe rejects missing or stopped stages, mismatched releases,
+targets or dashboard routes, and future or expired evidence. All receipts
+must be less than one hour old through completion. The deployment result
+includes `validUntil` in Unix milliseconds. Supplying the evidence digest
+also prevents accidentally omitting `--deployment`.
+
+**Live runs write test data.** Only after approval, use a private runner
+without deployment credentials. Set `AZURE_SMOKE_ACCESS_TOKEN_FILE` for the
+owner, `AZURE_QUALIFICATION_VIEWER_TOKEN_FILE` for the viewer and
+`AZURE_QUALIFICATION_OUTSIDER_TOKEN_FILE` for the nonmember. Use separate
+regular files with mode `0600` containing short-lived delegated Entra v2 API
+tokens. Keep credentials, logs and WebSocket query strings out of artifacts.
+Append `--live` to the chosen preview command. CI runs only local fixtures.
+
+The probe checks the dashboard and exact active release pins, the three
+identities and space permissions, and refusal of nonmember reads and
+realtime grants. It checks viewer write denial through REST and Yjs. It
+writes random keys to a separate draft map, waits for persistence receipts,
+reconnects and removes the keys. It posts a fixed message twice with one ID,
+checks the viewer's scoped event and REST readback, then redacts the message
+and checks the viewer's readback again. A final check verifies the draft
+revision and release pins. A failure exits nonzero with the failed check name.
+
+Expect a discussion, redacted message history, events and document
+checkpoints to remain. A lost response still triggers a cleanup attempt.
+After interruption or failed cleanup, inspect or retire the disposable
+fixture before reuse. Browser login, running-service restart, membership
+revocation during a session, worker isolation, paid execution, GitHub
+delivery and rollback still need separate approved exercises.
+
 ### Hosted database bootstrap and methodology seeding
 
 Use `npm run azure:bootstrap` from a trusted checkout on the private runner.

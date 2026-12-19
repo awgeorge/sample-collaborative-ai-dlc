@@ -46,9 +46,12 @@ and private API and consent routes. The [setup guide](docs/development/azure-pla
 covers the external HTTPS origin, certificates, Entra and OAuth registrations,
 private DNS, database grants, image publication and secret bootstrap.
 
-Test two signed-in users over the actual private routes. Restart the owner
-and recover exactly one draft. Revoke membership and verify both edits and
-event access stop. Verify the viewer stays read-only. The first deployment
+Run the [tenant qualification checks](docs/development/azure-platform.md#tenant-qualification-and-deployment-checks)
+against approved private routes. Local tests cover deployment receipt binding,
+owner edits, viewer write denial, nonmember isolation and event delivery with
+a simulated Web PubSub service. Live evidence remains outstanding. Restart
+the document owner and recover exactly one draft. Revoke membership during
+a session and verify both edits and event access stop. The first deployment
 uses one document replica and requires capacity and failover measurements.
 
 ### 3. Prove what the worker can deliver
