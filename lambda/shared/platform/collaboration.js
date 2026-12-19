@@ -66,12 +66,9 @@ export function createCollaborationAccess(platform, { secret, clock = Date.now }
       const owned =
         Object.keys(platform.binding).every((key) => actual[key] === platform.binding[key]) &&
         !meta.migration?.historical;
+      // Initial configuration keeps the same room for text and stage selection.
       if (docName === `intent-draft-${intentId}`)
-        return {
-          ...access,
-          write:
-            access.write && owned && meta.status === 'DRAFT' && meta.configurationPending === true,
-        };
+        return { ...access, write: access.write && owned && meta.status === 'DRAFT' };
       if (docName === `intent-presence-${intentId}`)
         return { ...access, write: access.write && owned };
       const discussionPrefix = `intent-discussion-${intentId}-`;

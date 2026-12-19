@@ -3,6 +3,7 @@ import { PlatformError, conditionalFailure } from '../contracts.js';
 import { requireGitHubBinding } from '../intent-github.js';
 import { requireSpaceAccess } from './access.js';
 import { transaction } from './database.js';
+import { assertDraftRevision } from './intent-drafts.js';
 
 const key = 'INTENT_ISSUE';
 
@@ -28,12 +29,8 @@ export function createIssueSource({ pool, intentLaunch, lock, read, put }) {
       const current = await project(db, projectId);
       if (intentId) {
         const draft = await lock(db, intentId);
-        if (
-          draft.projectId !== projectId ||
-          draft.status !== 'DRAFT' ||
-          (draft.draftRevision ?? 0) !== input.ifDraftRevision
-        )
-          throw conditionalFailure();
+        if (draft.projectId !== projectId || draft.status !== 'DRAFT') throw conditionalFailure();
+        assertDraftRevision(draft, input.ifDraftRevision);
       }
       return current;
     });

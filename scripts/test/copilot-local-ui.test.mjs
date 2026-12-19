@@ -103,6 +103,81 @@ test('real tasks require plan approval and a separate review without another mod
   assert.equal(world.actions.length, invocations);
 });
 
+const reviewGate = { id: 'review-1', text: 'Keep changes?', option: 'Keep worktree' };
+const savedReview = (reader) => {
+  const run = { id: 'saved', phase: 'review', results: {}, abort: new AbortController() };
+  const events = [];
+  const controller = createLocalController({
+    initialRuns: [run],
+    reader: {
+      read: async () => ({ gate: reviewGate }),
+      cancel: async () => events.push('cancelled'),
+      close: async () => events.push('closed'),
+      ...reader,
+    },
+    save: async (_, state) => events.push(state.phase),
+  });
+  return {
+    controller,
+    events,
+    answer: () =>
+      controller.answer({ runId: run.id, humanTaskId: reviewGate.id, answer: reviewGate.option }),
+    stop: () => controller.stop({ runId: run.id }),
+  };
+};
+
+test('stop can cancel a review while the question is still being read', async () => {
+  const entered = deferred();
+  const release = deferred();
+  const world = savedReview({
+    read: async () => {
+      if (!world.events.length) {
+        entered.resolve();
+        await release.promise;
+      }
+      return { gate: reviewGate };
+    },
+    acceptReview: async () => world.events.push('approved'),
+  });
+  const answer = world.answer();
+  await entered.promise;
+  await world.stop();
+  release.resolve();
+  await assert.rejects(answer, { status: 409 });
+  assert.deepEqual(world.events, ['cancelled', 'stopped']);
+});
+
+test('stop refuses an acceptance in progress and shutdown waits for its checkpoint', async () => {
+  const entered = deferred();
+  const release = deferred();
+  const world = savedReview({
+    acceptReview: async () => {
+      entered.resolve();
+      await release.promise;
+      world.events.push('approved');
+    },
+  });
+  const answer = world.answer();
+  await entered.promise;
+  await assert.rejects(world.stop(), { status: 409 });
+  const closing = world.controller.close();
+  release.resolve();
+  await Promise.all([answer, closing]);
+  assert.deepEqual(world.events, ['approved', 'reviewed', 'closed']);
+});
+
+test('a rejected review leaves the run available to stop', async () => {
+  const world = savedReview({
+    acceptReview: async () => {
+      throw new Error('worktree changed');
+    },
+  });
+  await assert.rejects(world.answer(), /worktree changed/);
+  assert.equal((await world.controller.state()).phase, 'review');
+  await world.stop();
+  assert.deepEqual(world.events, ['cancelled', 'stopped']);
+});
+
 test('shutdown releases database clients even when a parked checkpoint cannot be written', async () => {
   let closed = false;
   const controller = createLocalController({

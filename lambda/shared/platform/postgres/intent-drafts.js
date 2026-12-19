@@ -26,6 +26,12 @@ const configuration = ['methodologyReleaseId', 'constructionGateAutonomy'];
 const unavailable = () =>
   new PlatformError('WORKFLOW_UNAVAILABLE', 'The project workflow version is unavailable', 409);
 
+// Only revision races can be retried from the current shared document.
+export function assertDraftRevision(draft, expected) {
+  if ((draft.draftRevision ?? 0) !== expected)
+    throw new PlatformError('edit_conflict', 'Draft changed. Reload and retry.', 409);
+}
+
 async function snapshot(library, project, input) {
   if (input.constructionGateAutonomy !== undefined && input.constructionGateAutonomy !== 'gated')
     throw new PlatformError(
@@ -165,8 +171,10 @@ export function createIntentDrafts({
     const draft = await lock(db, intentId);
     if (draft.projectId !== projectId || draft.intentId !== intentId)
       throw new PlatformError('INTENT_NOT_FOUND', 'Intent not found in this space', 404);
-    if (draft.status !== 'DRAFT' || (draft.draftRevision ?? 0) !== input.ifDraftRevision)
-      throw conditionalFailure('Draft changed; reload before saving');
+    if (draft.status !== 'DRAFT') throw conditionalFailure('This intent is no longer a draft');
+    if (Boolean(draft.configurationPending) !== Boolean(input.configuration))
+      throw conditionalFailure('Expected the current draft configuration');
+    assertDraftRevision(draft, input.ifDraftRevision);
     return { project, draft };
   }
 
@@ -217,8 +225,6 @@ export function createIntentDrafts({
     }
     const before = await transaction(pool, (db) => read(db, request));
     const { project, draft } = before;
-    if (draft && Boolean(draft.configurationPending) !== Boolean(config))
-      throw conditionalFailure('Expected the current draft configuration');
     const text = { title: draft?.title, prompt: draft?.prompt };
     for (const field of ['title', 'prompt'])
       if (Object.hasOwn(input, field)) text[field] = input[field];

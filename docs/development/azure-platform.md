@@ -60,8 +60,11 @@ the production application.
 
 The Azure API now serves the existing space list/create/read/settings,
 business-draft create/read/edit, intent-list pagination, artifact read/history, and discussion
-contracts. Draft edits compare the current revision atomically. Configuration
-captures the execution settings. A separate request starts work. Discussions retain scoped anchors, append
+contracts. Draft edits compare the current revision atomically. A stale edit
+returns HTTP 409 with `edit_conflict` so the dashboard can reread the revision,
+flush the shared document and retry with its latest contents. Configuration
+captures the execution settings and keeps the same Yjs room writable for
+editors. Starting the intent closes draft writes. Discussions retain scoped anchors, append
 idempotency, per-user unread cursors, owner-only redaction and changed-message
 pagination. Membership and deletion checks run inside mutation transactions.
 Platform administration does not bypass space membership.

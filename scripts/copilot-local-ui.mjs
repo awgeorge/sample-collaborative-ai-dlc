@@ -298,6 +298,17 @@ export const createLocalController = ({
     await reader.checkpoint?.();
     await save(run, await state(run));
   };
+  const commitReview = async (run, gate, answer) => {
+    try {
+      await reader.acceptReview(run, gate.id);
+    } catch (error) {
+      run.phase = 'review';
+      throw error;
+    }
+    run.phase = 'reviewed';
+    run.answer = { text: gate.text, answer };
+    await persist(run);
+  };
   const execute = (run, operation) => {
     run.task = (async () => {
       try {
@@ -382,6 +393,8 @@ export const createLocalController = ({
     },
     async answer({ runId, humanTaskId, answer }) {
       const run = requireRun(runId);
+      // The worker can expose a gate before its checkpoint and file lock finish.
+      if (run.phase === 'waiting' || run.phase === 'review') await run.task;
       if (closed || run.archived || !['waiting', 'review'].includes(run.phase))
         throw refusal(409, 'This run is not waiting for an answer.');
       if (run.cliVersion && run.cliVersion !== version)
@@ -404,15 +417,13 @@ export const createLocalController = ({
       }
       if (run.abort.signal.aborted) throw refusal(409, 'The run was stopped.');
       if (reviewing) {
+        // Once acceptance starts, cancellation can no longer safely win.
+        run.reviewCommit = commitReview(run, gate, answer);
         try {
-          await reader.acceptReview(run, humanTaskId);
-          run.phase = 'reviewed';
-          run.answer = { text: gate.text, answer };
-          await persist(run);
+          await run.reviewCommit;
           return { runId };
-        } catch (error) {
-          run.phase = 'review';
-          throw error;
+        } finally {
+          run.reviewCommit = null;
         }
       }
       execute(run, async () => {
@@ -436,7 +447,7 @@ export const createLocalController = ({
     },
     async stop({ runId }) {
       const run = requireRun(runId);
-      if (!ACTIVE.has(run.phase) || run.phase === 'stopping')
+      if (run.reviewCommit || !ACTIVE.has(run.phase) || run.phase === 'stopping')
         throw refusal(409, 'This run is not available to stop.');
       run.phase = 'stopping';
       run.abort.abort();
@@ -464,6 +475,7 @@ export const createLocalController = ({
     async close() {
       closed = true;
       try {
+        if (current?.reviewCommit) await current.reviewCommit;
         if (
           current &&
           !current.archived &&

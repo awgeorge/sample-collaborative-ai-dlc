@@ -1068,8 +1068,10 @@ not as patterns. Unsupported paths are identified before planning starts. Symlin
 submodules, checkout filters, conditional Git configuration, partial clones,
 secret-file paths, and binary/oversized files
 are refused. Copilot runs in a separate engine-control directory; it does not
-load the target repository's hooks or receive a host shell. File writes
-require the hash from the preceding read, preventing stale overwrites.
+load the target repository's hooks or receive a host shell. The local MCP
+server processes writes to the same file one at a time. Each write requires
+the hash from the preceding read. If another edit changed the file, Copilot
+must read it again before writing.
 
 After implementation, review the actual Git diff, agent artifacts, and
 engine-produced test results. **Keep worktree** records your review of that
@@ -1090,7 +1092,10 @@ suites, failed checks, and timeouts are reported explicitly.
 on server startup, page open, history selection, or restoration. Planning and
 implementation consume your Copilot allowance, with three minutes per agent
 leg and a 30-AI-credit soft session cap. **Stop run** cancels the active or
-parked run. Only one run may be active; duplicate or stale answers are refused.
+parked run. If **Stop run** wins while the review is still being checked,
+the review is refused. Once **Keep worktree** starts accepting the review,
+**Stop run** returns HTTP 409. Only one run may be active at a time.
+Duplicate or stale answers are refused.
 
 The panel reuses the dashboard's presentation rather than maintaining a second
 implementation. `IntentDescriptionFields` is shared with the cloud

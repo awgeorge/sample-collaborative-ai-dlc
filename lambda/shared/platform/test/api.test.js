@@ -1309,6 +1309,7 @@ it('persists real spaces and collaborative business drafts without starting an e
     call(url, accessToken, 'PATCH', { title: 'Editor B', ifDraftRevision: 0 }),
   ]);
   expect(updates.map((entry) => entry.status).toSorted()).toEqual([200, 409]);
+  expect(updates.find((entry) => entry.status === 409).body.code).toBe('edit_conflict');
   expect((await call(`${url}?editState=draft`, accessToken)).body).toEqual({
     draftRevision: 1,
     status: 'DRAFT',

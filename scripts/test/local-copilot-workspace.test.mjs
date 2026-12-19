@@ -99,6 +99,30 @@ test('a real task changes only its detached worktree and only after explicit fil
   assert.match(review.diff, /new file mode/);
 });
 
+test('concurrent writes from the same read cannot overwrite each other', async (t) => {
+  const { repository } = await fixture(t);
+  const filename = 'value.js';
+  const manifest = {
+    workspaceDir: repository,
+    sourceFiles: [filename],
+    approvedFiles: [filename],
+    writeEnabled: true,
+  };
+  const before = await readWorkspaceFile(manifest, filename);
+  const write = (content, expectedSha256) =>
+    writeWorkspaceFile({ ...manifest }, { filename, content, expectedSha256 });
+  const edits = ['first edit', 'second edit'];
+  const results = await Promise.allSettled(edits.map((text) => write(text, before.sha256)));
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.match(
+    results.find((result) => result.status === 'rejected').reason.message,
+    /changed since/,
+  );
+  const saved = await readWorkspaceFile(manifest, filename);
+  assert.equal(saved.content, edits[results.findIndex((result) => result.status === 'fulfilled')]);
+  await write('next edit', saved.sha256);
+});
+
 test('dynamic route paths remain literal through preparation, approval, edits and diff review', async (t) => {
   const f = await fixture(t);
   const routes = {

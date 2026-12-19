@@ -372,6 +372,9 @@ describe('the places that start a process', () => {
       // with Git in their own containers, without the native workspace mount.
       'cli/quorum-copilot.js',
       'intent-checkpoint.js',
+      // Only the isolated intent worker and its scoped MCP proxy fork the
+      // fixed TypeScript check runner. Neither has the native workspace mount.
+      'intent-check.js',
       // The document converter runs inside the gateway proxy, which the
       // runtime bridge already starts in the workspace scope.
       'mcp/intent-document.js',
@@ -395,6 +398,11 @@ describe('the places that start a process', () => {
     expect(await using(/\bcaptureIntentCheckpoint\b/)).toEqual([
       'intent-checkpoint.js',
       'intent-worker.js',
+    ]);
+    expect(await using(/\brunIntentChecks\b/)).toEqual([
+      'intent-check.js',
+      'intent-worker.js',
+      'mcp/intent-workspace.js',
     ]);
     expect(await using(/\bcreateDocumentReader\b/)).toEqual([
       'mcp/gateway-proxy.js',

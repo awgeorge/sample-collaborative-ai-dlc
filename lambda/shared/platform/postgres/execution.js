@@ -19,6 +19,7 @@ import { canonicalJson } from '../../workflow-checkpoint.js';
 import { inventoryScopes, authScopeKey } from '../../agent-auth-inventory.js';
 import { transaction } from './database.js';
 import { createIntentWorkflowRepository } from './intent-workflow.js';
+import { assertDraftRevision } from './intent-drafts.js';
 import { createHumanTaskRepository } from './human-tasks.js';
 import { checkEditWindow } from './quorum-state.js';
 import { createStageLifecycleRepository, stageOwnerHash } from './stage-lifecycle.js';
@@ -255,8 +256,7 @@ export function createPostgresExecutionRepository(
             'Only unconfigured business drafts support this edit path',
             409,
           );
-        if ((before.draftRevision ?? 0) !== input.ifDraftRevision)
-          throw conditionalFailure('Draft changed; reload before saving');
+        assertDraftRevision(before, input.ifDraftRevision);
         const fields = Object.fromEntries(
           ['title', 'prompt']
             .filter((key) => input[key] !== undefined)

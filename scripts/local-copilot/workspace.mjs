@@ -228,7 +228,12 @@ export const readWorkspaceFile = async (manifest, filename) => {
   }
 };
 
-export const writeWorkspaceFile = async (manifest, { filename, content, expectedSha256 }) => {
+// The MCP server can handle overlapping requests, each with a fresh manifest.
+// Queue the hash check and the write together for each resolved worktree path.
+const pendingWrites = new Map();
+
+export const writeWorkspaceFile = async (manifest, edit) => {
+  const { filename, content } = edit;
   if (!manifest.writeEnabled || !manifest.approvedFiles?.includes(filename))
     throw new Error('The human-approved plan does not permit this write');
   if (
@@ -238,6 +243,18 @@ export const writeWorkspaceFile = async (manifest, { filename, content, expected
   )
     throw new Error('Writes must be UTF-8 text no larger than 100 KB');
   const target = await resolveFile(manifest, filename, true);
+  const write = () => writeIfUnchanged(manifest, target, edit);
+  const previous = pendingWrites.get(target);
+  const pending = previous ? previous.then(write, write) : write();
+  pendingWrites.set(target, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pendingWrites.get(target) === pending) pendingWrites.delete(target);
+  }
+};
+
+async function writeIfUnchanged(manifest, target, { filename, content, expectedSha256 }) {
   let previous = null;
   try {
     previous = await readWorkspaceFile(manifest, filename);
@@ -257,7 +274,7 @@ export const writeWorkspaceFile = async (manifest, { filename, content, expected
     await file.close();
   }
   return { path: filename, sha256: hash(content), bytes: Buffer.byteLength(content) };
-};
+}
 
 export const collectTaskDiff = async (manifest) => {
   const changed = (

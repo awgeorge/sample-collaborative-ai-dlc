@@ -256,7 +256,7 @@ it('preserves the approved user stage and workflow across edits and project chan
   expect(saved.workflowVersion).toBe(1);
   const plan = await loadIntentPlan(platform.library, saved);
   expect(plan.stages[0]).toMatchObject({ stageId, stageVersion: 1, humanValidation: 'required' });
-  await expect(controller.drafts.save(edit)).rejects.toMatchObject({ code: 'CONDITION_FAILED' });
+  await expect(controller.drafts.save(edit)).rejects.toMatchObject({ code: 'edit_conflict' });
 });
 
 it('does not accept client-owned pins, hidden versions, invalid plans or unauthorized configuration', async () => {
@@ -2616,6 +2616,12 @@ it('offers only approved GitHub issues to members and pins the verified source a
   expect((await patch(0, { source: { ...source, nodeId: 'fake' } })).status).toBe(400);
   expect((await patch(0, { source: null })).body.source).toBeNull();
   expect((await call(lookup)).body.items).toEqual([]);
+  const requests = issueFetch.mock.calls.length;
+  expect(await patch(0, { source })).toMatchObject({
+    status: 409,
+    body: { code: 'edit_conflict' },
+  });
+  expect(issueFetch).toHaveBeenCalledTimes(requests);
   expect((await patch(1, { source })).body.source).toMatchObject(source);
   expect(
     (await patch(2, { configuration: { kind: 'aidlc', initial: true } })).body.source,
@@ -2967,32 +2973,131 @@ async function questionFiles(onTestFinished) {
   return { ...f, ...storage, call, humanTaskId, base, path, reserve, upload, answer };
 }
 
+async function documentRoom(onTestFinished, { projectId, intentId }, docName) {
+  const { host, blobs } = await fileHost(onTestFinished);
+  const secret = randomUUID();
+  const identity = {
+    validateAccessToken: async (userId) => ({
+      userId,
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }),
+  };
+  // Match the independent document service. It has no intent launch configuration.
+  const service = {
+    ...(await createPostgresPlatform({
+      pool,
+      provider: 'local',
+      binding: host.binding,
+      blobs: host.blobs,
+    })),
+    identity,
+  };
+  const access = createCollaborationAccess(service, { secret });
+  const store = new PostgresStore({ pool, blobs });
+  const start = async () => {
+    const server = createPlatformCollaborationServer({
+      platform: service,
+      store,
+      secret,
+      id: randomUUID(),
+      allowLoopback: true,
+      config: {
+        ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
+        port: 0,
+        saveMs: 25,
+        shutdownMs: 2000,
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    await server.listen();
+    onTestFinished(() => server.close());
+    return server;
+  };
+  const join = async (server, userId) => {
+    const signed = await access.issueToken(await identity.validateAccessToken(userId), {
+      projectId,
+      intentId,
+    });
+    const client = await connectClient(server, docName, { user: userId, token: signed.token });
+    onTestFinished(() => client.close());
+    return client;
+  };
+  return { host, access, store, start, join };
+}
+
+it('keeps two editors connected through configuration and closes draft writes at start', async ({
+  onTestFinished,
+}) => {
+  const { scope } = await fork();
+  const { projectId } = scope;
+  const member = await user();
+  await platform.membership.change({
+    spaceId: projectId,
+    userId: member,
+    actorId: owner,
+    role: 'member',
+    action: 'member-added',
+  });
+  const call = api(owner);
+  const path = '/projects/' + projectId + '/intents';
+  const { body: draft } = await call(path, 'POST', { draftOnly: true, prompt: 'Plan' });
+  const intentId = draft.id;
+  const resource = path + '/' + intentId;
+  const docName = 'intent-draft-' + intentId;
+  const { access, start, join } = await documentRoom(
+    onTestFinished,
+    { projectId, intentId },
+    docName,
+  );
+  const server = await start();
+  const a = await join(server, owner);
+  const b = await join(server, member);
+  a.doc.getText('prompt').insert(0, 'Plan');
+  await a.flush();
+  await expect.poll(() => b.doc.getText('prompt').toString()).toBe('Plan');
+  const configured = await call(resource, 'PATCH', {
+    ifDraftRevision: 0,
+    configuration: { kind: 'aidlc', initial: true },
+  });
+  expect(configured).toMatchObject({ status: 200, body: { draftRevision: 1 } });
+  const target = { docName, scope: 'intent:' + intentId, sub: member };
+  expect((await access.lookup(target)).write).toBe(true);
+  b.doc.getText('prompt').insert(4, ' together');
+  await b.flush();
+  await expect.poll(() => a.doc.getText('prompt').toString()).toBe('Plan together');
+
+  const edit = { ifDraftRevision: 1, prompt: b.doc.getText('prompt').toString() };
+  expect((await api(member)(resource, 'PATCH', edit)).status).toBe(200);
+  expect(await call(resource, 'PATCH', { ...edit, prompt: 'Older' })).toMatchObject({
+    status: 409,
+    body: { code: 'edit_conflict' },
+  });
+  await connect(member);
+  await controller.start({
+    ...scope,
+    userId: member,
+    intentId,
+    input: { agentCli: 'copilot', ifDraftRevision: 2 },
+  });
+  expect((await access.lookup(target)).write).toBe(false);
+  expect(await call(resource, 'PATCH', edit)).toMatchObject({
+    status: 409,
+    body: { code: 'CONDITION_FAILED' },
+  });
+});
+
 it.for(['sq', 'review'])(
   'restores shared %s edits on a cold host and closes the room after submission',
   async (kind, { onTestFinished }) => {
     const review = kind === 'review';
     const f = await (review ? openReview() : openQuestion());
-    const { host, blobs } = await fileHost(onTestFinished);
     const { projectId, intentId } = f.scope;
     const docName = 'intent-' + kind + '-' + intentId + '-' + f.humanTaskId;
-    const secret = randomUUID();
-    const identity = {
-      validateAccessToken: async (userId) => ({
-        userId,
-        expiresAt: Math.floor(Date.now() / 1000) + 300,
-      }),
-    };
-    // Match the independent document service. It has no intent launch configuration.
-    const service = {
-      ...(await createPostgresPlatform({
-        pool,
-        provider: 'local',
-        binding: host.binding,
-        blobs: host.blobs,
-      })),
-      identity,
-    };
-    const access = createCollaborationAccess(service, { secret });
+    const { host, access, store, start, join } = await documentRoom(
+      onTestFinished,
+      f.scope,
+      docName,
+    );
     const target = { docName, sub: f.userId, scope: 'intent:' + intentId };
     const viewer = await user();
     await platform.membership.change({
@@ -3020,35 +3125,6 @@ it.for(['sq', 'review'])(
       (await access.lookup({ ...target, docName: docName.replace(kind, review ? 'sq' : 'review') }))
         .write,
     ).toBe(false);
-    const store = new PostgresStore({ pool, blobs });
-    const start = async () => {
-      const server = createPlatformCollaborationServer({
-        platform: service,
-        store,
-        secret,
-        id: randomUUID(),
-        allowLoopback: true,
-        config: {
-          ...readConfig({ YJS_BIND_HOST: '127.0.0.1', YJS_CLUSTER_ENABLED: 'true' }),
-          port: 0,
-          saveMs: 25,
-          shutdownMs: 2000,
-        },
-        logger: { log() {}, warn() {}, error() {} },
-      });
-      await server.listen();
-      onTestFinished(() => server.close());
-      return server;
-    };
-    const join = async (server, userId) => {
-      const signed = await access.issueToken(await identity.validateAccessToken(userId), {
-        projectId,
-        intentId,
-      });
-      const client = await connectClient(server, docName, { user: userId, token: signed.token });
-      onTestFinished(() => client.close());
-      return client;
-    };
     const server = await start();
     const a = await join(server, owner);
     const b = await join(server, f.userId);
