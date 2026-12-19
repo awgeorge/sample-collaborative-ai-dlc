@@ -29,8 +29,9 @@ import { createBrokerProviderRegistry } from '../agent-provider-registry.js';
 
 const secret = 'inert-accounting-test-secret-'.repeat(3);
 const start = Date.parse('2026-10-19T12:00:00Z');
+const expiryAfterOneDay = (timeMs) => Math.floor(timeMs / 1000) + 86_400;
 // An unfinished invocation expires a day after its accounting ticket could last.
-const activeTtl = start / 1000 + INVOCATION_ACCOUNTING_TTL_SECONDS + 86400;
+const activeTtl = expiryAfterOneDay(start) + INVOCATION_ACCOUNTING_TTL_SECONDS;
 const keys = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const tableName = `broker-accounting-${randomUUID()}`;
 const { client, doc: ddb } = makeDdb();
@@ -271,10 +272,14 @@ describe('broker accounting begin authority', () => {
     expect(h.ssmClient.send).not.toHaveBeenCalled();
   }, 20_000);
 
-  it.each([false, true])(async (cleanupFails) => {
+  it.each([false, true])('preserves provider errors (cleanupFails=%s)', async (cleanupFails) => {
     const h = harness();
     const failure = new Error('provider unavailable');
-    h.ssmClient.send.mockRejectedValue(failure);
+    h.ssmClient.send.mockImplementation(async () => {
+      // Simulate provider latency across a whole-second boundary.
+      h.advance(2_500);
+      throw failure;
+    });
     h.ddbClient.send.mockImplementation((command) => {
       if (
         cleanupFails &&
@@ -291,7 +296,7 @@ describe('broker accounting begin authority', () => {
     const invocation = await read(begin.id);
     expect(invocation.state).toBe(cleanupFails ? 'ACTIVE' : 'FINISHED');
     expect(invocation.credentialMaterialIssuedAt).toBeUndefined();
-    expect(invocation.agentAuthTtl).toBe(cleanupFails ? undefined : start / 1000 + 86400);
+    expect(invocation.agentAuthTtl).toBe(cleanupFails ? activeTtl : expiryAfterOneDay(h.now()));
     for (const { Put } of inventoryReferenceWrites(tableName, invocation)) {
       const { Item } = await ddb.send(
         new GetCommand({ TableName: tableName, Key: { pk: Put.Item.pk, sk: Put.Item.sk } }),
@@ -589,7 +594,7 @@ describe('accounting tickets and completion', () => {
     expect(finished).toMatchObject({
       state: 'FINISHED',
       completedAt: new Date(h.now()).toISOString(),
-      agentAuthTtl: h.now() / 1000 + 86400,
+      agentAuthTtl: expiryAfterOneDay(h.now()),
     });
     h.advance(60_000);
     expect(await h.act('finish-invocation', accounting.ticket)).toEqual({ ok: true });
