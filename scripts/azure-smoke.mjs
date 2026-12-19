@@ -1,3 +1,4 @@
+import { smokeDashboard } from './azure-dashboard-smoke.mjs';
 import { smokeRelease } from './azure-release-smoke.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -12,6 +13,7 @@ import { federatedCredential, verifyReleaseIdentity } from './azure-release-iden
 const usage = `npm run azure:smoke -- seed --binding bootstrap.json --file reviewed-bundle.json --live
 npm run azure:smoke -- intent <stopped|active> <candidate-directory> --live
 npm run azure:smoke -- quorum stopped <candidate-directory> --live
+npm run azure:smoke -- dashboard --binding smoke.json --live
 Requires explicit --live. Use azure:preflight for offline checks.`;
 
 async function seedSmoke(
@@ -114,6 +116,13 @@ export async function smokeAzure(args, { env = process.env, ...services } = {}) 
       (state === 'stopped' || (stage === 'intent' && state === 'active'))
     ) {
       evidence = await smokeRelease(stage, state, directory, check, { env, ...services });
+    } else if (
+      stage === 'dashboard' &&
+      positionals.length === 1 &&
+      values.binding &&
+      values.file === undefined
+    ) {
+      evidence = await smokeDashboard(values.binding, check, { env, ...services });
     } else if (stage === 'seed' && positionals.length === 1 && values.binding && values.file) {
       evidence = await seedSmoke(values, check, { env, ...services });
     } else throw new Error();

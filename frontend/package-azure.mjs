@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,7 +75,8 @@ location / {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [, , input, destination = 'lambda/dist/azure-dashboard'] = process.argv;
   if (!input) throw new Error('Provide a collaboration_deployment JSON file');
-  const { frontend, ingress } = dashboardConfiguration(JSON.parse(await readFile(input, 'utf8')));
+  const binding = JSON.parse(await readFile(input, 'utf8'));
+  const { frontend, ingress } = dashboardConfiguration(binding);
   const output = path.resolve(destination);
   await mkdir(path.dirname(output), { recursive: true });
   await mkdir(output);
@@ -83,13 +85,31 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       if (name.startsWith('VITE_')) delete process.env[name];
     Object.assign(process.env, frontend);
     const { build } = await import('vite');
-    await build({
+    const bundle = await build({
       root: import.meta.dirname,
       logLevel: 'warn',
       envDir: false,
       build: { outDir: path.join(output, 'site'), emptyOutDir: false },
     });
     await writeFile(path.join(output, 'routes.conf'), ingress);
+    // Keep the operator's receipt outside site/. Pin the HTML, entry
+    // module and styles to the same deployment used by Vite and NGINX.
+    const assets = {};
+    for (const item of bundle.output) {
+      if (item.fileName === 'index.html' || item.isEntry || item.fileName.endsWith('.css')) {
+        const bytes = await readFile(path.join(output, 'site', item.fileName));
+        assets[item.fileName] = hash('sha256', bytes);
+      }
+    }
+    const { routes, entra_redirect, consent_redirect } = binding;
+    const smoke =
+      JSON.stringify(
+        { version: 1, binding: { frontend, routes, entra_redirect, consent_redirect }, assets },
+        null,
+        2,
+      ) + '\n';
+    await writeFile(path.join(output, 'smoke.json'), smoke);
+    console.log('Dashboard smoke SHA-256 ' + hash('sha256', smoke));
   } catch (error) {
     await rm(output, { recursive: true, force: true });
     throw error;

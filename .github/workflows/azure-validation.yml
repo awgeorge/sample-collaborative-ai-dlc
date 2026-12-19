@@ -35,6 +35,7 @@ jobs:
         run: >-
           node scripts/run-tooling-tests.mjs
           scripts/test/azure-preflight.test.mjs
+          scripts/test/azure-smoke.test.mjs
           scripts/test/azure-bootstrap.test.mjs
           scripts/test/intent-release-publication.test.mjs
           scripts/test/quorum-release-publication.test.mjs

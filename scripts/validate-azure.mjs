@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, createPublicKey } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtemp, cp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, cp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -439,6 +439,18 @@ try {
       ],
       { stdio: 'inherit' },
     );
+    const output = path.join(temporary, 'dashboard');
+    const smoke = JSON.parse(await readFile(path.join(output, 'smoke.json'), 'utf8'));
+    assert.equal(smoke.version, 1);
+    assert.deepEqual(smoke.binding, dashboardPlan.output_changes.collaboration_deployment.after);
+    const names = Object.keys(smoke.assets);
+    assert.ok(names.includes('index.html'));
+    for (const extension of ['js', 'css'])
+      assert.ok(names.some((name) => name.endsWith('.' + extension)));
+    for (const name of names) {
+      const asset = await readFile(path.join(output, 'site', name));
+      assert.equal(smoke.assets[name], createHash('sha256').update(asset).digest('hex'));
+    }
   }
   const launch = azureIntentLaunchConfiguration(api, {
     getToken: () => assert.fail('Unexpected live authentication'),
