@@ -31,6 +31,14 @@ jobs:
             lambda/yjs-server/package-lock.json
       - run: npm ci
       - run: npm run intent:npm -- verify
+      - name: Check offline deployment and bootstrap gates
+        run: >-
+          node scripts/run-tooling-tests.mjs
+          scripts/test/azure-preflight.test.mjs
+          scripts/test/azure-bootstrap.test.mjs
+          scripts/test/intent-release-publication.test.mjs
+          scripts/test/quorum-release-publication.test.mjs
+          scripts/test/quorum-release-restoration.test.mjs
       - run: npm ci --prefix lambda/yjs-server --ignore-scripts
       - run: npm run package:azure-yjs
       - run: docker build --network=none lambda/dist/yjs-azure

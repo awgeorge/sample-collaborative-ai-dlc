@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { mockRegistry, mockJournal } from './helpers/azure-release.mjs';
 import test from 'node:test';
+import { preflightAzure } from '../azure-preflight.mjs';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
 import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
 import { fixtureImage, hash, revision } from './helpers/quorum-release.mjs';
@@ -2038,5 +2039,31 @@ test('Quorum rejects invalid verifier, journal and restore configuration before 
     /dedicated image publisher/,
   );
   assert.equal(calls, 0);
+  assert.deepEqual(state.commands, []);
+});
+
+test('offline Quorum readiness validates the retained worker and backend without running Terraform', async (t) => {
+  const { options, state } = await pairedReleases(t);
+  const { binding, directory, approvedHash, revision } = options;
+  const env = {
+    ...options.env,
+    QUORUM_RELEASES_ENABLED: 'true',
+    QUORUM_RELEASE_BINDING: JSON.stringify(binding),
+    QUORUM_APPROVED_SHA256: approvedHash,
+    QUORUM_CANDIDATE_REVISION: revision,
+    AZURE_SUBSCRIPTION_ID: binding.subscription_id,
+    AZURE_TENANT_ID: binding.tenant_id,
+    AZURE_CLIENT_ID: binding.client_id,
+  };
+  delete env.QUORUM_POOL_RESTORE_ENABLED;
+  const run = (stage) => preflightAzure(['quorum', stage, directory], { env });
+  assert.equal((await run('readiness')).cloudQualified, false);
+  await assert.rejects(run('restore'), /QUORUM_POOL_RESTORE_ENABLED/);
+  env.QUORUM_POOL_RESTORE_ENABLED = 'true';
+  assert.equal((await run('restore')).applied, false);
+  const variables = JSON.parse(env.QUORUM_RESTORE_TFVARS);
+  variables.quorum.additional_workers = {};
+  env.QUORUM_RESTORE_TFVARS = JSON.stringify(variables);
+  await assert.rejects(run('restore'), /deployment settings/);
   assert.deepEqual(state.commands, []);
 });

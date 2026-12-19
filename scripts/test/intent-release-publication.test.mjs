@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { preflightAzure } from '../azure-preflight.mjs';
 import { intentRouteHash, publishIntentRelease } from '../publish-intent-release.mjs';
 import { intentFunctionTargets as targets } from '../package-azure-functions.mjs';
 import { fixture, group, operation } from './helpers/azure-functions-deployment.mjs';
@@ -1055,4 +1056,34 @@ test('malformed anchors, conflicting sources and forbidden settings stop before 
   binding.pool_settings.route_sha256 = intentRouteHash(binding.settings);
   await assert.rejects(publish(), /private intent settings/);
   assert.equal(calls, 0);
+});
+
+test('offline maintenance checks historical candidates and permits artifact-free drain only', async (t) => {
+  const { first, initial, writes } = await hosted(t, true, true);
+  const { binding, directory } = first.apps;
+  const env = {
+    ...first.apps.env,
+    INTENT_RELEASES_ENABLED: 'true',
+    INTENT_RELEASE_BINDING: JSON.stringify(binding),
+    INTENT_APPROVED_SHA256: initial.sha256,
+    INTENT_RELEASE_FROM: initial.sha256,
+    INTENT_CANDIDATE_REVISION: revision,
+    INTENT_JOURNAL_ANCHOR: JSON.stringify(initial.journal_anchor),
+    AZURE_SUBSCRIPTION_ID: binding.subscription_id,
+    AZURE_TENANT_ID: binding.tenant_id,
+    AZURE_CLIENT_ID: binding.client_id,
+  };
+  delete env.INTENT_APPROVED_NPM_SHA256;
+  const run = (...args) =>
+    preflightAzure(['intent', ...args], { env, head: () => assert.fail('current branch') });
+  const result = await run('drain');
+  assert.equal(result.candidateChecked, false);
+  assert.equal(result.cloudQualified, false);
+  assert.equal((await run('readiness', directory)).candidateChecked, true);
+  await assert.rejects(run('activate', directory), /INTENT_ACTIVATION_ENABLED/);
+  env.INTENT_ACTIVATION_ENABLED = 'true';
+  assert.equal((await run('activate', directory)).applied, false);
+  env.INTENT_RELEASE_FROM = hash('stale');
+  await assert.rejects(run('drain'), /deployment settings/);
+  assert.deepEqual(writes, []);
 });

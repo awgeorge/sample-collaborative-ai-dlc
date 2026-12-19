@@ -30,30 +30,8 @@ async function using(pool, work) {
   }
 }
 
-export async function bootstrapAzure(
-  args,
-  {
-    env = process.env,
-    connect = operatorDatabase,
-    openBlobs = createAzureBlobStore,
-    authenticate = federatedCredential,
-  } = {},
-) {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      binding: { type: 'string' },
-      file: { type: 'string' },
-      apply: { type: 'boolean', default: false },
-    },
-  });
-  const [stage] = positionals;
-  if (
-    positionals.length !== 1 ||
-    !['schema', 'seed'].includes(stage) ||
-    (stage === 'seed') !== (values.file !== undefined)
-  )
+export async function planAzureBootstrap(stage, values) {
+  if (!['schema', 'seed'].includes(stage) || (stage === 'seed') !== (values.file !== undefined))
     throw new Error('Invalid bootstrap arguments');
   const binding = checkBootstrapBinding(
     await readPlatformJson(values.binding, {
@@ -62,7 +40,7 @@ export async function bootstrapAzure(
       maxBytes: 16384,
     }),
   );
-  const { admin, publisher, prefix } = binding;
+  const { prefix } = binding;
   const target = { database: prefix + '-postgres.postgres.database.azure.com', binding };
   let plan, bundle, review;
   if (stage === 'schema') {
@@ -91,16 +69,48 @@ export async function bootstrapAzure(
   const receipt = {
     ...proposal,
     sha256,
-    applied: values.apply,
+    applied: false,
     registration: 'unchanged',
     channels: 'unchanged',
     execution: 'not-invoked',
   };
-  if (!values.apply) return receipt;
-  if (env.AZURE_BOOTSTRAP_APPROVED_SHA256 !== sha256)
+  return { receipt, plan, bundle };
+}
+
+export function approvedBootstrapIdentity(receipt, env) {
+  if (env.AZURE_BOOTSTRAP_APPROVED_SHA256 !== receipt.sha256)
     throw new Error('Unapproved Azure bootstrap plan');
-  const client_id = stage === 'schema' ? admin.client_id : publisher.client_id;
-  const credential = authenticate({ ...binding, client_id }, env);
+  const { binding } = receipt.target;
+  const { client_id } = receipt.stage === 'schema' ? binding.admin : binding.publisher;
+  return { ...binding, client_id };
+}
+
+export async function bootstrapAzure(
+  args,
+  {
+    env = process.env,
+    connect = operatorDatabase,
+    openBlobs = createAzureBlobStore,
+    authenticate = federatedCredential,
+  } = {},
+) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      binding: { type: 'string' },
+      file: { type: 'string' },
+      apply: { type: 'boolean', default: false },
+    },
+  });
+  const [stage] = positionals;
+  if (positionals.length !== 1) throw new Error('Invalid bootstrap arguments');
+  const { receipt, plan, bundle } = await planAzureBootstrap(stage, values);
+  if (!values.apply) return receipt;
+  const { target } = receipt;
+  const { binding } = target;
+  const { admin, publisher } = binding;
+  const credential = authenticate(approvedBootstrapIdentity(receipt, env), env);
   const database = (user, name) => connect(binding, credential, user, name);
   if (stage === 'schema') {
     await using(database(admin.name, 'postgres'), (pool) => bindPrincipals(pool, binding));
@@ -120,12 +130,12 @@ export async function bootstrapAzure(
         publishedBy: publisher.object_id,
       });
       const manifest = await repository.readManifest(releaseKeyArgs(bundle.manifest));
-      if (manifest?.closureDigest !== review.closureDigest)
+      if (manifest?.closureDigest !== receipt.closureDigest)
         throw new Error('Unverified publication');
       receipt.publishedBy = published.publishedBy;
     });
   }
-  return receipt;
+  return { ...receipt, applied: true };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
