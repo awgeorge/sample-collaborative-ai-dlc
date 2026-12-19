@@ -88,6 +88,14 @@ If the dashboard is enabled, its [API setting](azure-platform.md#creating-and-st
 `INTENT_RELEASE_SHA256` must match the target manifest for readiness,
 activation and rollback. Configure it on the API separately from the workflow approvals.
 
+## Check settings locally
+
+Use the [offline deployment preflight](azure-platform.md#offline-deployment-preflight)
+to check a proposed environment against the approved candidate before dispatch.
+For example, run `npm run azure:preflight -- intent worker /private/intent-candidate`
+with the publisher's settings, then check `applications` with the deployer's
+settings. The command reads local variables only. It does not change GitHub or Azure.
+
 ## Example upgrade and rollback
 
 For a worker upgrade from **A** to **B**, save A's deployment binding and

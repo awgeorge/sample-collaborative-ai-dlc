@@ -243,7 +243,7 @@ test('foundation runs only an isolated mock plan and redacts Terraform failures 
       directory = cwd;
       commands.push(args[0]);
       assert.equal(program, 'terraform');
-      assert.deepEqual(Object.keys(env).sort(), [
+      assert.deepEqual(Object.keys(env).toSorted(), [
         'CHECKPOINT_DISABLE',
         'HOME',
         'PATH',

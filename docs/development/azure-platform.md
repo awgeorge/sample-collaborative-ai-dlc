@@ -772,6 +772,53 @@ particular, the custom-container session proof must establish that:
 No live-cloud, paid-inference, deployment, migration or full-platform
 acceptance is implied by the local suite.
 
+### Offline deployment preflight
+
+Run `npm run azure:preflight -- --help` on the trusted checkout. Select one
+operation and supply its proposed settings in the local environment. Use
+`AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` for the
+identity that will perform that operation. No token or Azure login is needed.
+Use separate invocations when the identity changes.
+
+```bash
+npm run azure:preflight -- foundation --file /private/reviewed.tfvars.json
+npm run azure:preflight -- schema --binding /private/bootstrap.json
+npm run azure:preflight -- seed --binding /private/bootstrap.json --file /private/bundle.json
+npm run azure:preflight -- intent applications /private/intent-candidate
+npm run azure:preflight -- intent drain
+npm run azure:preflight -- quorum readiness /private/quorum-candidate
+```
+
+- **Foundation** uses the deployer's client ID and one complete JSON
+  variables file, up to 1 MiB. Install the locked provider beforehand with
+  `terraform -chdir=infra/azure init -backend=false -input=false -lockfile=readonly`.
+  The preflight uses the installed provider from `infra/azure/.terraform/providers`
+  in a temporary module with a local backend and a mocked AzureRM plan. It
+  rejects undeclared variables, dropped object fields and implicit type
+  conversions. Omit optional fields to use defaults. Use an aligned RFC 1918
+  network of /22 or larger, nonempty tags and explicit deployment and database
+  settings. With `intent_dashboard`, set `INTENT_APPROVED_SHA256` independently
+  to check the API's release pin. The returned hash covers the exact input file.
+- **Schema and seed** use the [bootstrap preview](#hosted-database-bootstrap-and-methodology-seeding)
+  and its independently approved `AZURE_BOOTSTRAP_APPROVED_SHA256`. Use the
+  administrator for schema and the publisher for seed. Preflight accepts no
+  `--apply` flag.
+- **Intent and Quorum** use the proposed repository switches and protected
+  environment variables from the [Intent reference](intent-release-variables.md)
+  or [Quorum release procedure](#quorum-worker-publication-and-release-automation).
+  Use the unpacked candidate directory containing `release.json`. The `worker`
+  and `applications` stages verify the candidate against Git `HEAD`. For other
+  stages supply `INTENT_CANDIDATE_REVISION` or `QUORUM_CANDIDATE_REVISION`
+  from the original preparation run. Only `intent drain` omits the directory.
+  GitHub Actions derives the revision itself and the publishers repeat their
+  configuration and artifact checks before requesting credentials.
+
+A nonzero exit blocks the check. Successful JSON receipts report `offline: true`,
+`applied: false` and `cloudQualified: false`. Keep reviewed inputs outside source
+control. Local checks cannot establish GitHub environment protection, actual
+permissions, service availability, live journal history, drain status or recovery
+readiness. Continue to use the protected workflows and live verification gates.
+
 ### Hosted database bootstrap and methodology seeding
 
 Use `npm run azure:bootstrap` from a trusted checkout on the private runner.
