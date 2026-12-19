@@ -6,6 +6,7 @@ import { createDatabase } from '../../lambda/shared/platform/postgres/database.j
 import { createAzureBlobStore } from '../../lambda/shared/platform/azure/blob.js';
 import { filesFromCompatibilityFixture } from '../../lambda/shared/aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../lambda/shared/aidlc-release.js';
+import { smokeAzure } from '../azure-smoke.mjs';
 import { bootstrapAzure } from '../azure-bootstrap.mjs';
 import { bootstrapFixture, principalFixture } from './helpers/azure-bootstrap.mjs';
 
@@ -155,6 +156,38 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
       closureDigest: bundle.manifest.closureDigest,
     });
     expect(await seed()).toEqual(result);
+    const smoke = () =>
+      smokeAzure(['seed', '--binding', args[2], '--file', bundleFile, '--live'], {
+        ...options,
+        env: {
+          ...options.env,
+          AZURE_TENANT_ID: binding.tenant_id,
+          AZURE_SUBSCRIPTION_ID: binding.subscription_id,
+          AZURE_CLIENT_ID: binding.publisher.client_id,
+        },
+      });
+    const before = uploads;
+    expect(await smoke()).toMatchObject({
+      verified: true,
+      cloudQualified: false,
+      objectsVerified: bundle.objects.length + 2,
+    });
+    expect(uploads).toBe(before);
+    const last = bundle.objects.at(-1).key;
+    const saved = await owner.query('SELECT digest FROM catalog_objects WHERE object_key=$1', [
+      last,
+    ]);
+    await owner.query("UPDATE catalog_objects SET digest=repeat('0',64) WHERE object_key=$1", [
+      last,
+    ]);
+    await expect(smoke()).rejects.toThrow(/methodology blobs/);
+    await owner.query('UPDATE catalog_objects SET digest=$2 WHERE object_key=$1', [
+      last,
+      saved.rows[0].digest,
+    ]);
+    await owner.query('GRANT DELETE ON catalog_objects TO "' + publisher + '"');
+    await expect(smoke()).rejects.toThrow(/schema and publisher access/);
+    await owner.query('REVOKE DELETE ON catalog_objects FROM "' + publisher + '"');
     const { rows } = await owner.query('SELECT data FROM catalog_releases');
     expect(rows).toHaveLength(1);
     expect(rows[0].data.publishedBy).toBe(binding.publisher.object_id);
@@ -162,6 +195,7 @@ it('bootstraps the managed database and publishes a reviewed methodology with a 
       expect((await owner.query('SELECT * FROM ' + table)).rows).toEqual([]);
     await owner.query("UPDATE aidlc_schema SET checksum='drift' WHERE version=1");
     await expect(seed()).rejects.toMatchObject({ code: 'SCHEMA_VERSION_MISMATCH' });
+    await expect(smoke()).rejects.toThrow(/schema and publisher access/);
   } finally {
     await owner.end();
     await admin.query('DROP DATABASE aidlc');

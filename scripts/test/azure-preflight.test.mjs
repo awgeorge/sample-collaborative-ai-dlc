@@ -6,6 +6,7 @@ import test from 'node:test';
 import { filesFromCompatibilityFixture } from '../../lambda/shared/aidlc-compatibility.js';
 import { buildReleaseBundle } from '../../lambda/shared/aidlc-release.js';
 import { bootstrapAzure } from '../azure-bootstrap.mjs';
+import { smokeAzure } from '../azure-smoke.mjs';
 import { preflightAzure } from '../azure-preflight.mjs';
 import { mockAzureFoundation } from '../azure-terraform.mjs';
 import { intentFunctionTargets } from '../package-azure-functions.mjs';
@@ -74,8 +75,23 @@ test('seed checks the publisher and exact reviewed bundle bytes', async (t) => {
   await assert.rejects(preflightAzure(seed, { env }), /AZURE_CLIENT_ID/);
   env.AZURE_CLIENT_ID = binding.publisher.client_id;
   assert.equal((await preflightAzure(seed, { env })).sha256, sha256);
+  let calls = 0;
+  const authenticate = () => {
+    calls++;
+    throw new Error('private credential detail');
+  };
+  const smoke = (...flags) => smokeAzure([...seed, ...flags], { env, authenticate });
+  await assert.rejects(smoke(), /Requires explicit --live/);
+  await assert.rejects(smoke('--live', '--apply'), /Requires explicit --live/);
+  assert.equal(calls, 0);
+  await assert.rejects(smoke('--live'), {
+    message: 'Azure smoke check failed at publisher identity',
+  });
+  assert.equal(calls, 1);
   writeFileSync(bundleFile, bytes + '\n');
   await assert.rejects(preflightAzure(seed, { env }), /AZURE_BOOTSTRAP_APPROVED_SHA256/);
+  await assert.rejects(smoke('--live'), /seed approval/);
+  assert.equal(calls, 1);
 });
 
 function candidate(t, name) {

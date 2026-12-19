@@ -74,6 +74,7 @@
     "package:azure-functions": "node scripts/package-azure-functions.mjs",
     "platform:history": "node scripts/platform-history.mjs",
     "platform:release": "node scripts/platform-release.mjs",
+    "azure:smoke": "node scripts/azure-smoke.mjs",
     "azure:preflight": "node scripts/azure-preflight.mjs",
     "azure:bootstrap": "node scripts/azure-bootstrap.mjs",
     "platform:migrate": "node scripts/platform-database.mjs",
