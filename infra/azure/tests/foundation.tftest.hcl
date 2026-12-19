@@ -83,6 +83,9 @@ run "quorum_is_absent_by_default" {
       length(azurerm_role_assignment.quorum_drain_queues) == 0 &&
       length(azurerm_role_assignment.quorum_drain_instances) == 0 &&
       length(azurerm_role_assignment.quorum_drain_sessions) == 0 &&
+      output.quorum_activation == null &&
+      length(azurerm_storage_queue.quorum) == 0 &&
+      length(azurerm_storage_table.quorum_instances) == 0 &&
       output.quorum_drain == null &&
       output.quorum_worker_publication == null &&
       length(azurerm_container_app_environment.quorum) == 0 &&
@@ -230,10 +233,17 @@ run "quorum_applications_require_host" {
   expect_failures = [var.quorum_applications]
 }
 
+run "reject_unbound_quorum_activation" {
+  command = plan
+  variables { quorum_activation = {} }
+  expect_failures = [var.quorum_activation]
+}
+
 run "quorum_private_host" {
   command = plan
   variables {
-    telemetry = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
+    quorum_activation = { initialize_hub = true }
+    telemetry         = { collector_host = "otel.internal.example", environment = "test", sample_ratio = 0.25 }
     quorum_drain_verifier = {
       client_id = "99999999-7777-0000-0000-000000000001"
       object_id = "99999999-7777-0000-0000-000000000002"
@@ -273,12 +283,12 @@ run "quorum_private_host" {
   override_resource {
     target          = azurerm_function_app_flex_consumption.applications["api"]
     override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-api" }
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-api", default_hostname = "aidlctest-api.region.azurewebsites.net" }
   }
   override_resource {
     target          = azurerm_function_app_flex_consumption.applications["broker"]
     override_during = plan
-    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-broker" }
+    values          = { id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/aidlctest-platform/providers/Microsoft.Web/sites/aidlctest-broker", default_hostname = "aidlctest-broker.region.azurewebsites.net" }
   }
   override_resource {
     target          = azurerm_key_vault.broker
@@ -409,6 +419,13 @@ run "quorum_private_host" {
   }
   assert {
     condition = (
+      output.quorum_activation.drain_client_id == var.quorum_drain_verifier.client_id &&
+      output.quorum_activation.route_sha256 == output.quorum_deployment.pool_settings.route_sha256 &&
+      length(output.quorum_activation.sites) == 3 &&
+      azurerm_storage_table.quorum_instances[0].name == "QuorumEditV1Instances" &&
+      length(azurerm_storage_queue.quorum) == 5 &&
+      azurerm_storage_queue.quorum["control-03"].name == "quorumeditv1-control-03" &&
+      azurerm_storage_queue.quorum["workitems"].name == "quorumeditv1-workitems" &&
       output.quorum_drain.client_id == var.quorum_drain_verifier.client_id &&
       output.quorum_drain.database_user == "aidlctest-quorum-drain" &&
       output.quorum_drain.hub_name == var.quorum_host.hub_name &&

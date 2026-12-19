@@ -96,6 +96,10 @@ resource "azurerm_function_app_flex_consumption" "applications" {
   ]
 }
 
+locals {
+  quorum_route_sha256 = local.quorum_controller_settings == null ? null : sha256(jsonencode({ for key, value in local.quorum_controller_settings : key => value if key != "QUORUM_SESSION_POOL_ORIGIN" }))
+}
+
 output "quorum_deployment" {
   description = "Non-secret identifiers for a separate federated OneDeploy release. No package is published by Terraform."
   value = length(local.quorum_apps) == 0 ? null : merge(local.quorum_registry, {
@@ -107,7 +111,7 @@ output "quorum_deployment" {
       copilot_egress    = var.quorum.copilot_egress
       public_key_sha256 = sha256(local.quorum_public_key)
       # Do not allow a rollback across a hub, key or runtime change.
-      route_sha256 = sha256(jsonencode({ for key, value in local.quorum_controller_settings : key => value if key != "QUORUM_SESSION_POOL_ORIGIN" }))
+      route_sha256 = local.quorum_route_sha256
     }
     pool_origin = local.quorum_controller_settings.QUORUM_SESSION_POOL_ORIGIN
     sites       = { for key, site in local.quorum_sites : "azure-${site.name}" => local.quorum_site_ids[key] }

@@ -75,13 +75,13 @@ resource "azurerm_role_assignment" "catalog_seed" {
 }
 
 output "platform_bootstrap" {
-  value = one([for key, config in local.bootstrap : {
+  value = one([for key, config in local.bootstrap : merge({
     prefix          = var.name
     tenant_id       = var.tenant_id
     subscription_id = var.subscription_id
     admin           = { name = var.postgres_admin_name, client_id = config.admin_client_id, object_id = var.postgres_admin_object_id }
     publisher       = config.publisher
     principals      = local.database_principals
-  }])
+  }, local.quorum_activation ? { quorum_activation = true } : {})])
   depends_on = [azurerm_role_assignment.catalog_seed, azurerm_postgresql_flexible_server_active_directory_administrator.bootstrap, azurerm_postgresql_flexible_server_database.platform]
 }

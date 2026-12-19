@@ -114,11 +114,11 @@ resource "azurerm_role_assignment" "quorum_releases" {
   }
 }
 
-# Only configure after the dedicated task hub has been initialized. Listing
+# Configure after hub initialization or with managed first-start resources. Listing
 # dynamic sessions requires pool data-plane access. Do not give that access
 # to the publisher, controller or Terraform deployer.
 variable "quorum_drain_verifier" {
-  description = "Optional dedicated federated verifier for retained-pool rollback readiness."
+  description = "Optional dedicated verifier for Quorum release checks and managed admission."
   type = object({
     client_id = string
     object_id = string
@@ -143,7 +143,44 @@ locals {
   quorum_drain = var.quorum_drain_verifier != null && length(local.quorum_apps) > 0
 }
 
+variable "quorum_activation" {
+  description = "Opt in to guarded Quorum activation. Initialize the hub only for a new deployment."
+  type = object({
+    initialize_hub = optional(bool, false)
+  })
+  default = null
+  validation {
+    condition     = var.quorum_activation == null || (var.quorum_host != null && var.quorum_applications != null && var.quorum_drain_verifier != null && var.quorum_worker_publisher != null)
+    error_message = "Managed Quorum activation requires private hosts, a publisher and a dedicated drain identity."
+  }
+}
+
+locals {
+  quorum_activation = var.quorum_activation != null && local.quorum_drain
+  quorum_initialize = local.quorum_activation && try(var.quorum_activation.initialize_hub, false)
+  quorum_queues     = local.quorum_initialize ? toset(concat(["workitems"], [for index in range(var.quorum_host.partition_count) : format("control-%02d", index)])) : toset([])
+}
+
+# A missing table or queue is never evidence of an empty task hub. Existing
+# deployments retain their current inventory without adopting it into state.
+resource "azurerm_storage_queue" "quorum" {
+  for_each           = local.quorum_queues
+  name               = "${lower(var.quorum_host.hub_name)}-${each.key}"
+  storage_account_id = azurerm_storage_account.quorum["jobs"].id
+  lifecycle { prevent_destroy = true }
+  depends_on = [azurerm_private_endpoint.quorum_host, azurerm_private_dns_zone_virtual_network_link.quorum_host]
+}
+
+resource "azurerm_storage_table" "quorum_instances" {
+  count              = local.quorum_initialize ? 1 : 0
+  name               = "${var.quorum_host.hub_name}Instances"
+  storage_account_id = azurerm_storage_account.quorum["jobs"].id
+  lifecycle { prevent_destroy = true }
+  depends_on = [azurerm_private_endpoint.quorum_host, azurerm_private_dns_zone_virtual_network_link.quorum_host]
+}
+
 resource "azurerm_role_assignment" "quorum_drain_instances" {
+  depends_on           = [azurerm_storage_table.quorum_instances, azurerm_storage_queue.quorum]
   count                = local.quorum_drain ? 1 : 0
   scope                = "${azurerm_storage_account.quorum["jobs"].id}/tableServices/default/tables/${var.quorum_host.hub_name}Instances"
   role_definition_name = "Storage Table Data Reader"
@@ -181,7 +218,7 @@ resource "azurerm_role_assignment" "quorum_drain_sessions" {
 }
 
 output "quorum_drain" {
-  description = "Non-secret verifier binding for the stopped Quorum deployment."
+  description = "Non-secret verifier binding for the Quorum deployment."
   value = !local.quorum_drain ? null : {
     prefix          = var.name
     subscription_id = var.subscription_id
@@ -193,6 +230,24 @@ output "quorum_drain" {
     database_host   = azurerm_postgresql_flexible_server.platform.fqdn
     database_name   = azurerm_postgresql_flexible_server_database.platform.name
     database_user   = "${var.name}-quorum-drain"
+  }
+  depends_on = [azurerm_role_assignment.quorum_drain_sessions, azurerm_role_assignment.quorum_drain_queues]
+}
+
+# Keep the publication binding and its historical recovery comparisons
+# unchanged. Approve these stopped-site fingerprints independently.
+output "quorum_activation" {
+  description = "Private host and configuration pins for guarded activation and active smoke checks."
+  value = !local.quorum_activation ? null : {
+    drain_client_id = var.quorum_drain_verifier.client_id
+    publisher_id    = var.quorum_worker_publisher.client_id
+    route_sha256    = local.quorum_route_sha256
+    sites = { for key, site in merge(azurerm_function_app_flex_consumption.quorum, azurerm_function_app_flex_consumption.applications) :
+      "azure-${local.quorum_sites[key].name}" => {
+        hostname        = site.default_hostname
+        settings_sha256 = sha256(jsonencode(site.app_settings))
+      }
+    }
   }
   depends_on = [azurerm_role_assignment.quorum_drain_sessions, azurerm_role_assignment.quorum_drain_queues]
 }
