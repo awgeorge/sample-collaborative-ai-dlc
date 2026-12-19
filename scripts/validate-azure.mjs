@@ -22,6 +22,7 @@ import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum
 
 import { drainTarget } from './azure-release-identity.mjs';
 import { checkBootstrapBinding } from './azure-bootstrap-database.mjs';
+import { readDashboardApproval } from './azure-dashboard-smoke.mjs';
 import { preflightAzure } from './azure-preflight.mjs';
 import { addPreflightOutputs, copyAzureFoundation } from './azure-terraform.mjs';
 import { deploymentSites, verifyDrainRoute } from './deploy-azure-functions.mjs';
@@ -440,8 +441,15 @@ try {
       { stdio: 'inherit' },
     );
     const output = path.join(temporary, 'dashboard');
-    const smoke = JSON.parse(await readFile(path.join(output, 'smoke.json'), 'utf8'));
-    assert.equal(smoke.version, 1);
+    const receipt = path.join(output, 'smoke.json');
+    const bytes = await readFile(receipt);
+    const smoke = JSON.parse(bytes);
+    const approved = await readDashboardApproval(receipt, {
+      AZURE_SMOKE_DASHBOARD_SHA256: createHash('sha256').update(bytes).digest('hex'),
+      AZURE_TENANT_ID: api.ENTRA_TENANT_ID,
+      INTENT_APPROVED_SHA256: api.INTENT_RELEASE_SHA256,
+    });
+    assert.deepEqual(approved.assets, smoke.assets);
     assert.deepEqual(smoke.binding, dashboardPlan.output_changes.collaboration_deployment.after);
     const names = Object.keys(smoke.assets);
     assert.ok(names.includes('index.html'));

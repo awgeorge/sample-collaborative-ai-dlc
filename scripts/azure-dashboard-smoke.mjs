@@ -40,36 +40,47 @@ async function readToken(file, frontend) {
   }
 }
 
-export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
-  const { frontend, assets, sha256 } = await check('dashboard approval', async () => {
-    const receipt = await readPlatformJsonFile(file, {
-      kind: 'dashboard smoke receipt',
-      code: 'INVALID_DASHBOARD',
-      maxBytes: 65536,
-    });
-    if (
-      receipt.sha256 !== env.AZURE_SMOKE_DASHBOARD_SHA256 ||
-      receipt.value.version !== 1 ||
-      !digest(env.INTENT_APPROVED_SHA256)
-    )
-      throw new Error('Missing dashboard approvals');
-    const config = dashboardConfiguration(receipt.value.binding);
-    const files = receipt.value.assets;
-    const names = Object.keys(files);
-    if (
-      config.frontend.VITE_ENTRA_TENANT_ID !== env.AZURE_TENANT_ID ||
-      !names.includes('index.html') ||
-      !names.some((n) => n.endsWith('.js')) ||
-      names.length > 64 ||
-      names.some(
-        (n) =>
-          !digest(files[n]) ||
-          (n !== 'index.html' && !/^assets\/[a-zA-Z0-9_-]+\.(js|css)$/.test(n)),
-      )
-    )
-      throw new Error('Invalid dashboard deployment');
-    return { frontend: config.frontend, assets: files, sha256: receipt.sha256 };
+export async function readDashboardApproval(file, env) {
+  const receipt = await readPlatformJsonFile(file, {
+    kind: 'dashboard smoke receipt',
+    code: 'INVALID_DASHBOARD',
+    maxBytes: 65536,
   });
+  if (
+    receipt.sha256 !== env.AZURE_SMOKE_DASHBOARD_SHA256 ||
+    receipt.value.version !== 1 ||
+    !digest(env.INTENT_APPROVED_SHA256)
+  )
+    throw new Error('Missing dashboard approvals');
+  const config = dashboardConfiguration(receipt.value.binding);
+  const files = receipt.value.assets;
+  const names = Object.keys(files);
+  if (
+    config.frontend.VITE_ENTRA_TENANT_ID !== env.AZURE_TENANT_ID ||
+    !names.includes('index.html') ||
+    !names.some((n) => n.endsWith('.js')) ||
+    !names.some((n) => n.endsWith('.css')) ||
+    names.length > 64 ||
+    names.some(
+      (n) =>
+        !digest(files[n]) || (n !== 'index.html' && !/^assets\/[a-zA-Z0-9_-]+\.(js|css)$/.test(n)),
+    )
+  )
+    throw new Error('Invalid dashboard deployment');
+  return { frontend: config.frontend, assets: files, sha256: receipt.sha256 };
+}
+
+function validAssetType(name, headers) {
+  const mime = headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (name === 'index.html') return mime === 'text/html';
+  if (name.endsWith('.css')) return mime === 'text/css';
+  return mime === 'application/javascript' || mime === 'text/javascript';
+}
+
+export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
+  const { frontend, assets, sha256 } = await check('dashboard approval', () =>
+    readDashboardApproval(file, env),
+  );
   const origin = frontend.VITE_APP_ORIGIN;
   const documents = frontend.VITE_YJS_SERVER_URL.replace(/^wss:/, 'https:');
   const token = await check('delegated API token', () =>
@@ -91,6 +102,7 @@ export async function smokeDashboard(file, check, { env, fetcher = fetch }) {
       const response = await get(origin + '/' + (name === 'index.html' ? '' : name));
       if (
         response.status !== 200 ||
+        !validAssetType(name, response.headers) ||
         hash('sha256', await readHttpBytes(response, 16 * 1024 * 1024)) !== expected
       )
         throw new Error('Unexpected dashboard bytes');

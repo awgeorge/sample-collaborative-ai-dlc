@@ -127,7 +127,14 @@ function dashboard(t) {
     const route = target.pathname;
     if (!route.startsWith('/api/')) {
       assert.equal(request.headers.has('authorization'), false);
-      return new Response(contents[route.substring(1) || 'index.html'] ?? 'missing');
+      const mime = {
+        '/': 'text/html; charset=UTF-8',
+        '/assets/main.css': 'text/css',
+        '/assets/index-1.js': state.scriptType ?? 'application/javascript',
+      };
+      return new Response(contents[route.substring(1) || 'index.html'] ?? 'missing', {
+        headers: { 'Content-Type': mime[route] },
+      });
     }
     if (request.headers.has('authorization')) state.authenticated.push(route);
     const handle = route.startsWith('/api/agent-auth/copilot/') && !state.misroute ? broker : api;
@@ -200,6 +207,9 @@ test('asset drift, liveness in place of readiness, redirects and missing challen
   contents['assets/index-1.js'] = 'stale JS';
   await assert.rejects(run(), /dashboard assets/);
   contents['assets/index-1.js'] = 'approved JS';
+  state.scriptType = 'text/plain';
+  await assert.rejects(run(), /dashboard assets/);
+  state.scriptType = 'text/javascript; charset=utf-8';
   state.documents = 'alive';
   await assert.rejects(run(), /Yjs readiness/);
   state.documents = 'ok';
