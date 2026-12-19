@@ -1,19 +1,13 @@
 import path from 'node:path';
+import { releaseSmokeState } from './azure-release-smoke.mjs';
 import { smokeAzure } from './azure-smoke.mjs';
-
-// Smoke dispatches can address historical preparation runs. They never
-// become publication stages or select a caller-provided command.
-function smokeState(profile, stage) {
-  if (stage === 'smoke-stopped') return 'stopped';
-  if (stage === 'smoke-active' && profile.name === 'intent') return 'active';
-}
 
 // Never download arbitrary workflow artifacts onto the private release runner.
 export async function findCandidate(profile, github, context, runId) {
   if (!/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId)))
     throw new Error('Supply the successful prepare run ID');
   const stage = context.payload.inputs?.stage;
-  const state = smokeState(profile, stage);
+  const state = releaseSmokeState(profile.name, stage);
   if (!state && !profile.publicationStages.includes(stage))
     throw new Error('Unknown ' + profile.label + ' release stage');
   const { data } = await github.rest.actions.getWorkflowRun({
@@ -42,7 +36,7 @@ export async function findCandidate(profile, github, context, runId) {
 export async function runPublication(profile, core, context, env, publish, smoke = smokeAzure) {
   const prefix = profile.name.toUpperCase();
   const stage = context.payload.inputs?.stage;
-  const state = smokeState(profile, stage);
+  const state = releaseSmokeState(profile.name, stage);
   const revision = env[prefix + '_CANDIDATE_REVISION'];
   if (
     context.eventName !== 'workflow_dispatch' ||

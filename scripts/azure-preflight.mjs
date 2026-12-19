@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readDashboardApproval } from './azure-dashboard-smoke.mjs';
+import { preflightQuorumSmoke, releaseSmokeState } from './azure-release-smoke.mjs';
 import { approvedBootstrapIdentity, planAzureBootstrap } from './azure-bootstrap.mjs';
 import { intentGitHubConfiguration } from '../lambda/shared/platform/azure/intent-github.js';
 import { mockAzureFoundation } from './azure-terraform.mjs';
@@ -20,8 +22,9 @@ import {
 const usage = `npm run azure:preflight -- foundation --file reviewed.tfvars.json
 npm run azure:preflight -- schema --binding target.json
 npm run azure:preflight -- seed --binding target.json --file bundle.json
-npm run azure:preflight -- intent <${intentStages.join('|')}> [candidate-directory]
-npm run azure:preflight -- quorum <${publicationStages.join('|')}> <candidate-directory>
+npm run azure:preflight -- dashboard --binding smoke.json
+npm run azure:preflight -- intent <${intentStages.join('|')}|smoke-stopped|smoke-active> [candidate-directory]
+npm run azure:preflight -- quorum <${publicationStages.join('|')}|smoke-stopped> <candidate-directory>
 Use the stage's approved environment settings. Only intent drain omits the candidate directory.
 Offline checks only. No authentication, publication or cloud readiness verification.`;
 
@@ -116,7 +119,9 @@ async function bootstrap(stage, values, env) {
 function releaseInputs(name, stage, historical, env) {
   const prefix = name.toUpperCase() + '_';
   const required = ['RELEASE_BINDING', 'APPROVED_SHA256'];
-  if (stage !== 'worker') required.push('RELEASE_FROM');
+  const quorumSmoke = name === 'quorum' && releaseSmokeState(name, stage);
+  if (quorumSmoke) required.push('JOURNAL_ANCHOR');
+  else if (stage !== 'worker') required.push('RELEASE_FROM');
   if (historical) required.push('CANDIDATE_REVISION', 'DRAIN_BINDING');
   if (name === 'intent') {
     if (!historical) required.push('APPROVED_NPM_SHA256');
@@ -151,14 +156,15 @@ const currentRevision = () =>
 
 async function release([name, stage, directory, ...rest], env, head) {
   const intent = name === 'intent';
+  const smoke = releaseSmokeState(name, stage);
   if (
     (!intent && name !== 'quorum') ||
-    !(intent ? intentStages : publicationStages).includes(stage) ||
+    (!smoke && !(intent ? intentStages : publicationStages).includes(stage)) ||
     rest.length ||
     (stage === 'drain' ? directory !== undefined : !directory)
   )
     throw new PreflightError(usage);
-  const historical = intent ? intentMaintenance(stage) : historicalStage(stage);
+  const historical = Boolean(smoke) || (intent ? intentMaintenance(stage) : historicalStage(stage));
   const prefix = releaseInputs(name, stage, historical, env);
   const binding = await check('Invalid ' + prefix + 'RELEASE_BINDING JSON', () =>
     JSON.parse(env[prefix + 'RELEASE_BINDING']),
@@ -175,10 +181,22 @@ async function release([name, stage, directory, ...rest], env, head) {
     );
   if (!/^[a-f0-9]{64}$/.test(approvedHash))
     throw new PreflightError('Invalid ' + prefix + 'APPROVED_SHA256');
-  const verify = intent ? preflightIntentRelease : preflightQuorumRelease;
+  const verify = intent
+    ? preflightIntentRelease
+    : smoke
+      ? preflightQuorumSmoke
+      : preflightQuorumRelease;
   await check(
     'Check candidate files, approvals and ' + name + ' ' + stage + ' deployment settings',
-    () => verify({ stage, directory, binding, revision, approvedHash, env }),
+    () =>
+      verify({
+        stage: smoke && intent ? 'readiness' : stage,
+        directory,
+        binding,
+        revision,
+        approvedHash,
+        env,
+      }),
   );
   return { name, stage, revision, sha256: approvedHash, candidateChecked: stage !== 'drain' };
 }
@@ -200,6 +218,14 @@ export async function preflightAzure(
     if (positionals.length !== 1 || !values.file || values.binding !== undefined)
       throw new PreflightError(usage);
     result = await foundation(values.file, env, providers);
+  } else if (stage === 'dashboard') {
+    if (positionals.length !== 1 || !values.binding || values.file !== undefined)
+      throw new PreflightError(usage);
+    const { sha256, assets } = await check(
+      'Check the dashboard smoke receipt, AZURE_SMOKE_DASHBOARD_SHA256, AZURE_TENANT_ID and INTENT_APPROVED_SHA256',
+      () => readDashboardApproval(values.binding, env),
+    );
+    result = { stage, sha256, assets: Object.keys(assets).length };
   } else if (stage === 'schema' || stage === 'seed') {
     if (
       positionals.length !== 1 ||

@@ -2096,6 +2096,19 @@ test('Quorum smoke verifies the anchored current stopped release without restori
     });
   const before = first.journal.version;
   const calls = first.calls.length;
+  const preview = (overrides) =>
+    preflightAzure(['quorum', 'smoke-stopped', options.directory], {
+      env: {
+        ...env,
+        QUORUM_RELEASE_FROM: undefined,
+        QUORUM_RELEASES_ENABLED: 'true',
+        ...overrides,
+      },
+      head: () => assert.fail('unexpected head lookup'),
+    });
+  assert.equal((await preview()).offline, true);
+  await assert.rejects(preview({ QUORUM_JOURNAL_ANCHOR: '' }), /QUORUM_JOURNAL_ANCHOR/);
+  await assert.rejects(preview({ QUORUM_RELEASES_ENABLED: '' }), /QUORUM_RELEASES_ENABLED/);
   await assert.rejects(run({ QUORUM_JOURNAL_ANCHOR: '' }), /release settings/);
   await assert.rejects(run({ QUORUM_APPROVED_SHA256: hash('stale') }), /candidate and routes/);
   assert.equal(first.calls.length, calls);

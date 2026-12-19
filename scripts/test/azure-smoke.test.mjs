@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createAzureApi } from '../../lambda/azure-api/http.js';
 import { createCopilotBrokerApi } from '../../lambda/azure-broker/http.js';
 import { runPublication } from '../azure-release-workflow.mjs';
+import { preflightAzure } from '../azure-preflight.mjs';
 import { smokeAzure } from '../azure-smoke.mjs';
 
 const origin = 'https://dashboard.example.test';
@@ -145,6 +146,7 @@ function dashboard(t) {
   const run = (transport = fetcher) => smokeAzure(args, { env, fetcher: transport });
   return {
     env,
+    file,
     run,
     token,
     tokenFile,
@@ -158,6 +160,19 @@ function dashboard(t) {
     fetcher,
   };
 }
+
+test('dashboard preflight checks the receipt without needing a delegated token', async (t) => {
+  const { env, file, requests } = dashboard(t);
+  delete env.AZURE_SMOKE_ACCESS_TOKEN_FILE;
+  const run = () => preflightAzure(['dashboard', '--binding', file], { env });
+  const receipt = await run();
+  assert.equal(receipt.offline, true);
+  assert.equal(receipt.sha256, env.AZURE_SMOKE_DASHBOARD_SHA256);
+  assert.equal(receipt.assets, 3);
+  env.AZURE_TENANT_ID = randomUUID();
+  await assert.rejects(run(), /dashboard smoke receipt/);
+  assert.deepEqual(requests, []);
+});
 
 test('dashboard verifies reviewed assets, Yjs and both authenticated Functions through the private origin', async (t) => {
   const { run, state, token } = dashboard(t);

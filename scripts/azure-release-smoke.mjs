@@ -21,6 +21,25 @@ import {
   validatePoolSettings,
 } from './quorum-release-journal.mjs';
 
+// Smoke dispatches can address historical preparation runs. They never
+// become publication stages or select a caller-provided command.
+export function releaseSmokeState(name, stage) {
+  if (stage === 'smoke-stopped' && (name === 'intent' || name === 'quorum')) return 'stopped';
+  if (stage === 'smoke-active' && name === 'intent') return 'active';
+}
+
+export async function preflightQuorumSmoke({ binding, revision, approvedHash, directory, env }) {
+  if (!approvedAnchor(env.QUORUM_JOURNAL_ANCHOR)) throw new Error('Missing current journal anchor');
+  const registry = registryTarget(binding);
+  deploymentSites(binding);
+  journalTarget(binding);
+  validatePoolSettings(binding.pool_settings);
+  drainTarget(binding, JSON.parse(env.QUORUM_DRAIN_BINDING));
+  const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
+  const pool = poolTarget(binding, release.worker_digest);
+  return { registry, pool, release, image };
+}
+
 // Quorum release readiness in Actions targets the retained predecessor
 // and its Terraform plan. Smoke checks the *current* stopped deployment.
 async function stoppedQuorum(
@@ -38,17 +57,9 @@ async function stoppedQuorum(
     wait,
   },
 ) {
-  const candidate = await check('Quorum candidate and routes', async () => {
-    const registry = registryTarget(binding);
-    deploymentSites(binding);
-    journalTarget(binding);
-    validatePoolSettings(binding.pool_settings);
-    drainTarget(binding, JSON.parse(env.QUORUM_DRAIN_BINDING));
-    const { release, image } = await verifyQuorumRelease(directory, revision, approvedHash);
-    const pool = poolTarget(binding, release.worker_digest);
-    return { registry, pool, release, image };
-  });
-  const { registry, pool, release, image } = candidate;
+  const { registry, pool, release, image } = await check('Quorum candidate and routes', () =>
+    preflightQuorumSmoke({ binding, revision, approvedHash, directory, env }),
+  );
   const request = {
     credential: credential ?? federatedCredential(binding, env, getAssertion),
     fetcher,
