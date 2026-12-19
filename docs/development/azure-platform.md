@@ -790,6 +790,9 @@ npm run azure:preflight -- intent applications /private/intent-candidate
 npm run azure:preflight -- intent drain
 npm run azure:preflight -- quorum readiness /private/quorum-candidate
 npm run azure:preflight -- quorum smoke-stopped /private/quorum-candidate
+npm run azure:preflight -- quorum activate /private/quorum-candidate
+npm run azure:preflight -- quorum smoke-active /private/quorum-candidate
+npm run azure:preflight -- quorum deactivate
 npm run azure:preflight -- intent smoke-active /private/intent-candidate
 npm run azure:preflight -- dashboard --binding /private/smoke.json
 ```
@@ -814,7 +817,8 @@ npm run azure:preflight -- dashboard --binding /private/smoke.json
   Use the unpacked candidate directory containing `release.json`. The `worker`
   and `applications` stages verify the candidate against Git `HEAD`. For other
   stages supply `INTENT_CANDIDATE_REVISION` or `QUORUM_CANDIDATE_REVISION`
-  from the original preparation run. Only `intent drain` omits the directory.
+  from the original preparation run. Omit the directory
+  for `intent drain` and `quorum deactivate`.
   GitHub Actions derives the revision itself and the publishers repeat their
   configuration and artifact checks before requesting credentials.
 
@@ -835,6 +839,7 @@ Live checks never run on pushes or pull requests.
 ```bash
 npm run azure:smoke -- seed --binding /private/bootstrap.json --file /private/bundle.json --live
 npm run azure:smoke -- quorum stopped /private/quorum-candidate --live
+npm run azure:smoke -- quorum active /private/quorum-candidate --live
 npm run azure:smoke -- intent stopped /private/intent-candidate --live
 npm run azure:smoke -- intent active /private/intent-candidate --live
 npm run azure:smoke -- dashboard --binding /private/smoke.json --live
@@ -851,7 +856,8 @@ with admission closed. For Intent, use `smoke-active` after activating the
 release and starting any bound dashboard API. Supply the current candidate's
 original `candidate_run_id`. Use `INTENT_RELEASES_ENABLED=true` with
 `intent-maintenance` or `QUORUM_RELEASES_ENABLED=true` with
-`quorum-zip-recovery`. Actions derives the revision and requests OIDC
+`quorum-zip-recovery` for stopped Quorum. Use `quorum-activation` for
+[active Quorum](#managed-quorum-activation-and-shutdown). Actions derives the revision and requests OIDC
 assertions on the protected runner. The CLI takes the unpacked candidate.
 
 - Set `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_ID`
@@ -872,16 +878,18 @@ idle window. The drain verifier takes the maintenance lock and checks for
 work in progress, sessions and task hub queues. During the Intent check,
 new starts and dashboard readiness can temporarily return 503. Wait for
 the check to finish before probing the dashboard. Active Intent requires
-open admission for the approved release and running hosts. Quorum
-smoke checks stopped hosts only. Its separate `readiness` workflow assesses
-rollback to a predecessor.
+open admission for the approved release and running hosts. Active Quorum
+requires the same for edits and checks the private HTTP handlers. Quorum
+`readiness` continues to assess rollback to a predecessor.
 
 **Dashboard.** Package with `npm run package:azure-dashboard` and deploy
 the API containing `GET /api/platform/readiness`. Keep the generated
 `smoke.json` outside the web root. Set `AZURE_SMOKE_DASHBOARD_SHA256`
 to the independently approved file hash printed by packaging,
 `AZURE_TENANT_ID` to the dashboard tenant and `INTENT_APPROVED_SHA256`
-to the expected active release. For the live command only, point
+to the expected active release. Set `QUORUM_APPROVED_SHA256` as well
+to require an exact active Quorum release on a shared API.
+For the live command only, point
 `AZURE_SMOKE_ACCESS_TOKEN_FILE` at a regular owner-only file (mode `0600`)
 containing a short-lived delegated Entra v2 token for the dashboard API
 scope. Never use deployment credentials for this check.
@@ -951,7 +959,8 @@ binding or reviewed inputs require a new preview and approval.
    or administrator role blocks the operation. It then applies the ordered,
    checksum-pinned migrations to `aidlc`. The grant transaction installs the
    guards for configured drain identities. First installation closes intent
-   admission. Repeating setup preserves its stored state.
+   admission and, if configured, [managed Quorum admission](#managed-quorum-activation-and-shutdown).
+   Repeating setup preserves the stored admission states.
 2. **Permissions.** Bootstrap grants database connect, schema usage and
    schema-history reads to the listed logins. It grants the verifier and
    dashboard admission permissions described in the
@@ -2802,10 +2811,10 @@ session termination, the Linux image and per-user entitlement.
 
 The optional Terraform in `infra/azure/quorum*.tf` describes a private
 qualification environment. The inputs `quorum`, `quorum_host`,
-`quorum_applications`, `quorum_worker_publisher` and `quorum_drain_verifier`
+`quorum_applications`, `quorum_worker_publisher`, `quorum_drain_verifier` and `quorum_activation`
 default to null.
-The base foundation creates no Quorum resources. All configured
-Function Apps stay stopped. The controller
+The base foundation creates no Quorum resources. Terraform provisions
+configured Function Apps stopped. The controller
 and model have `AZURE_QUORUM_ENABLED=false`. Egress defaults to disabled.
 Terraform does not publish code or start inference.
 
@@ -2955,7 +2964,8 @@ candidate for the worker and three Functions packages. It defaults to
 `prepare`. No push, pull request, scheduled job or AWS release triggers
 publication. Each publication stage requires its own dispatch. Only the
 separately gated `restore` stage can apply a Terraform plan. The workflow
-never migrates a database, enables dispatch or starts a site.
+never migrates a database. The separately protected `activate` stage
+starts the hosts and enables Quorum admission.
 
 **Prepare.** On the default branch, the unprivileged job uses a clean Git
 checkout and runs `npm run package:quorum-release -- <new-directory>`.
@@ -2976,8 +2986,8 @@ workflow keeps the artifact for seven days. Retain the original bytes,
 prepare run ID, attempt, revision and approval for the entire rollback
 window. Both `worker` and `applications` require the preparation commit
 to match the dispatch commit on the default branch. Only `recover`,
-`rollback`, `history`, `reconcile`, `readiness`, `restore` and
-[`smoke-stopped`](#live-deployment-smoke-checks) accept an earlier
+`rollback`, `history`, `reconcile`, `readiness`, `restore`,
+[smoke checks](#live-deployment-smoke-checks), `activate` and `deactivate` accept an earlier
 preparation from that branch. The runner always executes release tooling
 from the dispatch commit.
 
@@ -3002,12 +3012,12 @@ default-branch restrictions and independent reviewers. Bind each Entra
 federated identity to the approved repository and environments. Configure these
 environment variables through GitHub Actions configuration variables.
 
-| Variable                                                      | Value                                                                                                      |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                                       |
-| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                                          |
-| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file                     |
-| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` and `smoke-stopped` |
+| Variable                                                      | Value                                                                                                   |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID` | Approved IDs matching that stage's Terraform binding                                                    |
+| `QUORUM_RELEASE_BINDING`                                      | JSON value of the Terraform output for that stage                                                       |
+| `QUORUM_APPROVED_SHA256`                                      | Independently approved 64-character lowercase SHA-256 of the exact `release.json` file                  |
+| `QUORUM_RELEASE_FROM`                                         | Expected application source hash or `initial` for the first release. Omit for `worker` and smoke checks |
 
 **Publish in order.** Set `candidate_run_id` to the original prepare run
 ID for both dispatches. The GitHub path requests an Entra OIDC assertion
@@ -3033,6 +3043,69 @@ directory and uses the same variables plus `AZURE_FEDERATED_TOKEN_FILE`.
    and after the stopped-site deployment. A missing image, wrong pool
    or failed operation halts the release. For a new candidate, set
    `QUORUM_RELEASE_FROM` to the current verified release hash.
+
+### Managed Quorum activation and shutdown
+
+The API and consent broker also serve the dashboard. Schedule a maintenance
+window for all three hosts. Keep them stopped when applying infrastructure,
+installing the guard or publishing ZIPs. Terraform still declares stopped
+hosts and disabled dispatch. Run `deactivate` before subsequent applies,
+including changes to pools, hub settings or the dashboard.
+
+**Prepare the foundation.** Keep `quorum_activation` unset to preserve
+existing deployments. To opt in, configure private hosts, restricted Copilot
+egress, `quorum_worker_publisher` and the [dedicated drain verifier](#quorum-drain-verification-and-rollback-readiness).
+Use `quorum_activation = { initialize_hub = true }` only for a new hub.
+Terraform creates its Instances table, work queue and all control queues
+before the first scan. Keep this setting for the life of the managed
+resources. For an existing initialized hub, use `quorum_activation = {}`
+to leave the table and queues under their current ownership.
+
+**Upgrade while drained.** Refresh `platform_bootstrap` and approve the
+[schema bootstrap](#hosted-database-bootstrap-and-methodology-seeding).
+With `quorum_activation: true` in that output, it installs
+`infra/azure/quorum-activation.sql` alongside the drain view. The control
+identity can read `quorum_admission.active_sha256`. The verifier can
+read and update only that column in the admission table. The trigger
+requires the current release pin on every new live edit and preserves
+historical imports. Existing edits can finish while admission is closed.
+Removing the Terraform input does not drop the guard or revoke grants.
+After installing it, deploy a candidate with `quorum_admission: 1` in
+`release.json`. Older ZIPs remain available for stopped recovery and
+cannot admit new edits through the guard.
+
+**Protect the release.** Restrict the `quorum-activation` GitHub environment
+to reviewed default-branch dispatches. Authorize the deployer and verifier
+OIDC subjects for this environment. The deployer needs private site and
+function inventory reads, settings list and update, deployment status,
+start and stop permissions. The private runner needs HTTPS access to the
+three default hostnames. Reuse the current deployment and verifier settings
+from [live smoke checks](#live-deployment-smoke-checks), including the exact
+latest trusted journal anchor. Set `QUORUM_ACTIVATION_BINDING` to the
+reviewed `quorum_activation` output. This pins the hostnames and hashes
+of all three stopped settings maps. Supply it in `quorum-zip-recovery`
+for managed `smoke-stopped` checks too. For both transitions set
+`QUORUM_RELEASE_FROM` equal to `QUORUM_APPROVED_SHA256`.
+
+| Manual stage   | Additional requirements and behavior                                                                                                                                                                                                                                                                                       |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `activate`     | Requires `QUORUM_RELEASES_ENABLED=true` and `QUORUM_ACTIVATION_ENABLED=true` at repository scope. Verifies an idle deployment and the exact current candidate. Starts model, consent and API in order. Opens admission only after checking registrations, HTTP challenges, deployment IDs, the journal and drain evidence. |
+| `smoke-active` | Requires `QUORUM_RELEASES_ENABLED=true`. Repeats checks on the admitted release during an idle window. Does not change settings, sites, admission or the journal.                                                                                                                                                          |
+| `deactivate`   | Requires `QUORUM_RELEASES_ENABLED=true`. Closes admission first. If work remains, leave the original hosts running and retry when idle. Stops API, consent and model in order and restores disabled settings.                                                                                                              |
+
+Supply the current release's original preparation run ID for all three
+stages. Shutdown uses the anchored release, live pool and recorded operations
+and can proceed after the artifact expires. On interruption, verify the
+current receipt and retry the same stage with unchanged pins. A lost response
+can leave some sites started. The persisted admission pin survives runner
+disconnects. The workflow never uploads ZIPs during a transition.
+
+Checks hold the Quorum maintenance lock. New edits and shared dashboard
+readiness can return 503 until the lock is released. HTTP probes expect
+401 from the API and consent broker and 403 from an empty, unauthenticated
+POST to the private model route. They send no credentials, prompt or grant.
+Run the authenticated dashboard probe separately after the lock is released.
+A successful check does not establish Copilot entitlement or model execution.
 
 ### Quorum release recovery and rollback
 
@@ -3284,7 +3357,8 @@ Let work finish on the original route, then keep all three sites stopped
 and dispatch disabled.
 
 **Verifier bootstrap.** Before a guarded dispatch, arrange a reviewed
-infrastructure update with the dedicated hub already initialized. These
+infrastructure update with the dedicated hub already initialized or
+[provision its empty inventory](#managed-quorum-activation-and-shutdown). These
 steps are independent of the release workflow.
 
 Keep the jobs account's queue service dedicated to this Quorum hub.
@@ -3308,7 +3382,8 @@ Changing it requires a new hub and a separately planned migration.
    `infra/azure/quorum-drain.sql` after migration 020. Map the verifier's
    Entra principal to the `database_user` in the `quorum_drain` output.
    Give it database connect, schema `public` usage and SELECT on
-   `public.aidlc_schema` and `public.quorum_drain_status` only. The view
+   `public.aidlc_schema` and `public.quorum_drain_status`. Managed activation
+   additionally requires the column grants described above. The view
    exposes three counts. Keeping it outside the migration history preserves
    the checksums and version count expected by retained ZIPs.
 3. Protect `quorum-pool-restore` for the Terraform stages and
