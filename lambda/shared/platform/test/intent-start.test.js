@@ -541,6 +541,46 @@ function api(userId, enabled = true, host = platform, telemetry) {
   };
 }
 
+it('readiness checks current admission and schema without submitting a run', async () => {
+  const request = api(owner);
+  const path = '/platform/readiness';
+  const unavailable = { status: 503, body: { code: 'PLATFORM_NOT_READY', ready: false } };
+  const expected = {
+    status: 200,
+    body: {
+      provider: 'azure',
+      ready: true,
+      intentReleaseSha256: intentLaunch.releaseSha256,
+      cloudQualified: false,
+    },
+  };
+  const signals = async () => (await pool.query('SELECT count(*) FROM workflow_outbox')).rows;
+  const before = await signals();
+  expect(await request(path)).toEqual(expected);
+  await withIntentDrain(pool, async (_, setActive) => {
+    expect(await request(path)).toEqual(unavailable);
+    await setActive(intentLaunch.releaseSha256, 'f'.repeat(64));
+  });
+  try {
+    expect(await request(path)).toEqual(unavailable);
+  } finally {
+    await withIntentDrain(pool, (_, setActive) =>
+      setActive('f'.repeat(64), intentLaunch.releaseSha256),
+    );
+  }
+  const {
+    rows: [{ checksum }],
+  } = await pool.query('SELECT checksum FROM aidlc_schema WHERE version=1');
+  try {
+    await pool.query("UPDATE aidlc_schema SET checksum='changed' WHERE version=1");
+    expect(await request(path)).toEqual(unavailable);
+  } finally {
+    await pool.query('UPDATE aidlc_schema SET checksum=$1 WHERE version=1', [checksum]);
+  }
+  expect(await request(path)).toEqual(expected);
+  expect(await signals()).toEqual(before);
+});
+
 it('requires explicit hosted startup and selects the separate task hub without exposing a client to the API', () => {
   const env = {
     INTENT_HUB_NAME: taskHub.name,

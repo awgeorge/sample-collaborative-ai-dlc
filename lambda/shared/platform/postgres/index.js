@@ -1,4 +1,5 @@
-import { createDatabase, verifyDatabase } from './database.js';
+import { requireActiveIntentRelease } from './intent-drain.js';
+import { createDatabase, transaction, verifyDatabase } from './database.js';
 import { createPostgresExecutionRepository } from './execution.js';
 import { createIdentityRepository, createPostgresMembershipRepository } from './membership.js';
 import { createPostgresKnowledgeRepository, createPostgresCatalogRepository } from './knowledge.js';
@@ -110,6 +111,16 @@ export async function createPostgresPlatform({
   const platform = {
     provider,
     binding: pinned,
+    // Verify the live schema and the same release admission fence used by
+    // starts. Never create a run or send a signal to test availability.
+    async verifyReadiness() {
+      return transaction(pool, async (db) => {
+        await db.query('SET TRANSACTION READ ONLY');
+        await verifyDatabase(db);
+        if (intentLaunch) await requireActiveIntentRelease(db, intentLaunch.releaseSha256);
+        return { intentReleaseSha256: intentLaunch?.releaseSha256 ?? null };
+      });
+    },
     capabilities: Object.freeze([
       'execution.core-v1',
       'execution.steering-consumption-v1',

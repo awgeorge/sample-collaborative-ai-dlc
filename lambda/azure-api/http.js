@@ -31,6 +31,19 @@ export function createAzureApi({
           identitySource: 'sso',
           identityProvider: 'Microsoft Entra ID',
         });
+      if (request.method === 'GET' && route === '/platform/readiness') {
+        try {
+          const { intentReleaseSha256 } = await platform.verifyReadiness();
+          return response(200, {
+            provider: 'azure',
+            ready: true,
+            intentReleaseSha256,
+            cloudQualified: false,
+          });
+        } catch {
+          return response(503, { code: 'PLATFORM_NOT_READY', ready: false });
+        }
+      }
       if (request.method === 'GET' && route === '/platform/capabilities')
         return response(200, {
           provider: 'azure',
