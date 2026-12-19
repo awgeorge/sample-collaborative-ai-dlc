@@ -18,6 +18,7 @@ on:
             readiness,
             restore,
             smoke-stopped,
+            smoke-isolation,
             activate,
             smoke-active,
             deactivate,
@@ -75,7 +76,7 @@ jobs:
       vars.QUORUM_RELEASES_ENABLED == 'true' &&
       (inputs.stage == 'worker' || inputs.stage == 'applications' ||
        inputs.stage == 'recover' || inputs.stage == 'rollback' ||
-       inputs.stage == 'smoke-stopped' || inputs.stage == 'smoke-active' ||
+       inputs.stage == 'smoke-stopped' || inputs.stage == 'smoke-active' || inputs.stage == 'smoke-isolation' ||
        inputs.stage == 'deactivate' ||
        (inputs.stage == 'activate' && vars.QUORUM_ACTIVATION_ENABLED == 'true') ||
        inputs.stage == 'history' || inputs.stage == 'reconcile' || inputs.stage == 'readiness' ||
@@ -86,7 +87,7 @@ jobs:
       (inputs.stage == 'recover' || inputs.stage == 'rollback' || inputs.stage == 'smoke-stopped' ||
       inputs.stage == 'history' || inputs.stage == 'reconcile') && 'quorum-zip-recovery' ||
       (inputs.stage == 'restore' || inputs.stage == 'readiness') && 'quorum-pool-restore' ||
-      (inputs.stage == 'activate' || inputs.stage == 'deactivate' || inputs.stage == 'smoke-active') && 'quorum-activation' ||
+      (inputs.stage == 'activate' || inputs.stage == 'deactivate' || inputs.stage == 'smoke-active' || inputs.stage == 'smoke-isolation') && 'quorum-activation' ||
       'quorum-applications' }}
     runs-on: [self-hosted, linux, x64, quorum-release]
     timeout-minutes: 45
@@ -137,7 +138,7 @@ jobs:
           QUORUM_CANDIDATE_REVISION: ${{ steps.candidate.outputs.revision }}
           QUORUM_RELEASE_FROM: ${{ vars.QUORUM_RELEASE_FROM }}
           QUORUM_ACTIVATION_ENABLED: ${{ inputs.stage == 'activate' && vars.QUORUM_ACTIVATION_ENABLED || '' }}
-          QUORUM_ACTIVATION_BINDING: ${{ (inputs.stage == 'activate' || inputs.stage == 'deactivate' || inputs.stage == 'smoke-active' || inputs.stage == 'smoke-stopped') && vars.QUORUM_ACTIVATION_BINDING || '' }}
+          QUORUM_ACTIVATION_BINDING: ${{ (inputs.stage == 'activate' || inputs.stage == 'deactivate' || inputs.stage == 'smoke-active' || inputs.stage == 'smoke-stopped' || inputs.stage == 'smoke-isolation') && vars.QUORUM_ACTIVATION_BINDING || '' }}
           QUORUM_JOURNAL_ANCHOR: ${{ inputs.stage != 'worker' && vars.QUORUM_JOURNAL_ANCHOR || '' }}
           QUORUM_JOURNAL_RECONCILIATION: ${{ inputs.stage == 'reconcile' && vars.QUORUM_JOURNAL_RECONCILIATION || '' }}
           QUORUM_POOL_RESTORE_ENABLED: ${{ inputs.stage == 'restore' && vars.QUORUM_POOL_RESTORE_ENABLED || '' }}

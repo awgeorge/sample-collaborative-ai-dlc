@@ -37,6 +37,7 @@ jobs:
           scripts/test/azure-preflight.test.mjs
           scripts/test/azure-smoke.test.mjs
           scripts/test/azure-qualification.test.mjs
+          scripts/test/azure-worker-isolation.test.mjs
           scripts/test/azure-bootstrap.test.mjs
           scripts/test/intent-release-workflow.test.mjs
           scripts/test/quorum-release-workflow.test.mjs

@@ -199,7 +199,17 @@ export async function manageIntentSites({ stage, from, controls, plan, drain, ve
   else await controls.verifyOperations(plan.resume);
   if (stage !== 'drain') await controls.verifyDashboard(stage !== 'rollback' && active !== null);
   if (stage === 'readiness') {
-    const drainEvidence = await guard(active);
+    if (drain.qualify && active !== null) throw new Error('Isolation requires closed admission');
+    let drainEvidence = await guard(active);
+    if (drain.qualify) {
+      let isolation;
+      try {
+        isolation = await drain.qualify();
+      } finally {
+        drainEvidence = await guard(null);
+      }
+      drainEvidence = { ...drainEvidence, isolation };
+    }
     // A long drain scan can outlive an independent host or API transition.
     const running = active !== null;
     await controls.verifySites(running);

@@ -32,6 +32,7 @@ test('only manual protected publication can request OIDC and the build only prod
     'readiness',
     'restore',
     'smoke-stopped',
+    'smoke-isolation',
     'activate',
     'smoke-active',
     'deactivate',
@@ -48,6 +49,7 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.ok(publish['runs-on'].includes('quorum-release'));
   assert.equal(publish.concurrency['cancel-in-progress'], false);
   assert.match(publish.if, /QUORUM_RELEASES_ENABLED == 'true'/);
+  assert.match(publish.if, /inputs.stage == 'smoke-isolation'/);
   assert.match(publish.environment, /quorum-worker.*quorum-applications/);
   assert.match(publish.if, /inputs.stage == 'recover'/);
   assert.match(publish.if, /inputs.stage == 'rollback'/);
@@ -85,14 +87,17 @@ test('managed Quorum startup requires a second opt-in, and shutdown and smoke ke
   );
   assert.match(
     publish.environment,
-    /\(inputs.stage == 'activate' \|\| inputs.stage == 'deactivate' \|\| inputs.stage == 'smoke-active'\) && 'quorum-activation'/,
+    /\(inputs.stage == 'activate' \|\| inputs.stage == 'deactivate' \|\| inputs.stage == 'smoke-active' \|\| inputs.stage == 'smoke-isolation'\) && 'quorum-activation'/,
   );
   const { env } = publish.steps.at(-1);
   assert.equal(
     env.QUORUM_ACTIVATION_ENABLED,
     "${{ inputs.stage == 'activate' && vars.QUORUM_ACTIVATION_ENABLED || '' }}",
   );
-  assert.match(env.QUORUM_ACTIVATION_BINDING, /vars.QUORUM_ACTIVATION_BINDING/);
+  assert.match(
+    env.QUORUM_ACTIVATION_BINDING,
+    /inputs.stage == 'smoke-isolation'.*vars.QUORUM_ACTIVATION_BINDING/,
+  );
 });
 
 test('pool restoration requires the separate protected environment and a second opt-in', () => {
@@ -177,6 +182,7 @@ test('download is pinned to the successful prepare attempt on the same repositor
     'readiness',
     'restore',
     'smoke-stopped',
+    'smoke-isolation',
     'activate',
     'smoke-active',
     'deactivate',

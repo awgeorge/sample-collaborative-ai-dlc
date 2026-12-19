@@ -98,3 +98,53 @@ export async function disposableWorker(t, role, plan = 'business') {
     fetch(origin + '/' + role + '/' + path, { method: 'POST', ...init });
   return { post, requests, profile, env };
 }
+
+// Model the session plane stripping its own authorization and forwarding
+// the empty probe to a real one-shot HTTP worker on loopback.
+export function isolationPool(t, role, options) {
+  const fallback = options.fetcher;
+  const origin = options.binding.pool_origin;
+  const sessions = new Map();
+  const observed = { probes: 0, stops: 0, sessions };
+  options.fetcher = async (url, init) => {
+    const target = new URL(url);
+    if (origin !== target.origin || target.pathname === '/.management/listSessions')
+      return fallback(url, init);
+    const id = target.searchParams.get('identifier');
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.body, undefined);
+    assert.equal(
+      init.headers.Authorization,
+      'Bearer ' + (role === 'intent' ? 'https://dynamicsessions.io/.default' : 'drain-fixture'),
+    );
+    if (target.pathname === '/' + role + '/isolation') {
+      observed.probes++;
+      assert.ok(!sessions.has(id));
+      const worker = await disposableWorker(t, role);
+      sessions.set(id, { worker, signal: init.signal });
+      const headers = { ...init.headers };
+      if (!observed.forwarded) delete headers.Authorization;
+      const response = await worker.post('isolation', { headers });
+      if (observed.lost) throw new Error('private-session-' + id);
+      if (observed.override)
+        return Response.json({ ...(await response.json()), ...observed.override });
+      return response;
+    }
+    const { worker, signal } = sessions.get(id);
+    if (target.pathname === '/' + role + '/challenge') {
+      if (observed.reusable) return Response.json({});
+      return worker.post('challenge');
+    }
+    assert.equal(target.pathname, '/.management/stopSession');
+    assert.equal(target.searchParams.get('api-version'), '2025-02-02-preview');
+    assert.notEqual(signal, init.signal);
+    observed.stops++;
+    sessions.delete(id);
+    observed.stopped?.();
+    return new Response(null, { status: observed.stopFailure ? 503 : 204 });
+  };
+  return observed;
+}

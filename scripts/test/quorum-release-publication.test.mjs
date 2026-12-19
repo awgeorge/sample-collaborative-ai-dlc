@@ -1,3 +1,4 @@
+import { encodedKey, isolationPool } from './helpers/worker-isolation.mjs';
 import { deploymentDigest, quorumDashboardDigest } from '../azure-deployment-evidence.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -2151,6 +2152,17 @@ async function managedDeployment(t, { managed = true, egress = true } = {}) {
   if (egress) {
     first.apps.binding.pool_settings.copilot_egress = 'business';
     first.pool.sessionNetworkConfiguration.status = 'EgressEnabled';
+    first.apps.binding.pool_settings.public_key_sha256 = hash(encodedKey);
+    const template = first.pool.customContainerTemplate;
+    template.containers[0].env[0].value = encodedKey;
+    template.containers[0].env.push({
+      name: 'WORKER_NETWORK_PROFILE',
+      value: 'aidlctest:business',
+    });
+    template.ingress = { targetPort: 8080 };
+    first.pool.dynamicPoolConfiguration = {
+      lifecycleConfiguration: { lifecycleType: 'Timed', cooldownPeriodInSeconds: 600 },
+    };
   }
   const receipt = await publishQuorumRelease(first.apps);
   const { options, state } = guardedDeployment(first, first, 'recover');
@@ -2168,6 +2180,59 @@ async function managedDeployment(t, { managed = true, egress = true } = {}) {
     });
   return { first, options, state, receipt, run, smoke, preview };
 }
+
+test('Quorum isolates a stopped disposable worker and rechecks pool, journal, sessions and admission', async (t) => {
+  const { first, options, state, smoke, preview, run } = await managedDeployment(t);
+  const isolated = isolationPool(t, 'quorum', options);
+  assert.equal((await preview('smoke-isolation')).offline, true);
+  const proof = await smoke('isolation');
+  assert.equal(proof.verified, true);
+  assert.equal(proof.isolation.workerDigest, options.binding.worker_digest);
+  assert.equal(proof.isolation.copilotEgress, 'business');
+  assert.equal(proof.cloudQualified, false);
+  assert.equal(isolated.stops, 1);
+  for (const override of [
+    { publicKeySha256: 'other' },
+    { metadataBlocked: false },
+    { token: 'private' },
+    { role: 'intent' },
+  ]) {
+    isolated.override = override;
+    await assert.rejects(smoke('isolation'), /stopped Quorum/);
+    assert.equal(isolated.sessions.size, 0);
+  }
+  isolated.override = undefined;
+  isolated.stopped = () => {
+    state.busy = options.binding.pool_origin;
+  };
+  await assert.rejects(smoke('isolation'), /stopped Quorum/);
+  await assert.rejects(smoke('isolation'), /stopped Quorum/);
+  state.busy = null;
+  isolated.stopped = undefined;
+  assert.equal(isolated.probes, 6);
+  assert.equal(isolated.stops, 6);
+  assert.deepEqual(state.writes, []);
+  const profile = first.pool.customContainerTemplate.containers[0].env.pop();
+  await assert.rejects(smoke('isolation'), /registry and pool/);
+  first.pool.customContainerTemplate.containers[0].env.push(profile);
+  await run('activate');
+  await assert.rejects(smoke('isolation'), /stopped Quorum/);
+  assert.equal(isolated.probes, 6);
+});
+
+test('Quorum isolation refuses disabled egress offline and rejects a pool change during session cleanup', async (t) => {
+  const disabled = await managedDeployment(t, { egress: false });
+  await assert.rejects(disabled.preview('smoke-isolation'), /restricted worker egress/);
+  await assert.rejects(disabled.smoke('isolation'), /release settings/);
+  const { first, options, smoke, state } = await managedDeployment(t);
+  const isolated = isolationPool(t, 'quorum', options);
+  isolated.stopped = () => {
+    first.pool.managedIdentitySettings[0].lifecycle = 'Main';
+  };
+  await assert.rejects(smoke('isolation'), /stopped Quorum/);
+  assert.equal(isolated.stops, 1);
+  assert.deepEqual(state.writes, []);
+});
 
 test('Quorum activates peers before the API, verifies active sites without writes and drains in reverse', async (t) => {
   const { first, options, state, receipt, run, smoke, preview } = await managedDeployment(t);

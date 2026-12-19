@@ -1,3 +1,4 @@
+import { workerNetworkProfile } from './azure-release-registry.mjs';
 import { deploymentDigest, intentDashboardDigest } from './azure-deployment-evidence.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { verifyReleaseIdentity } from './azure-release-identity.mjs';
@@ -11,6 +12,7 @@ export function releaseSmokeState(name, stage) {
   if (name !== 'intent' && name !== 'quorum') return;
   if (stage === 'smoke-stopped') return 'stopped';
   if (stage === 'smoke-active') return 'active';
+  if (stage === 'smoke-isolation') return 'isolation';
 }
 
 export async function smokeRelease(name, state, directory, check, services) {
@@ -24,6 +26,7 @@ export async function smokeRelease(name, state, directory, check, services) {
     if (!anchor || !/^[a-f0-9]{40}$/.test(revision) || !/^[a-f0-9]{64}$/.test(approvedHash))
       throw new Error('Missing release pins');
     verifyReleaseIdentity(binding, env);
+    if (state === 'isolation') workerNetworkProfile(binding);
     return { directory, binding, revision, approvedHash, anchor };
   });
   let drain;
@@ -35,6 +38,7 @@ export async function smokeRelease(name, state, directory, check, services) {
         ...services,
         ...input,
         stage: 'readiness',
+        isolation: state === 'isolation',
         log: () => {},
       }),
     );
@@ -52,6 +56,10 @@ export async function smokeRelease(name, state, directory, check, services) {
   } else {
     drain = await smokeQuorumDeployment({ ...input, state }, check, services);
   }
+  if (state === 'isolation')
+    await check('worker isolation and session retirement', () => {
+      if (!drain.isolation) throw new Error('Missing qualification evidence');
+    });
   const dashboard = input.binding.dashboard;
   const dashboardRouteSha256 =
     name === 'quorum'
@@ -65,6 +73,7 @@ export async function smokeRelease(name, state, directory, check, services) {
     deploymentSha256: deploymentDigest(input.binding),
     ...(dashboardRouteSha256 && { dashboardRouteSha256 }),
     state,
+    ...(state === 'isolation' && { isolation: drain.isolation }),
     sha256: input.approvedHash,
     revision: input.revision,
     queuesChecked: drain.queuesChecked,

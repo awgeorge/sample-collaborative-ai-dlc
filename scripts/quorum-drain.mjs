@@ -1,3 +1,4 @@
+import { verifyWorkerIsolation } from './azure-worker-isolation.mjs';
 import { readHttpJson } from '../lambda/shared/platform/http.js';
 import { createDatabase } from '../lambda/shared/platform/postgres/database.js';
 import { withIntentDrain } from '../lambda/shared/platform/postgres/intent-drain.js';
@@ -180,6 +181,7 @@ export async function withVerifiedDrain(
     credential,
     database = databaseChecks,
     manageAdmission = false,
+    isolation = false,
   },
   work,
 ) {
@@ -234,7 +236,10 @@ export async function withVerifiedDrain(
         }
         return evidence;
       }
-      return work({ check, verifier, inspect, setActive });
+      const qualify = isolation
+        ? () => verifyWorkerIsolation('quorum', target, identity, fetcher)
+        : undefined;
+      return work({ check, verifier, inspect, setActive, qualify });
     },
     lock,
   );
@@ -285,7 +290,16 @@ export function verifyIntentDrainTarget(binding, value) {
 }
 
 export async function withVerifiedIntentDrain(
-  { source, target, env, getAssertion, fetcher, credential, database = databaseChecks },
+  {
+    source,
+    target,
+    env,
+    getAssertion,
+    fetcher,
+    credential,
+    database = databaseChecks,
+    isolation = false,
+  },
   work,
 ) {
   const verifier = verifyIntentDrainTarget(target, JSON.parse(env.INTENT_DRAIN_BINDING));
@@ -319,7 +333,10 @@ export async function withVerifiedIntentDrain(
           ...cloud,
         };
       }
-      return work({ inspect, setActive, check });
+      const qualify = isolation
+        ? () => verifyWorkerIsolation('intent', target, identity, fetcher)
+        : undefined;
+      return work({ inspect, setActive, check, qualify });
     },
     withIntentDrain,
   );

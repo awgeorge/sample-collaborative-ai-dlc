@@ -373,6 +373,7 @@ export async function preflightIntentRelease({
 
 export async function publishIntentRelease({
   stage,
+  isolation = false,
   directory,
   binding,
   revision,
@@ -391,6 +392,7 @@ export async function publishIntentRelease({
   const publish = stage === 'worker';
   const lifecycle = intentMaintenance(stage);
   const rollback = stage === 'rollback';
+  if (isolation && stage !== 'readiness') throw new Error('Unexpected worker qualification stage');
   const { registry, release, image, from, pool, sourceBinding } = await preflightIntentRelease({
     stage,
     directory,
@@ -450,7 +452,7 @@ export async function publishIntentRelease({
   )
     throw new Error('Unverified intent release source');
   async function verifyPools() {
-    const probe = { ...request, signal: AbortSignal.timeout(30000) };
+    const probe = { ...request, isolation, signal: AbortSignal.timeout(30000) };
     await checkPool(binding, pool, reference, probe, 'intent');
     if (source.pool_origin !== binding.pool_origin) {
       await checkPool(
@@ -522,6 +524,7 @@ export async function publishIntentRelease({
       fetcher,
       credential: drainCredential,
       database: drainDatabase,
+      isolation,
     },
     deploy,
   );

@@ -1,3 +1,4 @@
+import { workerNetworkProfile } from './azure-release-registry.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -24,8 +25,8 @@ const usage = `npm run azure:preflight -- foundation --file reviewed.tfvars.json
 npm run azure:preflight -- schema --binding target.json
 npm run azure:preflight -- seed --binding target.json --file bundle.json
 npm run azure:preflight -- dashboard --binding smoke.json
-npm run azure:preflight -- intent <${intentStages.join('|')}|smoke-stopped|smoke-active> [candidate-directory]
-npm run azure:preflight -- quorum <${[...publicationStages, ...quorumTransitions].join('|')}|smoke-stopped|smoke-active> [candidate-directory]
+npm run azure:preflight -- intent <${intentStages.join('|')}|smoke-stopped|smoke-active|smoke-isolation> [candidate-directory]
+npm run azure:preflight -- quorum <${[...publicationStages, ...quorumTransitions].join('|')}|smoke-stopped|smoke-active|smoke-isolation> [candidate-directory]
 Use the stage's approved environment settings. Omit the directory for intent drain and quorum deactivate.
 Offline checks only. No authentication, publication or cloud readiness verification.`;
 
@@ -130,7 +131,8 @@ function releaseInputs(name, stage, historical, env) {
     if (stage === 'rollback') required.push('SOURCE_BINDING');
   } else {
     if (quorumTransitions.includes(stage)) required.push('JOURNAL_ANCHOR', 'ACTIVATION_BINDING');
-    if (stage === 'smoke-active') required.push('ACTIVATION_BINDING');
+    if (stage === 'smoke-active' || stage === 'smoke-isolation')
+      required.push('ACTIVATION_BINDING');
     if (stage === 'restore' || stage === 'readiness')
       required.push('RESTORE_BACKEND', 'RESTORE_TFVARS');
     if (stage === 'reconcile') required.push('JOURNAL_RECONCILIATION');
@@ -187,6 +189,8 @@ async function release([name, stage, directory, ...rest], env, head) {
     );
   if (!/^[a-f0-9]{64}$/.test(approvedHash))
     throw new PreflightError('Invalid ' + prefix + 'APPROVED_SHA256');
+  if (smoke === 'isolation')
+    await check('Check restricted worker egress', () => workerNetworkProfile(binding));
   const verify = intent
     ? preflightIntentRelease
     : currentQuorum

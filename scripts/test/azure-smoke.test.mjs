@@ -139,6 +139,8 @@ test('protected manual smoke dispatch verifies the selected release without call
   for (const [name, state] of [
     ['intent', 'stopped'],
     ['intent', 'active'],
+    ['intent', 'isolation'],
+    ['quorum', 'isolation'],
     ['quorum', 'stopped'],
     ['quorum', 'active'],
   ]) {

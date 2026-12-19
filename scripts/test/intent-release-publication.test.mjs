@@ -1,3 +1,4 @@
+import { encodedKey, isolationPool } from './helpers/worker-isolation.mjs';
 import { deploymentDigest, intentDashboardDigest } from '../azure-deployment-evidence.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -140,7 +141,7 @@ async function setup(
     image: login + '/intent-worker@' + manifest.digest,
     env: Object.entries({
       ...origins,
-      INTENT_SESSION_PUBLIC_KEY: 'fixture-public-key',
+      INTENT_SESSION_PUBLIC_KEY: encodedKey,
       WORKER_NETWORK_PROFILE: 'aidlctest:business',
     }).map(([name, value]) => ({ name, value })),
   };
@@ -230,7 +231,7 @@ async function setup(
         max_sessions: 3,
         copilot_egress: 'business',
         route_sha256: intentRouteHash(settings),
-        public_key_sha256: hash('fixture-public-key'),
+        public_key_sha256: hash(encodedKey),
       },
       worker_digest: manifest.digest,
       journal_url: journalUrl,
@@ -1116,12 +1117,13 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
   const run = (expected) =>
     smokeAzure(['intent', expected, apps.directory, '--live'], { ...apps, env });
   const before = journal.version;
+  const isolated = isolationPool(t, 'intent', apps);
   const preview = (smokeStage, overrides) =>
     preflightAzure(['intent', smokeStage, apps.directory], {
       env: { ...env, INTENT_RELEASES_ENABLED: 'true', ...overrides },
       head: () => assert.fail('unexpected head lookup'),
     });
-  for (const smokeStage of ['smoke-active', 'smoke-stopped']) {
+  for (const smokeStage of ['smoke-active', 'smoke-stopped', 'smoke-isolation']) {
     assert.equal((await preview(smokeStage)).offline, true);
     await assert.rejects(
       preview(smokeStage, { INTENT_RELEASE_FROM: 'initial' }),
@@ -1129,6 +1131,33 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
     );
   }
   assert.equal((await run('stopped')).verified, true);
+  assert.equal(isolated.probes, 0);
+  const proof = await run('isolation');
+  assert.deepEqual(proof.isolation, {
+    version: 1,
+    workerDigest: binding.worker_digest,
+    copilotEgress: 'business',
+  });
+  assert.equal(proof.cloudQualified, false);
+  assert.equal(proof.state, 'isolation');
+  assert.equal(isolated.stops, 1);
+  assert.equal(isolated.sessions.size, 0);
+  assert.ok(!JSON.stringify(proof).includes(encodedKey));
+  isolated.stopped = () => state.occupied.add(binding.pool_origin);
+  await assert.rejects(run('isolation'), /intent readiness/);
+  state.occupied.clear();
+  isolated.stopped = undefined;
+  for (const fault of ['lost', 'forwarded', 'stopFailure', 'reusable']) {
+    isolated[fault] = true;
+    await assert.rejects(run('isolation'), {
+      message: 'Azure smoke check failed at intent readiness',
+    });
+    isolated[fault] = false;
+    assert.equal(isolated.stops, isolated.probes);
+  }
+  isolated.override = { nonce: 'replayed' };
+  await assert.rejects(run('isolation'), /intent readiness/);
+  assert.equal(isolated.stops, 7);
   await assert.rejects(run('activate'), /Requires explicit/);
   await assert.rejects(run('active'), /admission and host state/);
   assert.deepEqual(writes, []);
@@ -1139,6 +1168,8 @@ test('intent smoke requires the exact admission, peer and dashboard state withou
   faults.liveApi = true;
   await assert.rejects(run('stopped'), /admission and host state/);
   const receipt = await run('active');
+  await assert.rejects(run('isolation'), /intent readiness/);
+  assert.equal(isolated.probes, 7);
   assert.equal(receipt.queuesChecked, 7);
   assert.equal(receipt.deploymentSha256, deploymentDigest(binding));
   assert.equal(

@@ -12,8 +12,8 @@ import { operatorDatabase, seedUser, verifySeedAccess } from './azure-bootstrap-
 import { federatedCredential, verifyReleaseIdentity } from './azure-release-identity.mjs';
 
 const usage = `npm run azure:smoke -- seed --binding bootstrap.json --file reviewed-bundle.json --live
-npm run azure:smoke -- intent <stopped|active> <candidate-directory> --live
-npm run azure:smoke -- quorum <stopped|active> <candidate-directory> --live
+npm run azure:smoke -- intent <stopped|active|isolation> <candidate-directory> --live
+npm run azure:smoke -- quorum <stopped|active|isolation> <candidate-directory> --live
 npm run azure:smoke -- dashboard --binding smoke.json --live
 Requires explicit --live. Use azure:preflight for offline checks.`;
 
@@ -118,7 +118,7 @@ export async function smokeAzure(args, { env = process.env, ...services } = {}) 
       directory &&
       !Object.hasOwn(values, 'binding') &&
       !Object.hasOwn(values, 'file') &&
-      (state === 'stopped' || state === 'active')
+      ['stopped', 'active', 'isolation'].includes(state)
     ) {
       evidence = await smokeRelease(stage, state, directory, check, { env, ...services });
     } else if (

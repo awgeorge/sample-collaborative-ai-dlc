@@ -33,6 +33,7 @@ test('only manual protected publication can request OIDC and the build only prod
     'activate',
     'rollback',
     'smoke-stopped',
+    'smoke-isolation',
     'smoke-active',
   ]);
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), [
@@ -58,6 +59,7 @@ test('only manual protected publication can request OIDC and the build only prod
   assert.ok(publish['runs-on'].includes('intent-release'));
   assert.equal(publish.concurrency['cancel-in-progress'], false);
   assert.match(publish.if, /INTENT_RELEASES_ENABLED == 'true'/);
+  assert.match(publish.if, /inputs.stage == 'smoke-isolation'/);
   assert.match(publish.environment, /intent-worker.*intent-applications/);
   assert.match(publish.environment, /'activate' && 'intent-activation'/);
   assert.match(publish.environment, /'rollback' && 'intent-rollback'/);
@@ -148,6 +150,7 @@ test('accepts the same-revision intent candidate from the successful default bra
     'activate',
     'rollback',
     'smoke-stopped',
+    'smoke-isolation',
     'smoke-active',
   ]) {
     const historical = { head_sha: 'b'.repeat(40) };

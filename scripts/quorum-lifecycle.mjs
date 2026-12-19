@@ -34,7 +34,7 @@ export async function preflightQuorumDeployment({
   verifyReleaseIdentity(binding, env);
   const transition = quorumTransitions.includes(stage);
   if (
-    (!transition && stage !== 'smoke-active' && stage !== 'smoke-stopped') ||
+    (!transition && !['smoke-active', 'smoke-stopped', 'smoke-isolation'].includes(stage)) ||
     !/^[a-f0-9]{40}$/.test(revision) ||
     !/^[a-f0-9]{64}$/.test(approvedHash) ||
     (transition && env.QUORUM_RELEASE_FROM !== approvedHash) ||
@@ -110,6 +110,7 @@ async function currentDeployment(
     preflightQuorumDeployment({ stage, binding, revision, approvedHash, directory, env }),
   );
   const request = {
+    isolation: stage === 'smoke-isolation',
     credential: credential ?? federatedCredential(binding, env, getAssertion),
     fetcher,
     signal: AbortSignal.timeout(15 * 60 * 1000),
@@ -163,6 +164,7 @@ async function currentDeployment(
           credential: drainCredential,
           database: drainDatabase,
           manageAdmission: transition,
+          isolation: stage === 'smoke-isolation',
           log: () => {},
         },
         async (drain) => {
@@ -259,11 +261,16 @@ async function verifyManagedSites({
   await guard();
   if (transition && active === null) await controls.transition(expectedActive, guard);
   if (expectedActive) await controls.probeHosts();
-  const evidence = await guard();
+  let evidence, isolation;
+  try {
+    if (stage === 'smoke-isolation') isolation = await drain.qualify();
+  } finally {
+    evidence = await guard();
+  }
   await controls.verifyOperations(operations);
   await controls.inventory(expectedActive);
   await verifyVersion();
   if (stage === 'activate' && active === null) await drain.setActive(null, approvedHash);
   if ((await drain.inspect()) !== expected) throw new Error('Quorum admission was not confirmed');
-  return evidence;
+  return isolation ? { ...evidence, isolation } : evidence;
 }
