@@ -11,6 +11,7 @@ import { createCollaborationAccess } from '../collaboration.js';
 import { PostgresStore } from '../../../yjs-server/postgres-store.js';
 import { createPlatformCollaborationServer } from '../../../yjs-server/platform-service.js';
 import { readConfig } from '../../../yjs-server/config.js';
+import { verifySharedDraft } from '../../../yjs-server/qualification.js';
 import { connectClient } from '../../../yjs-server/test/helpers.js';
 
 const secret = randomBytes(32).toString('base64url');
@@ -111,7 +112,7 @@ const join = async (server, document, who, scope) => {
   return client;
 };
 
-it('syncs two authenticated members, denies viewers and revoked members, and restores after a real server restart', async () => {
+async function sharedDraft() {
   const owner = await user('Owner'),
     member = await user('Member'),
     viewer = await user('Viewer');
@@ -141,6 +142,33 @@ it('syncs two authenticated members, denies viewers and revoked members, and res
   await platform.knowledge.ensureIntent({ projectId, intentId: meta.intentId, title: 'Draft' });
   const scope = { projectId, intentId: meta.intentId };
   const document = `intent-draft-${meta.intentId}`;
+  return { owner, member, viewer, projectId, scope, document };
+}
+
+it('qualifies draft editing without changing authored text or retaining the probe on restart', async () => {
+  const { owner, member, viewer, scope, document } = await sharedDraft();
+  const server = await start(undefined, true);
+  const client = await join(server, document, owner, scope);
+  client.doc.getText('title').insert(0, 'Keep this title');
+  await client.flush();
+  async function url(who) {
+    const { token } = await access.issueToken(who, scope);
+    return `ws://127.0.0.1:${server.server.address().port}/yjs/${document}?token=${who.jwt}&docToken=${token}`;
+  }
+  const ownerUrl = await url(owner);
+  await expect(verifySharedDraft({ ownerUrl, viewerUrl: await url(member) })).rejects.toThrow(
+    /permissions/,
+  );
+  await verifySharedDraft({ ownerUrl, viewerUrl: await url(viewer) });
+  client.close();
+  await server.close();
+  const restored = await join(await start(undefined, true), document, viewer, scope);
+  expect(restored.doc.getText('title').toString()).toBe('Keep this title');
+  expect(restored.doc.getMap('qualification').size).toBe(0);
+});
+
+it('syncs two authenticated members, denies viewers and revoked members, and restores after a real server restart', async () => {
+  const { owner, member, viewer, projectId, scope, document } = await sharedDraft();
   const server = await start(undefined, true);
   const a = await join(server, document, owner, scope);
   const b = await join(server, document, member, scope);
