@@ -204,7 +204,7 @@ test('stage-specific omissions are reported together and unsupported dispatches 
     ['intent', 'drain', 'unused'],
     ['quorum', 'worker'],
     ['intent', 'prepare'],
-    ['quorum', 'activate', 'dir'],
+    ['quorum', 'start', 'dir'],
     ['seed', '--binding', 'x', '--apply'],
   ])
     await assert.rejects(preflightAzure(args, { env: {} }), /azure:preflight/);

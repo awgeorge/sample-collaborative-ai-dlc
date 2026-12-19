@@ -170,7 +170,17 @@ async function databaseChecks(verifier, credential, work, lock = withQuorumDrain
 // The caller has checked both pool origins against the live ARM resources.
 // Keep one admission lock across preflight, Terraform, uploads and receipt.
 export async function withVerifiedDrain(
-  { source, target, env, getAssertion, fetcher, log, credential, database = databaseChecks },
+  {
+    source,
+    target,
+    env,
+    getAssertion,
+    fetcher,
+    log,
+    credential,
+    database = databaseChecks,
+    manageAdmission = false,
+  },
   work,
 ) {
   const verifier = drainTarget(source, JSON.parse(env.QUORUM_DRAIN_BINDING));
@@ -184,42 +194,50 @@ export async function withVerifiedDrain(
       },
       getAssertion,
     );
-  return database(verifier, identity, async (counts) => {
-    async function check() {
-      const { active, queued, sourceOccupied, targetOccupied } = await scanHub(
-        verifier,
-        identity,
-        fetcher,
-        source,
-        target,
-      );
-      const { edits, signals, dispatches } = await counts();
-      const evidence = {
-        edits,
-        signals,
-        dispatches,
-        active,
-        queuesChecked: verifier.partition_count + 1,
-        queued,
-        sourceOccupied,
-        targetOccupied,
-      };
-      if (
-        edits !== 0 ||
-        signals !== 0 ||
-        dispatches !== 0 ||
-        active ||
-        queued ||
-        sourceOccupied ||
-        targetOccupied
-      ) {
-        log('Quorum drain blocked ' + JSON.stringify(evidence));
-        throw new Error('Quorum work remains');
+  const lock = manageAdmission
+    ? (pool, run) => withQuorumDrain(pool, run, { writable: true })
+    : withQuorumDrain;
+  return database(
+    verifier,
+    identity,
+    async (counts, inspect, setActive) => {
+      async function check() {
+        const { active, queued, sourceOccupied, targetOccupied } = await scanHub(
+          verifier,
+          identity,
+          fetcher,
+          source,
+          target,
+        );
+        const { edits, signals, dispatches } = await counts();
+        const evidence = {
+          edits,
+          signals,
+          dispatches,
+          active,
+          queuesChecked: verifier.partition_count + 1,
+          queued,
+          sourceOccupied,
+          targetOccupied,
+        };
+        if (
+          edits !== 0 ||
+          signals !== 0 ||
+          dispatches !== 0 ||
+          active ||
+          queued ||
+          sourceOccupied ||
+          targetOccupied
+        ) {
+          log('Quorum drain blocked ' + JSON.stringify(evidence));
+          throw new Error('Quorum work remains');
+        }
+        return evidence;
       }
-      return evidence;
-    }
-    return work({ check, verifier });
-  });
+      return work({ check, verifier, inspect, setActive });
+    },
+    lock,
+  );
 }
 
 async function scanHub(verifier, identity, fetcher, source, target) {

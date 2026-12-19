@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readDashboardApproval } from './azure-dashboard-smoke.mjs';
-import { preflightQuorumSmoke, releaseSmokeState } from './azure-release-smoke.mjs';
+import { releaseSmokeState } from './azure-release-smoke.mjs';
+import { preflightQuorumDeployment, quorumTransitions } from './quorum-lifecycle.mjs';
 import { approvedBootstrapIdentity, planAzureBootstrap } from './azure-bootstrap.mjs';
 import { intentGitHubConfiguration } from '../lambda/shared/platform/azure/intent-github.js';
 import { mockAzureFoundation } from './azure-terraform.mjs';
@@ -24,7 +25,7 @@ npm run azure:preflight -- schema --binding target.json
 npm run azure:preflight -- seed --binding target.json --file bundle.json
 npm run azure:preflight -- dashboard --binding smoke.json
 npm run azure:preflight -- intent <${intentStages.join('|')}|smoke-stopped|smoke-active> [candidate-directory]
-npm run azure:preflight -- quorum <${publicationStages.join('|')}|smoke-stopped> <candidate-directory>
+npm run azure:preflight -- quorum <${[...publicationStages, ...quorumTransitions].join('|')}|smoke-stopped|smoke-active> <candidate-directory>
 Use the stage's approved environment settings. Only intent drain omits the candidate directory.
 Offline checks only. No authentication, publication or cloud readiness verification.`;
 
@@ -128,6 +129,8 @@ function releaseInputs(name, stage, historical, env) {
     else required.push('JOURNAL_ANCHOR');
     if (stage === 'rollback') required.push('SOURCE_BINDING');
   } else {
+    if (quorumTransitions.includes(stage)) required.push('JOURNAL_ANCHOR', 'ACTIVATION_BINDING');
+    if (stage === 'smoke-active') required.push('ACTIVATION_BINDING');
     if (stage === 'restore' || stage === 'readiness')
       required.push('RESTORE_BACKEND', 'RESTORE_TFVARS');
     if (stage === 'reconcile') required.push('JOURNAL_RECONCILIATION');
@@ -157,14 +160,16 @@ const currentRevision = () =>
 async function release([name, stage, directory, ...rest], env, head) {
   const intent = name === 'intent';
   const smoke = releaseSmokeState(name, stage);
+  const currentQuorum = name === 'quorum' && (Boolean(smoke) || quorumTransitions.includes(stage));
   if (
     (!intent && name !== 'quorum') ||
-    (!smoke && !(intent ? intentStages : publicationStages).includes(stage)) ||
+    (!currentQuorum && !smoke && !(intent ? intentStages : publicationStages).includes(stage)) ||
     rest.length ||
     (stage === 'drain' ? directory !== undefined : !directory)
   )
     throw new PreflightError(usage);
-  const historical = Boolean(smoke) || (intent ? intentMaintenance(stage) : historicalStage(stage));
+  const historical =
+    currentQuorum || Boolean(smoke) || (intent ? intentMaintenance(stage) : historicalStage(stage));
   const prefix = releaseInputs(name, stage, historical, env);
   const binding = await check('Invalid ' + prefix + 'RELEASE_BINDING JSON', () =>
     JSON.parse(env[prefix + 'RELEASE_BINDING']),
@@ -183,8 +188,8 @@ async function release([name, stage, directory, ...rest], env, head) {
     throw new PreflightError('Invalid ' + prefix + 'APPROVED_SHA256');
   const verify = intent
     ? preflightIntentRelease
-    : smoke
-      ? preflightQuorumSmoke
+    : currentQuorum
+      ? preflightQuorumDeployment
       : preflightQuorumRelease;
   await check(
     'Check candidate files, approvals and ' + name + ' ' + stage + ' deployment settings',

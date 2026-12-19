@@ -1,12 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { management } from './azure-release-identity.mjs';
+import { siteManagement } from './azure-site-controls.mjs';
 import { intentTaskHub, azureIntentLaunchConfiguration } from '../lambda/azure-api/config.js';
-import {
-  deploymentOutcome,
-  deploymentSite,
-  deploymentSites,
-  scmHost,
-} from './deploy-azure-functions.mjs';
+import { deploymentSite, deploymentSites, scmHost } from './deploy-azure-functions.mjs';
 import { intentFunctionTargets } from './package-azure-functions.mjs';
 
 const registrations = {
@@ -29,29 +24,7 @@ export function intentSiteControls({
     const role = site.target.slice('azure-intent-'.length);
     return { ...site, role, flag: 'AZURE_INTENT_' + role.toUpperCase() + '_ENABLED' };
   });
-  async function arm(site, suffix = '', method = 'GET', properties, beforeWrite) {
-    const signal = AbortSignal.timeout(60000);
-    const { token } = await request.credential.getToken(management + '/.default', {
-      abortSignal: signal,
-    });
-    if (beforeWrite) await beforeWrite();
-    const response = await request.fetcher(
-      management + site.id + suffix + '?api-version=2025-05-01',
-      {
-        method,
-        signal,
-        redirect: 'error',
-        cache: 'no-store',
-        headers: {
-          Authorization: 'Bearer ' + token,
-          ...(properties && { 'Content-Type': 'application/json' }),
-        },
-        body: properties ? JSON.stringify({ properties }) : undefined,
-      },
-    );
-    if (!response.ok) throw new Error('Intent host operation failed for ' + site.role);
-    if (!beforeWrite) return response.json();
-  }
+  const { arm, registered, verifyOperations } = siteManagement(request, sites);
 
   // The dashboard belongs to the separate API release. Inspect only. Never
   // start it, change its settings, or put its ARM response in the journal.
@@ -120,23 +93,7 @@ export function intentSiteControls({
     return { running, enabled: flag === 'true', route };
   }
 
-  async function checkFunctions(site) {
-    const data = await arm(site, '/functions');
-    if (!Array.isArray(data.value) || data.nextLink)
-      throw new Error('Incomplete intent registration inventory');
-    const expected = registrations[site.role];
-    if (data.value.length === 0) return false;
-    return (
-      data.value.length === expected.length &&
-      expected.every((name) =>
-        data.value.some(
-          (entry) =>
-            entry.id?.toLowerCase() === (site.id + '/functions/' + name).toLowerCase() &&
-            entry.properties?.isDisabled === false,
-        ),
-      )
-    );
-  }
+  const checkFunctions = (site) => registered(site, registrations[site.role]);
 
   async function settled(site, running, enabled, route) {
     for (let i = 0; i < 30; i++) {
@@ -200,15 +157,6 @@ export function intentSiteControls({
         throw new Error('Unexpected intent host state');
       if (active && (state.route !== binding || !(await checkFunctions(site))))
         throw new Error('Intent function registration mismatch');
-    }
-  }
-
-  async function verifyOperations(operations, partial = false) {
-    for (const [index, { operation }] of operations.entries()) {
-      const status = (await arm(sites[index], '/deploymentStatus/' + operation)).properties;
-      const outcome = deploymentOutcome(status, operation);
-      if (outcome !== true && !(partial && outcome === false && index === operations.length - 1))
-        throw new Error('Unverified intent deployment operation');
     }
   }
 

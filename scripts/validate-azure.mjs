@@ -20,6 +20,7 @@ import {
 import { createCopilotAuthorization } from '../lambda/shared/platform/copilot-authorization.js';
 import { quorumModelConfiguration } from '../lambda/shared/platform/azure/quorum-configuration.js';
 
+import { activationPins, settingsDigest } from './quorum-site-controls.mjs';
 import { drainTarget } from './azure-release-identity.mjs';
 import { checkBootstrapBinding } from './azure-bootstrap-database.mjs';
 import { readDashboardApproval } from './azure-dashboard-smoke.mjs';
@@ -208,14 +209,20 @@ function verifyQuorumPlan(plan) {
   const verifier = drainTarget(binding, plan.output_changes.quorum_drain.after);
   assert.notEqual(verifier.client_id, publisher.client_id);
   validatePoolSettings(binding.pool_settings);
+  const pins = activationPins(binding, verifier, plan.output_changes.quorum_activation.after);
   const sites = deploymentSites(binding);
-  for (const { id, identity } of sites) {
+  for (const { id, identity, target } of sites) {
     const site = plan.resource_changes.find(
       (resource) =>
         resource.type === 'azurerm_function_app_flex_consumption' &&
         resource.change.after.id === id,
     );
     assert.equal(site.change.after.storage_user_assigned_identity_id, identity);
+    assert.equal(pins.sites[target].hostname, site.change.after.default_hostname);
+    assert.equal(
+      pins.sites[target].settings_sha256,
+      settingsDigest(site.change.after.app_settings),
+    );
   }
   const deployment = plan.resource_changes.find(
     (resource) =>

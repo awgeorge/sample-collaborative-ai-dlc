@@ -4,6 +4,8 @@ import path from 'node:path';
 import { mockRegistry, mockJournal } from './helpers/azure-release.mjs';
 import test from 'node:test';
 import { preflightAzure } from '../azure-preflight.mjs';
+import { managedSites } from './helpers/quorum-activation.mjs';
+import { manageQuorumDeployment } from '../quorum-lifecycle.mjs';
 import { smokeAzure } from '../azure-smoke.mjs';
 import { publishQuorumRelease } from '../publish-quorum-release.mjs';
 import { fixture, group, targets, operation } from './helpers/azure-functions-deployment.mjs';
@@ -35,6 +37,7 @@ async function releaseFixture(
   const bytes = readFileSync(path.join(directory, 'worker/blobs/sha256', manifest.digest.slice(7)));
   const content = JSON.stringify({
     version: 1,
+    ...(behavior.managed && { quorum_admission: 1 }),
     revision: source,
     worker_digest: manifest.digest,
     functions: digests,
@@ -2128,4 +2131,144 @@ test('Quorum smoke verifies the anchored current stopped release without restori
   assert.deepEqual(state.commands, []);
   assert.deepEqual(state.uploads, []);
   assert.deepEqual(first.remote.writes, []);
+});
+
+async function managed(t, { managed = true, egress = true } = {}) {
+  const first = await candidate(t, { managed });
+  if (egress) {
+    first.apps.binding.pool_settings.copilot_egress = 'business';
+    first.pool.sessionNetworkConfiguration.status = 'EgressEnabled';
+  }
+  const receipt = await publishQuorumRelease(first.apps);
+  const { options, state } = guardedDeployment(first, first, 'recover');
+  managedSites(options, state, receipt);
+  const run = (stage, overrides) =>
+    manageQuorumDeployment({ ...options, stage, env: { ...options.env, ...overrides } });
+  const smoke = (expected, overrides) =>
+    smokeAzure(['quorum', expected, options.directory, '--live'], {
+      ...options,
+      env: { ...options.env, ...overrides },
+    });
+  const preview = (stage, overrides) =>
+    preflightAzure(['quorum', stage, options.directory], { env: { ...options.env, ...overrides } });
+  return { first, options, state, receipt, run, smoke, preview };
+}
+
+test('Quorum activates peers before the API, verifies active sites without writes and drains in reverse', async (t) => {
+  const { first, state, receipt, run, smoke, preview } = await managed(t);
+  const before = first.journal.version;
+  for (const stage of ['activate', 'deactivate', 'smoke-active', 'smoke-stopped'])
+    assert.ok((await preview(stage)).offline);
+  assert.ok((await smoke('stopped')).verified);
+  await assert.rejects(smoke('active'), /active Quorum/);
+  assert.deepEqual(state.writes, []);
+  assert.ok((await run('activate')).active);
+  const started = [
+    'azure-quorum/config/appsettings',
+    'azure-quorum/start',
+    'azure-broker/start',
+    'azure-api/config/appsettings',
+    'azure-api/start',
+    'open',
+  ];
+  assert.deepEqual(state.writes, started);
+  assert.equal(state.settings['azure-api'].QUORUM_RELEASE_SHA256, receipt.sha256);
+  assert.equal(state.admitted, receipt.sha256);
+  await run('activate');
+  const result = await smoke('active', { QUORUM_ACTIVATION_ENABLED: '' });
+  assert.ok(result.verified);
+  assert.equal(result.queuesChecked, 5);
+  assert.equal(result.sha256, receipt.sha256);
+  await assert.rejects(smoke('stopped'), /stopped Quorum/);
+  state.disabled = 'quorum-signals';
+  await assert.rejects(smoke('active'), /active Quorum/);
+  state.disabled = undefined;
+  state.counts.edits = 1;
+  await assert.rejects(smoke('active'), /active Quorum/);
+  assert.deepEqual(state.writes, started);
+  await assert.rejects(run('deactivate'), /work remains/);
+  assert.equal(state.admitted, null);
+  assert.deepEqual(state.writes, [...started, 'close']);
+  state.counts.edits = 0;
+  await run('deactivate');
+  await run('deactivate');
+  assert.ok((await smoke('stopped')).verified);
+  assert.deepEqual(state.writes, [
+    ...started,
+    'close',
+    'azure-api/stop',
+    'azure-api/config/appsettings',
+    'azure-broker/stop',
+    'azure-quorum/stop',
+    'azure-quorum/config/appsettings',
+  ]);
+  assert.equal(state.settings['azure-api'].QUORUM_RELEASE_SHA256, undefined);
+  assert.equal(first.journal.version, before);
+  assert.deepEqual(state.uploads, []);
+  assert.deepEqual(first.remote.writes, []);
+  assert.deepEqual(state.commands, []);
+});
+
+test('activation requires independent approvals, guarded packages, live routes and an idle hub', async (t) => {
+  const { first, run, smoke, state, preview } = await managed(t);
+  const before = first.calls.length;
+  for (const change of [
+    { QUORUM_ACTIVATION_ENABLED: 'false' },
+    { QUORUM_RELEASE_FROM: 'initial' },
+    { QUORUM_JOURNAL_ANCHOR: '' },
+    {
+      QUORUM_ACTIVATION_BINDING: JSON.stringify({
+        ...state.pins,
+        drain_client_id: first.apps.binding.client_id,
+      }),
+    },
+  ]) {
+    await assert.rejects(preview('activate', change));
+    await assert.rejects(run('activate', change));
+  }
+  await assert.rejects(smoke('active', { QUORUM_ACTIVATION_BINDING: '' }), /candidate and routes/);
+  await assert.rejects(smoke('activate'), /Requires explicit/);
+  assert.equal(first.calls.length, before);
+  state.instances = [{ RuntimeStatus: 'Running' }];
+  await assert.rejects(run('activate'), /work remains/);
+  state.instances = [];
+  state.settings['azure-broker'].COPILOT_OAUTH_CLIENT_ID = 'other';
+  await assert.rejects(run('activate'), /settings changed/);
+  state.settings['azure-broker'].COPILOT_OAUTH_CLIENT_ID = 'github';
+  state.admitted = 'f'.repeat(64);
+  await assert.rejects(run('activate'), /active Quorum release/);
+  assert.deepEqual(state.writes, []);
+  for (const change of [{ managed: false }, { egress: false }]) {
+    const blocked = await managed(t, change);
+    await assert.rejects(blocked.run('activate'), /admission-aware/);
+    assert.deepEqual(blocked.state.writes, []);
+  }
+});
+
+test('interrupted activation is resumable and missing registrations cannot open admission', async (t) => {
+  const { run, state, smoke } = await managed(t);
+  state.afterWrite = (name) => {
+    if (name === 'azure-broker/start') throw new Error('lost response');
+  };
+  await assert.rejects(run('activate'), /lost response/);
+  assert.equal(state.admitted, null);
+  state.disabled = 'quorum-work-v1';
+  await assert.rejects(run('activate'), /settle/);
+  assert.equal(state.admitted, null);
+  state.disabled = undefined;
+  await run('activate');
+  assert.ok((await smoke('active')).verified);
+  assert.equal(state.writes.filter((op) => op.endsWith('/start')).length, 3);
+  state.settings['azure-api'].QUORUM_RELEASE_SHA256 = 'c'.repeat(64);
+  await assert.rejects(smoke('active'), /active Quorum/);
+});
+
+test('journal drift after starting the API leaves Quorum closed', async (t) => {
+  const { first, state, run } = await managed(t);
+  state.afterWrite = (name) => {
+    if (name === 'azure-api/start') first.journal.appendLinked(first.journal.state);
+  };
+  await assert.rejects(run('activate'), /release changed during verification/);
+  assert.equal(state.admitted, null);
+  assert.ok(!state.writes.includes('open'));
 });
