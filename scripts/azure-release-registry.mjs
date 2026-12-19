@@ -47,7 +47,7 @@ async function readResource(id, version, { credential, fetcher, signal }) {
 
 // ARM template deployments do not refresh the individual pool properties.
 // Verify the live pull-only identity and worker key even on a no-op plan.
-function checkWorkerIdentity(binding, pool, identity, role) {
+function checkWorkerIdentity(binding, pool, identity, role, isolation) {
   const expected = (
     releaseGroup(binding) +
     '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' +
@@ -62,6 +62,9 @@ function checkWorkerIdentity(binding, pool, identity, role) {
   const key = worker?.env?.find(
     (entry) => entry.name === role.toUpperCase() + '_SESSION_PUBLIC_KEY',
   );
+  // Legacy pools can still be drained or restored. Qualification requires
+  // the exact network profile, and no release may accept a different one.
+  const network = worker?.env?.find((entry) => entry.name === 'WORKER_NETWORK_PROFILE');
   const routes = role === 'intent' ? ['INTENT_GATEWAY_ORIGIN', 'INTENT_BROKER_ORIGIN'] : [];
   if (
     identity?.type !== 'UserAssigned' ||
@@ -76,7 +79,16 @@ function checkWorkerIdentity(binding, pool, identity, role) {
     registry.passwordSecretRef ||
     worker?.command?.length ||
     worker?.args?.length ||
-    worker?.env?.length !== 1 + routes.length ||
+    worker?.volumeMounts?.length ||
+    pool.customContainerTemplate.volumes?.length ||
+    pool.customContainerTemplate.initContainers?.length ||
+    pool.customContainerTemplate.secrets?.length ||
+    (isolation && !network) ||
+    (network &&
+      (network.secretRef ||
+        binding.pool_settings.copilot_egress === 'disabled' ||
+        network.value !== workerNetworkProfile(binding))) ||
+    worker?.env?.length !== 1 + routes.length + Number(Boolean(network)) ||
     routes.some(
       (name) =>
         !worker.env.some(
@@ -93,11 +105,19 @@ function checkWorkerIdentity(binding, pool, identity, role) {
     throw new Error('Live session pool identity or worker configuration changed');
 }
 
+export function workerNetworkProfile(binding) {
+  const plan = binding.pool_settings?.copilot_egress;
+  if (!['standard', 'business', 'enterprise', 'individual'].includes(plan))
+    throw new Error('A restricted Copilot profile is required');
+  return binding.prefix + ':' + plan;
+}
+
 export async function checkPool(binding, id, image, request, role = 'quorum') {
   const { properties: pool, identity } = await readResource(id, '2026-01-01', request);
   const containers = pool.customContainerTemplate?.containers;
   const settings = binding.pool_settings;
-  if (settings) checkWorkerIdentity(binding, pool, identity, role);
+  if (settings || request.isolation)
+    checkWorkerIdentity(binding, pool, identity, role, request.isolation);
   if (
     settings &&
     (pool.poolManagementType !== 'Dynamic' ||
@@ -119,7 +139,7 @@ export async function checkPool(binding, id, image, request, role = 'quorum') {
     pool.poolManagementEndpoint?.replace(/\/$/, '') !== binding.pool_origin ||
     containers?.length !== 1 ||
     containers[0].name !== role ||
-    (role === 'intent' &&
+    ((role === 'intent' || request.isolation) &&
       (pool.customContainerTemplate.ingress?.targetPort !== 8080 ||
         pool.dynamicPoolConfiguration?.lifecycleConfiguration?.lifecycleType !== 'Timed' ||
         pool.dynamicPoolConfiguration.lifecycleConfiguration.cooldownPeriodInSeconds !== 600)) ||

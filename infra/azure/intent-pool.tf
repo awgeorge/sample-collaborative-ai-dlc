@@ -184,6 +184,8 @@ resource "azurerm_resource_group_template_deployment" "intent" {
             resources = { cpu = 1, memory = "2Gi" }
             env = [for name, value in merge(local.intent_origins, {
               INTENT_SESSION_PUBLIC_KEY = "[parameters('publicKey')]"
+              }, each.value.copilot_egress == "disabled" ? {} : {
+              WORKER_NETWORK_PROFILE = "${var.name}:${each.value.copilot_egress}"
             }) : { name = name, value = value }]
             probes = [for kind in ["Startup", "Liveness"] : {
               type             = kind

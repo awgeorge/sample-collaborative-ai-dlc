@@ -264,7 +264,7 @@ run "intent_private_pool" {
         props.sessionNetworkConfiguration.status == "EgressEnabled" &&
         props.customContainerTemplate.ingress.targetPort == 8080 &&
         strcontains(props.customContainerTemplate.containers[0].image, "/intent-worker@${var.intent_pool.worker_digest}") &&
-        { for pair in props.customContainerTemplate.containers[0].env : pair.name => pair.value } == merge(output.intent_endpoint_settings, { INTENT_SESSION_PUBLIC_KEY = "[parameters('publicKey')]" })
+        { for pair in props.customContainerTemplate.containers[0].env : pair.name => pair.value } == merge(output.intent_endpoint_settings, { INTENT_SESSION_PUBLIC_KEY = "[parameters('publicKey')]", WORKER_NETWORK_PROFILE = "aidlctest:business" })
       )])
     )
     error_message = "Only the controller can sign and execute. Pin the image, expose only public inputs and suppress runtime identity."

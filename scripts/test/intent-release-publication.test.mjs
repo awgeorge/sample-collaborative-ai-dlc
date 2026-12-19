@@ -138,9 +138,11 @@ async function setup(
   const container = {
     name: 'intent',
     image: login + '/intent-worker@' + manifest.digest,
-    env: Object.entries({ ...origins, INTENT_SESSION_PUBLIC_KEY: 'fixture-public-key' }).map(
-      ([name, value]) => ({ name, value }),
-    ),
+    env: Object.entries({
+      ...origins,
+      INTENT_SESSION_PUBLIC_KEY: 'fixture-public-key',
+      WORKER_NETWORK_PROFILE: 'aidlctest:business',
+    }).map(([name, value]) => ({ name, value })),
   };
   const pool = {
     provisioningState: 'Succeeded',
@@ -329,7 +331,12 @@ test('checks egress, isolation, pinned endpoints, signing key and image before a
     ({ pool }) => (pool.sessionNetworkConfiguration.status = 'EgressDisabled'),
     ({ pool }) => (pool.managedIdentitySettings[0].lifecycle = 'All'),
     ({ container }) => (container.env[0].value = origins.INTENT_GATEWAY_ORIGIN),
-    ({ container }) => (container.env.at(-1).value = 'substituted'),
+    ({ container }) =>
+      (container.env.find(({ name }) => name === 'INTENT_SESSION_PUBLIC_KEY').value =
+        'substituted'),
+    ({ container }) =>
+      (container.env.find(({ name }) => name === 'WORKER_NETWORK_PROFILE').value =
+        'aidlctest:enterprise'),
     ({ container }) => container.env.push({ name: 'TOKEN', secretRef: 'invalid' }),
     ({ container }) => (container.image += '-different'),
     ({ container }) => (container.command = ['sh']),

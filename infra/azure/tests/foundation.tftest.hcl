@@ -623,6 +623,10 @@ run "quorum_business_egress" {
   }
   assert {
     condition = (
+      { for pair in jsondecode(azurerm_resource_group_template_deployment.quorum["private"].template_content).resources[0].properties.customContainerTemplate.containers[0].env : pair.name => pair.value } == {
+        QUORUM_SESSION_PUBLIC_KEY = "[parameters('publicKey')]"
+        WORKER_NETWORK_PROFILE    = "aidlctest:business"
+      } &&
       jsondecode(azurerm_resource_group_template_deployment.quorum["private"].template_content).resources[0].properties.sessionNetworkConfiguration.status == "EgressEnabled" &&
       azurerm_resource_group_template_deployment.quorum["private"].name != "aidlctestquorum4ade06f924a4931043b4c62b7214f2469606d1fb" &&
       !azurerm_route_table.quorum["private"].bgp_route_propagation_enabled &&

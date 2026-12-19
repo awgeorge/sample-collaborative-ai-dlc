@@ -182,7 +182,10 @@ resource "azurerm_resource_group_template_deployment" "quorum" {
             name      = "quorum"
             image     = "[concat(parameters('registry'), '/quorum-worker@${each.value.worker_digest}')]"
             resources = { cpu = 1, memory = "2Gi" }
-            env       = [{ name = "QUORUM_SESSION_PUBLIC_KEY", value = "[parameters('publicKey')]" }]
+            env = concat(
+              [{ name = "QUORUM_SESSION_PUBLIC_KEY", value = "[parameters('publicKey')]" }],
+              length(local.quorum_egress) == 0 ? [] : [{ name = "WORKER_NETWORK_PROFILE", value = "${var.name}:${var.quorum.copilot_egress}" }]
+            )
             probes = [for kind in ["Startup", "Liveness"] : {
               type             = kind
               httpGet          = { port = 8080, path = "/health" }

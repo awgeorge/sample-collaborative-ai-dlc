@@ -1976,6 +1976,18 @@ test('a retained image cannot restore a pool exposing its pull identity or runni
     () => {
       pool.customContainerTemplate.containers[0].command = ['other'];
     },
+    () => {
+      pool.customContainerTemplate.containers[0].env.push({
+        name: 'WORKER_NETWORK_PROFILE',
+        value: 'aidlctest:enterprise',
+      });
+    },
+    () => {
+      pool.customContainerTemplate.containers[0].volumeMounts = [{ name: 'injected' }];
+    },
+    () => {
+      pool.customContainerTemplate.secrets = [{ name: 'injected' }];
+    },
   ]) {
     alter();
     await assert.rejects(publishQuorumRelease(options), /identity or worker configuration/);
