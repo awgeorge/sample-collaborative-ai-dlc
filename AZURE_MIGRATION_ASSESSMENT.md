@@ -71,6 +71,11 @@ Both publication stages require separate release and catalog approvals.
 The [Intent Release variables reference](docs/development/intent-release-variables.md)
 lists the GitHub settings and Terraform outputs for each stage.
 
+Run the [worker isolation checks](docs/development/azure-platform.md#worker-isolation-and-restricted-egress-qualification)
+on each stopped restricted pool before activation. Include the receipts
+in tenant qualification with `--require-isolation`. Live firewall evidence
+and concurrent tenant isolation still need verification.
+
 Qualify the selected profile on a representative project in the managed pool.
 Verify the evidence against published Git trees, package locks, resource bounds
 and network isolation. Projects needing package installation, custom build scripts or

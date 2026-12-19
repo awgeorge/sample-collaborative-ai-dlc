@@ -908,6 +908,58 @@ and approved hashes with `verified: true` and `cloudQualified: false`.
 These point-in-time checks do not open WebSockets, start an intent, call a
 model or prove end-to-end delivery. Keep tenant qualification separate.
 
+### Worker isolation and restricted egress qualification
+
+Run `smoke-isolation` once per restricted pool after `smoke-stopped` and
+before activation. Rebuild and publish the workers first. While drained,
+apply the reviewed pool configuration with `WORKER_NETWORK_PROFILE` set by
+Terraform from the resource prefix and Copilot plan. Legacy pools remain
+inspectable for recovery. They and egress-disabled pools cannot qualify.
+
+Use the [release smoke inputs](#live-deployment-smoke-checks), including
+the preparation run ID and latest journal anchor, on the default branch.
+For Intent use `intent-maintenance` with `INTENT_RELEASES_ENABLED=true`.
+For managed Quorum use `quorum-activation` with `QUORUM_RELEASES_ENABLED=true`
+and `QUORUM_ACTIVATION_BINDING` even though the sites are stopped.
+Neither role needs its activation switch for this check.
+
+Preview the inputs offline. Run the live commands only on an approved
+private runner as an alternative to the protected manual workflow stages.
+
+```bash
+npm run azure:preflight -- intent smoke-isolation /private/intent-candidate
+npm run azure:preflight -- quorum smoke-isolation /private/quorum-candidate
+npm run azure:smoke -- intent isolation /private/intent-candidate --live
+npm run azure:smoke -- quorum isolation /private/quorum-candidate --live
+```
+
+This is the only smoke stage that allocates a worker. With admission closed
+and sites stopped, the drain verifier holds the maintenance lock and uses
+its existing Session Executor role to open one temporary session. It checks
+the pool configuration and requires a fresh reply matching the role, profile
+and signing public key. The worker rejects forwarded credentials and checks
+its environment and non-root identity. It accepts no target URLs, commands,
+user data or model credentials.
+
+- The worker requires certificate-verified TLS to `api.github.com` and the
+  selected Copilot host over public IPv4, and to the registry over private
+  IPv4. Intent also checks private TLS to the gateway and broker.
+- TLS to `example.com` and one other Copilot plan must time out or reset.
+  TCP connections to the deployment's private Blob endpoint on port 443 and
+  the instance metadata address on port 80 must time out. The worker sends
+  no HTTP requests to these destinations. Missing or unexpected DNS answers,
+  certificate failures and refused connections fail the check.
+
+The verifier checks that the session refuses a normal work challenge,
+attempts to stop its own session even after a lost reply and verifies the
+drain again. If interrupted, keep admission closed and confirm the pool is
+empty before retrying. The check leaves the sites and admission unchanged.
+
+Treat the receipt as a sample of IPv4 connectivity. An outage can mimic a
+block. Compare the result with firewall logs and effective network policy.
+It cannot establish containment for every destination, IPv6, isolation
+across concurrent tenants or successful paid execution.
+
 ### Tenant qualification and deployment checks
 
 `azure:qualify` checks the signed-in application path through the private
@@ -976,6 +1028,22 @@ must be less than one hour old through completion. The deployment result
 includes `validUntil` in Unix milliseconds. Supplying the evidence digest
 also prevents accidentally omitting `--deployment`.
 
+**Require worker isolation.** To include the [pre-activation checks](#worker-isolation-and-restricted-egress-qualification),
+capture one isolation receipt for each active role and use the following
+bundle instead. Omit both Quorum files for an Intent-only deployment.
+
+```bash
+jq -s 'map({key: (if .state == "isolation" then .stage + "-isolation" else .stage end), value: .}) | from_entries' \
+  seed.json intent.json quorum.json intent-isolation.json quorum-isolation.json > /private/evidence.json
+npm run azure:qualify -- --binding /private/smoke.json --file /private/qualification.json --deployment /private/evidence.json --require-isolation
+```
+
+Pin the digest of this complete bundle for the live run. Each isolation
+receipt must be no later than its active check and match the deployment,
+manifest, revision, pool configuration, image, Copilot plan and queue count.
+The one-hour window starts at the earliest receipt. `isolationReceipts`
+reports the number matched. This optional gate does not control activation.
+
 **Live runs write test data.** Only after approval, use a private runner
 without deployment credentials. Set `AZURE_SMOKE_ACCESS_TOKEN_FILE` for the
 owner, `AZURE_QUALIFICATION_VIEWER_TOKEN_FILE` for the viewer and
@@ -997,7 +1065,7 @@ Expect a discussion, redacted message history, events and document
 checkpoints to remain. A lost response still triggers a cleanup attempt.
 After interruption or failed cleanup, inspect or retire the disposable
 fixture before reuse. Browser login, running-service restart, membership
-revocation during a session, worker isolation, paid execution, GitHub
+revocation during a session, cross-tenant worker isolation, paid execution, GitHub
 delivery and rollback still need separate approved exercises.
 
 ### Hosted database bootstrap and methodology seeding
@@ -2089,14 +2157,19 @@ share this pool or task hub with Quorum.
 
 **Run and reconcile.** Every ten seconds the `intent-workers` timer claims
 up to four due jobs with 90-second leases. Each callback reserves one
-session, grant and Blob ID. Only the controller obtains pool credentials.
-It checks the worker challenge, signs the operation and exact body, then
-rechecks ownership and commits the send decision immediately before POST.
+session, grant and Blob ID. Among runtime roles, only the controller obtains
+pool credentials. It checks the worker challenge, signs the operation and
+exact body, then rechecks ownership and commits the send decision
+immediately before POST.
 A lost response permits only signed polling of that session. Even a crash
 between committing the decision and sending the request cannot authorize
 a second start. The job fails closed on a rejected proof or after one hour.
 Cleanup retries grant retirement and session stop independently of stage
 advancement. The timer must remain active until cleanup finishes.
+
+The drain verifier can also operate sessions during
+[worker qualification](#worker-isolation-and-restricted-egress-qualification).
+It has no signing rights.
 
 **Worker contract.** `createIntentWorker` in `lambda/agentcore/intent-worker.js`
 accepts the matching endpoints and runtime version, a pinned P-256 public
@@ -2919,8 +2992,9 @@ AzureRM provider uses an incremental ARM deployment for
 The endpoint must match the pool name and the internal environment's DNS
 domain. The pool has zero prewarmed instances, a ten-minute idle timeout,
 one CPU and 2 GiB per worker. Its registry identity has only pull access
-and lifecycle `None`. The worker receives only the signing public key as
-application configuration. The model identity holds the pool executor role
+and lifecycle `None`. Application configuration consists of the signing
+public key and, for restricted egress, the nonsecret network profile.
+The model identity holds the pool executor role
 and signing rights on `quorum-sessions`.
 
 **Retain a rollback pool.** Keep the first `quorum.worker_digest` and
@@ -3179,13 +3253,14 @@ of all three stopped settings maps. Supply it in `quorum-zip-recovery`
 for managed `smoke-stopped` checks too. For both transitions set
 `QUORUM_RELEASE_FROM` equal to `QUORUM_APPROVED_SHA256`.
 
-| Manual stage   | Additional requirements and behavior                                                                                                                                                                                                                                                                                       |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `activate`     | Requires `QUORUM_RELEASES_ENABLED=true` and `QUORUM_ACTIVATION_ENABLED=true` at repository scope. Verifies an idle deployment and the exact current candidate. Starts model, consent and API in order. Opens admission only after checking registrations, HTTP challenges, deployment IDs, the journal and drain evidence. |
-| `smoke-active` | Requires `QUORUM_RELEASES_ENABLED=true`. Repeats checks on the admitted release during an idle window. Does not change settings, sites, admission or the journal.                                                                                                                                                          |
-| `deactivate`   | Requires `QUORUM_RELEASES_ENABLED=true`. Closes admission first. If work remains, leave the original hosts running and retry when idle. Stops API, consent and model in order and restores disabled settings.                                                                                                              |
+| Manual stage      | Additional requirements and behavior                                                                                                                                                                                                                                                                                       |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `activate`        | Requires `QUORUM_RELEASES_ENABLED=true` and `QUORUM_ACTIVATION_ENABLED=true` at repository scope. Verifies an idle deployment and the exact current candidate. Starts model, consent and API in order. Opens admission only after checking registrations, HTTP challenges, deployment IDs, the journal and drain evidence. |
+| `smoke-isolation` | Requires `QUORUM_RELEASES_ENABLED=true`. [Qualifies one temporary worker](#worker-isolation-and-restricted-egress-qualification) while admission is closed and the sites are stopped.                                                                                                                                      |
+| `smoke-active`    | Requires `QUORUM_RELEASES_ENABLED=true`. Repeats checks on the admitted release during an idle window. Does not change settings, sites, admission or the journal.                                                                                                                                                          |
+| `deactivate`      | Requires `QUORUM_RELEASES_ENABLED=true`. Closes admission first. If work remains, leave the original hosts running and retry when idle. Stops API, consent and model in order and restores disabled settings.                                                                                                              |
 
-Supply the current release's original preparation run ID for all three
+Supply the current release's original preparation run ID for all four
 stages. Shutdown uses the anchored release, live pool and recorded operations
 and can proceed after the artifact expires. On interruption, verify the
 current receipt and retry the same stage with unchanged pins. A lost response
@@ -3468,7 +3543,8 @@ Changing it requires a new hub and a separately planned migration.
    [queue metadata access](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)
    without message permissions. The verifier also gets Azure ContainerApps
    Session Executor on each configured pool. That role can operate sessions.
-   Restrict this identity to the protected runner. Verification only
+   Restrict this identity to the protected runner. Outside the isolation
+   check, drain verification only
    [lists sessions](https://learn.microsoft.com/en-us/azure/container-apps/sessions-custom-container#list-all-sessions-in-a-pool).
 2. In the dedicated `aidlc` database, have the schema owner install
    `infra/azure/quorum-drain.sql` after migration 020. Map the verifier's
