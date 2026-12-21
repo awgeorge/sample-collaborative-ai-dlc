@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createDatabase, migrateDatabase, transaction } from '../postgres/database.js';
-import { withIntentDrain } from '../postgres/intent-drain.js';
+import { requireActiveIntentRelease, withIntentDrain } from '../postgres/intent-drain.js';
 import { createPostgresPlatform } from '../postgres/index.js';
 import { intentFixture } from './intent-fixture.js';
 
@@ -39,6 +39,50 @@ afterEach(async () => {
 });
 
 const hash = 'a'.repeat(64);
+
+it.for(['return', 'throw'])(
+  'releases the drain before disconnect even when work ends with %s',
+  async (outcome) => {
+    const session = await pool.connect();
+    const close = session.release;
+    // Keep the backend alive so socket teardown cannot release the lock for us.
+    session.release = vi.fn();
+    const admit = () => transaction(pool, (db) => requireActiveIntentRelease(db, hash));
+    try {
+      const operation = withIntentDrain({ connect: async () => session }, async (_, setActive) => {
+        await setActive(null, hash);
+        await expect(admit()).rejects.toMatchObject({ code: 'INTENT_DRAINING' });
+        if (outcome === 'throw') throw new Error('maintenance failed');
+        return 'complete';
+      });
+      if (outcome === 'throw') await expect(operation).rejects.toThrow('maintenance failed');
+      else await expect(operation).resolves.toBe('complete');
+      expect(session.release).toHaveBeenCalledExactlyOnceWith(true);
+      await admit();
+    } finally {
+      close(true);
+    }
+  },
+);
+
+it('rejects an unconfirmed unlock and never replaces a lost drain session', async () => {
+  const session = await pool.connect();
+  const connect = vi.fn(async () => session);
+  await expect(
+    withIntentDrain({ connect }, async () => {
+      await session.end();
+    }),
+  ).rejects.toThrow('Unable to confirm intent drain lock release');
+  expect(connect).toHaveBeenCalledOnce();
+
+  const unlocked = await pool.connect();
+  await expect(
+    withIntentDrain({ connect: async () => unlocked }, () =>
+      unlocked.query('SELECT pg_advisory_unlock_all()'),
+    ),
+  ).rejects.toThrow('Unable to confirm intent drain lock release');
+});
+
 it('locks admission in either order, preserves cursor updates and keeps starts closed across maintenance failures', async () => {
   const f = await intentFixture(platform);
   const start = () => f.intent.schedule(f.scope);

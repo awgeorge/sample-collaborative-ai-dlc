@@ -1823,88 +1823,112 @@ it('exposes safe retry progress and fences a GitHub write overtaken by cancellat
   expect((await f.call(f.resource, 'GET')).body.intent.hostedCopilot.gitRecovery).toBeUndefined();
 });
 
+async function rewoundGitHubDelivery({ onTestFinished }) {
+  const repo = 'sample/allowed';
+  const f = await hostedRun(true, false, { gitRepo: repo });
+  // Claims span every project on the route, including retries left by a failed test.
+  onTestFinished(async () => {
+    await pool.query(
+      "DELETE FROM process_records WHERE execution_id=$1 AND starts_with(record_key,'DELIVERY#')",
+      [f.scope.intentId],
+    );
+  });
+  const work = managedWork(f);
+  const source = { repo, sha: '1'.repeat(40), tree: '2'.repeat(40) };
+  const head = { repo, sha: '3'.repeat(40), tree: '4'.repeat(40) };
+  const seed = { ref: randomUUID(), dispatchId: '1'.repeat(64) };
+  const branch = intentGitBranch(f.scope);
+  const repository = vi.fn(async (task) => {
+    if (task.kind === 'pin') return [source];
+    if (task.kind === 'checkout') return seed;
+    if (task.kind === 'prepare') return { ...head, branch: task.branch, expected: null };
+    if (task.kind === 'publish') return task.result.sha;
+    if (task.kind === 'verify') return task.prepared.map((item) => item.sha);
+  });
+  f.dispatch.repository = repository;
+  const settle = async () => {
+    for (let i = 0; i < 15; i++) {
+      const { state } = await f.step();
+      if (state !== 'RUNNING') return state;
+    }
+    throw new Error('Expected dispatch or terminal result');
+  };
+  expect(await settle()).toBe('WAITING');
+  const upstream = await work('SUCCEEDED', { ...seed, github: [source] });
+  expect(await settle()).toBe('WAITING');
+  const retained = { ...upstream, github: [head] };
+  await work('FAILED', retained);
+  expect(await settle()).toBe('FAILED');
+  const request = { fromStageId: f.dispatch.mock.calls.at(-1)[0].stage.stageId };
+  const binding = approvedRepos.find((b) => b.projectId === f.scope.projectId);
+  const index = approvedRepos.indexOf(binding);
+  approvedRepos[index] = { ...binding, repositoryId: 98 };
+  expect((await f.post('rewind', request)).status).toBe(409);
+  approvedRepos[index] = binding;
+  const rewind = await f.post('rewind', request);
+  expect(rewind.status).toBe(202);
+  const again = () =>
+    f.post('rewind', { ...request, ifRunVersion: rewind.body.intent.hostedCopilot.runVersion });
+  const meta = await platform.execution.getExecution(f.scope.intentId);
+  f.scope.orchestratorRunId = meta.orchestratorRunId;
+  expect(meta.branch).not.toBe(branch);
+  expect(meta.branch).toBe(intentGitBranch(f.scope));
+  expect(await settle()).toBe('WAITING');
+  await work('SUCCEEDED', retained);
+  expect(await settle()).toBe('WAITING');
+  const gate = (await platform.execution.getExecution(f.scope.intentId)).pendingHumanTaskId;
+  const answer = await f.call(f.resource + '/gates/' + gate + '/answer', 'POST', {
+    answer: { decision: 'approve' },
+  });
+  expect(answer.status).toBe(200);
+  expect(await settle()).toBe('SUCCEEDED');
+  const calls = repository.mock.calls.map(([task]) => task);
+  expect(calls.filter((t) => t.kind === 'pin')).toHaveLength(1);
+  expect(calls.findLast((t) => t.kind === 'prepare')).toMatchObject({
+    initial: head,
+    branch: meta.branch,
+  });
+  const records = () => platform.execution.getExecutionRecords(f.scope.intentId);
+  expect((await records()).deliveries).toHaveLength(1);
+  const membership = async (role) =>
+    platform.membership.change({
+      spaceId: f.scope.projectId,
+      userId: f.userId,
+      actorId: owner,
+      role,
+      before: await platform.membership.get(f.scope.projectId, f.userId),
+      action: role ? 'member-added' : 'member-removed',
+    });
+  return { f, repo, again, records, membership };
+}
+
 it.for(['rewind', 'revoke'])(
   'rewinds GitHub work without repinning and fences delivery on %s',
-  async (mode) => {
-    const repo = 'sample/allowed';
-    const f = await hostedRun(true, false, { gitRepo: repo });
-    const work = managedWork(f);
-    const source = { repo, sha: '1'.repeat(40), tree: '2'.repeat(40) };
-    const head = { repo, sha: '3'.repeat(40), tree: '4'.repeat(40) };
-    const seed = { ref: randomUUID(), dispatchId: '1'.repeat(64) };
-    const branch = intentGitBranch(f.scope);
-    const repository = vi.fn(async (task) => {
-      if (task.kind === 'pin') return [source];
-      if (task.kind === 'checkout') return seed;
-      if (task.kind === 'prepare') return { ...head, branch: task.branch, expected: null };
-      if (task.kind === 'publish') return task.result.sha;
-      if (task.kind === 'verify') return task.prepared.map((item) => item.sha);
-    });
-    f.dispatch.repository = repository;
-    const settle = async () => {
-      for (let i = 0; i < 15; i++) {
-        const { state } = await f.step();
-        if (state !== 'RUNNING') return state;
-      }
-      throw new Error('Expected dispatch or terminal result');
-    };
-    expect(await settle()).toBe('WAITING');
-    const upstream = await work('SUCCEEDED', { ...seed, github: [source] });
-    expect(await settle()).toBe('WAITING');
-    const retained = { ...upstream, github: [head] };
-    await work('FAILED', retained);
-    expect(await settle()).toBe('FAILED');
-    const request = { fromStageId: f.dispatch.mock.calls.at(-1)[0].stage.stageId };
-    const binding = approvedRepos.find((b) => b.projectId === f.scope.projectId);
-    const index = approvedRepos.indexOf(binding);
-    approvedRepos[index] = { ...binding, repositoryId: 98 };
-    expect((await f.post('rewind', request)).status).toBe(409);
-    approvedRepos[index] = binding;
-    const rewind = await f.post('rewind', request);
-    expect(rewind.status).toBe(202);
-    const again = () =>
-      f.post('rewind', { ...request, ifRunVersion: rewind.body.intent.hostedCopilot.runVersion });
-    const meta = await platform.execution.getExecution(f.scope.intentId);
-    f.scope.orchestratorRunId = meta.orchestratorRunId;
-    expect(meta.branch).not.toBe(branch);
-    expect(meta.branch).toBe(intentGitBranch(f.scope));
-    expect(await settle()).toBe('WAITING');
-    await work('SUCCEEDED', retained);
-    expect(await settle()).toBe('WAITING');
-    const gate = (await platform.execution.getExecution(f.scope.intentId)).pendingHumanTaskId;
-    const answer = await f.call(f.resource + '/gates/' + gate + '/answer', 'POST', {
-      answer: { decision: 'approve' },
-    });
-    expect(answer.status).toBe(200);
-    expect(await settle()).toBe('SUCCEEDED');
-    const calls = repository.mock.calls.map(([task]) => task);
-    expect(calls.filter((t) => t.kind === 'pin')).toHaveLength(1);
-    expect(calls.findLast((t) => t.kind === 'prepare')).toMatchObject({
-      initial: head,
-      branch: meta.branch,
-    });
-    const records = () => platform.execution.getExecutionRecords(f.scope.intentId);
-    expect((await records()).deliveries).toHaveLength(1);
+  async (mode, t) => {
+    const { f, repo, again, records, membership } = await rewoundGitHubDelivery(t);
     let concurrent,
       allowed = false;
-    const publish = vi.fn(async (_target, _row, beforeCreate) => {
+    const publish = vi.fn(async (target, row, beforeCreate) => {
+      expect(target.projectId).toBe(f.scope.projectId);
+      expect(row).toMatchObject({ repoId: repo, branch: intentGitBranch(f.scope) });
       if (mode === 'rewind') concurrent = await again();
-      else
-        await platform.membership.change({
-          spaceId: f.scope.projectId,
-          userId: f.userId,
-          actorId: owner,
-          role: null,
-          before: await platform.membership.get(f.scope.projectId, f.userId),
-          action: 'member-removed',
-        });
+      else await membership(null);
       await beforeCreate();
       allowed = true;
       throw new Error('private provider details');
     });
     const tick = () => controller.reconcileDelivery(f.scope.route, { publish });
-    await withIntentDrain(pool, async () => expect(await tick()).toBe('idle'));
+    await withIntentDrain(pool, async () => {
+      expect(await tick()).toBe('idle');
+      expect(publish).not.toHaveBeenCalled();
+    });
     expect(await tick()).toBe('retry');
+    // Reconciliation catches provider errors, including a failed claim assertion.
+    expect(publish.mock.settledResults[0]).toMatchObject({
+      type: 'rejected',
+      value:
+        mode === 'rewind' ? { message: 'private provider details' } : { code: 'CONDITION_FAILED' },
+    });
     expect(allowed).toBe(mode === 'rewind');
     const [saved] = (await records()).deliveries;
     expect(JSON.stringify(saved)).not.toContain('private provider details');
@@ -1921,6 +1945,10 @@ it.for(['rewind', 'revoke'])(
       expect(body.delivery).not.toHaveProperty('scope');
       expect((await again()).status).toBe(202);
       expect((await records()).deliveries).toEqual([saved]);
+    } else {
+      expect(saved.repositories[0]).not.toHaveProperty('deliveryMarker');
+      // Rejoining must not restore the original run's publication grant.
+      await membership('member');
     }
     await pool.query(
       "UPDATE process_records SET data=data || $2::jsonb WHERE execution_id=$1 AND record_key LIKE 'DELIVERY#%'",
@@ -1930,6 +1958,28 @@ it.for(['rewind', 'revoke'])(
     expect(publish).toHaveBeenCalledOnce();
   },
 );
+
+it('keeps revocation scoped to one of two GitHub deliveries on the same route', async (t) => {
+  const revoked = await rewoundGitHubDelivery(t);
+  const active = await rewoundGitHubDelivery(t);
+  await revoked.membership(null);
+
+  const publish = vi.fn(async (_target, _row, beforeCreate) => {
+    await beforeCreate();
+    return { status: 'succeeded', prState: 'open' };
+  });
+  const tick = () => controller.reconcileDelivery(active.f.scope.route, { publish });
+  expect([await tick(), await tick()].toSorted()).toEqual(['done', 'retry']);
+  expect(publish).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ projectId: active.f.scope.projectId }),
+    expect.objectContaining({ branch: intentGitBranch(active.f.scope), repoId: active.repo }),
+    expect.any(Function),
+  );
+  const [blocked] = (await revoked.records()).deliveries;
+  expect(blocked.repositories[0]).not.toHaveProperty('deliveryMarker');
+  const [delivered] = (await active.records()).deliveries;
+  expect(delivered.repositories[0].deliveryMarker).toBeTruthy();
+});
 
 it('reuses the sealed upstream workspace and redeems only the new worker attempt after rewind', async () => {
   const f = await hostedRun(true);
